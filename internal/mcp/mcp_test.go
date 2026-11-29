@@ -737,7 +737,11 @@ func TestWaitForHandoffWaitsForTheHandBack(t *testing.T) {
 	if !strings.Contains(out, "Still waiting") {
 		t.Errorf("wait_for_handoff mid-hand-back: %s", out)
 	}
-	if _, done, err := f.m.AgentInput(ctx, s.ID, "tok"); err == nil {
+	tok, _, err := f.tokens.Create(ctx, "another", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, done, err := f.m.AgentInput(ctx, s.ID, tok.ID); err == nil {
 		done()
 		t.Fatal("agents were let in mid-hand-back")
 	}
@@ -749,7 +753,7 @@ func TestWaitForHandoffWaitsForTheHandBack(t *testing.T) {
 	if !strings.Contains(out, "done") {
 		t.Fatalf("wait_for_handoff after: %s", out)
 	}
-	if _, done, err := f.m.AgentInput(ctx, s.ID, "tok"); err != nil {
+	if _, done, err := f.m.AgentInput(ctx, s.ID, tok.ID); err != nil {
 		t.Fatalf("agent input once told done = %v", err)
 	} else {
 		done()

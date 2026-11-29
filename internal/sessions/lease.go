@@ -38,9 +38,9 @@ type lease struct {
 	// started is when an agent input action (AgentInput) or a page call
 	// (PageLease) began.
 	started time.Time
-	// admitted: a page call's lease, once its token was checked again
-	// (PageLease). Before that it is registered, so it can be cancelled,
-	// but is not the agent acting: it keeps no recording going.
+	// admitted: the lease's token was checked again (checkToken). Before
+	// that it is registered, so it can be cancelled, but is not the agent
+	// acting: it keeps no recording going.
 	admitted bool
 	// breakable: a page call the person in the live view may break off
 	// once it has run for takeOverAfter (Lease.Breakable).
@@ -104,9 +104,9 @@ func (m *Manager) ReadLease(ctx context.Context, id, tokenID string) (*Lease, er
 	return m.pageLease(ctx, id, tokenID, true)
 }
 
-// SetTokenCheck sets how a page call's token is looked up again once its
-// lease is registered (PROJ-206): check answers nil while the token
-// exists, ErrRevoked once it is gone, and any other error when it can't
+// SetTokenCheck sets how the token of a page call or an agent input is
+// looked up again once its lease is registered (PROJ-206, PROJ-212):
+// check answers nil while the token exists, ErrRevoked once it is gone, and any other error when it can't
 // tell, which refuses the call too (it fails closed). It is called
 // without the manager's lock. Without a check, as in tests, tokens aren't
 // looked up again.
@@ -135,12 +135,12 @@ func (m *Manager) pageLease(ctx context.Context, id, tokenID string, read bool) 
 	return lease, nil
 }
 
-// checkToken looks the token of a page call up again, once its lease is
-// registered. The call's request was let in before its body was read, and
-// a revocation in that time found no lease to cancel (DisconnectToken).
-// The UI deletes a token, then disconnects it: a revocation therefore
-// either shows here or cancels the lease. A call without a token (a
-// person's, through a handoff) has nothing to check.
+// checkToken looks the token of a page call or an agent input up again,
+// once its lease is registered. The call's request was let in before its
+// body was read, and a revocation in that time found no lease to cancel
+// (DisconnectToken). The UI deletes a token, then disconnects it: a
+// revocation therefore either shows here or cancels the lease. A call
+// without a token (a person's, through a handoff) has nothing to check.
 func (m *Manager) checkToken(ctx context.Context, tokenID string) error {
 	m.mu.Lock()
 	check := m.tokenCheck
@@ -304,12 +304,15 @@ func leaseRefusal(l *live) error {
 	return nil
 }
 
-// leasedLocked reports whether a page call admitted (PageLease) is under
-// way: one still having its token checked isn't the agent acting yet.
-func (l *live) leasedLocked() bool {
-	for ls := range l.leases {
-		if ls.admitted {
-			return true
+// actingLocked reports whether a page call or an agent input admitted is
+// under way: one still having its token checked isn't the agent acting
+// yet.
+func (l *live) actingLocked() bool {
+	for _, set := range []map[*lease]struct{}{l.leases, l.inputs} {
+		for ls := range set {
+			if ls.admitted {
+				return true
+			}
 		}
 	}
 	return false

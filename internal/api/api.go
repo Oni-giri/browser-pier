@@ -63,10 +63,11 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 }
 
 // checkToken looks an agent token up again, for the sessions manager
-// (SetTokenCheck): a page call's request is let in before its body is
-// read, so its token is checked again once the call has its lease, where
-// a revocation either shows or cancels the lease (PROJ-206). A token gone
-// is sessions.ErrRevoked; a lookup that fails refuses the call too.
+// (SetTokenCheck): a page call's or an input's request is let in before
+// its body is read, so its token is checked again once it has its lease,
+// where a revocation either shows or cancels the lease (PROJ-206,
+// PROJ-212). A token gone is sessions.ErrRevoked; a lookup that fails
+// refuses the call too.
 func (a *API) checkToken(ctx context.Context, tokenID string) error {
 	_, err := a.web.Tokens().Get(ctx, tokenID)
 	switch {
@@ -81,8 +82,9 @@ func (a *API) checkToken(ctx context.Context, tokenID string) error {
 }
 
 // tokenStillThere looks the request's token up again (checkToken), for a
-// call that read its body since it was let in, and writes why it can't go
-// on if not: 401 for a token revoked meanwhile, 500 for a lookup that
+// call that read its body since it was let in and takes no lease, where
+// the sessions manager would check it, and writes why it can't go on if
+// not: 401 for a token revoked meanwhile, 500 for a lookup that
 // failed (it fails closed), nothing for a client gone.
 func (a *API) tokenStillThere(w http.ResponseWriter, r *http.Request, tokenID string) bool {
 	err := a.checkToken(r.Context(), tokenID)
@@ -751,16 +753,8 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 	} else {
 		ctx, done, err = a.m.AgentInput(r.Context(), s.ID, tok.ID)
 	}
-	if errors.Is(err, sessions.ErrPersonHadIt) {
-		writeError(w, http.StatusConflict, err.Error())
-		return false
-	}
-	if errors.Is(err, sessions.ErrInputBusy) {
-		writeError(w, http.StatusConflict, "another input is still running in this browser; wait for it to finish, then send this one")
-		return false
-	}
 	if err != nil {
-		writeError(w, http.StatusConflict, "a person has this browser (live view or a handoff); wait until they hand it back")
+		a.inputRefused(w, r, err)
 		return false
 	}
 	// Until this returns: a handoff, the live view's Take control, a stop
@@ -770,13 +764,6 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 	// which can still take it some tens of milliseconds after the person
 	// has the browser.
 	defer done()
-	// The token was checked when the request came in, but its body is read
-	// since: a revocation meanwhile found no input to break off. Checked
-	// again now that the input is registered, so a revocation either shows
-	// here or breaks it off (the UI revokes, then disconnects).
-	if !a.tokenStillThere(w, r, tok.ID) {
-		return false
-	}
 	if first != nil {
 		first(ctx)
 	}
@@ -816,6 +803,28 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 func describeRefClick(ref string, body []byte) string {
 	what, _, _ := strings.Cut(describeInput("/input/click", body), " at ")
 	return what + " " + ref
+}
+
+// inputRefused writes why an input was refused (AgentInput,
+// AgentInputAt): nothing was sent. Any error it doesn't know is the
+// token's lookup failing, which refuses the input too.
+func (a *API) inputRefused(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, sessions.ErrRevoked):
+		writeError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, sessions.ErrPersonHadIt), errors.Is(err, sessions.ErrStopping):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, sessions.ErrInputBusy):
+		writeError(w, http.StatusConflict, "another input is still running in this browser; wait for it to finish, then send this one")
+	case errors.Is(err, sessions.ErrHumanDriving), errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrTookControl), errors.Is(err, sessions.ErrNotRunning):
+		writeError(w, http.StatusConflict, "a person has this browser (live view or a handoff); wait until they hand it back")
+	case r.Context().Err() != nil:
+		// The client went away. An answer all the same: MCP calls this
+		// in-process, where no answer reads as success.
+		writeError(w, http.StatusConflict, "the caller went away before the input began")
+	default:
+		a.internal(w, "checking the token", err)
+	}
 }
 
 // cutStatus is the status of an input action cut short: 401 when its

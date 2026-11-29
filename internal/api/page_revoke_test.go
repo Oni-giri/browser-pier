@@ -15,9 +15,10 @@ import (
 )
 
 // pageLeaseRoutes are the agent routes that take a page lease
-// (sessions.Manager.PageLease or ReadLease) before they reach the
-// browser, and content's screenshot, which takes none but checks the
-// token again too. "REF" in a body is a Visual-mode ref to the login
+// (sessions.Manager.PageLease or ReadLease) or an input (AgentInput: the
+// Visual-mode input and a file chooser's answer, PROJ-212) before they
+// reach the browser, and content's screenshot, which takes none but
+// checks the token again too. "REF" in a body is a Visual-mode ref to the login
 // form's button. call: the route takes an Idempotency-Key.
 var pageLeaseRoutes = []struct {
 	name, method, route, body, mode string
@@ -38,25 +39,32 @@ var pageLeaseRoutes = []struct {
 	{"visual-snapshot", http.MethodPost, "visual-snapshot", `{}`, "visual", false},
 	{"click by ref", http.MethodPost, "click", `{"ref": "REF"}`, "visual", true},
 	{"computer click by ref", http.MethodPost, "computer", `{"action": "click", "ref": "REF"}`, "visual", true},
+	{"click", http.MethodPost, "click", `{"x": 1, "y": 2}`, "visual", true},
+	{"type", http.MethodPost, "type", `{"text": "hi"}`, "visual", true},
+	{"computer open", http.MethodPost, "computer", `{"action": "open", "url": "https://example.com"}`, "visual", true},
+	{"chooser files", http.MethodPost, "chooser", `{"id": "c1", "files": ["report.pdf"]}`, "visual", false},
+	{"chooser files, API mode", http.MethodPost, "chooser", `{"id": "c1", "files": ["report.pdf"]}`, "api", false},
+	{"chooser cancel", http.MethodPost, "chooser", `{"id": "c1", "cancel": true}`, "visual", false},
 }
 
 // browserCalls counts what reached the browser: CDP methods, element tree
 // reads (whole and by node), input actions, screenshots, file chooser
-// reads and ad-list exemptions.
+// reads and answers, and ad-list exemptions.
 func (f *fixture) browserCalls(nodes *int, mu *sync.Mutex) int {
 	f.b.mu.Lock()
-	n := len(f.b.methods) + f.b.treeGets + len(f.b.inputs) + f.b.screenshots + f.b.chooserGets + len(f.b.exempts)
+	n := len(f.b.methods) + f.b.treeGets + len(f.b.inputs) + f.b.screenshots + f.b.chooserGets + len(f.b.chosen) + len(f.b.exempts)
 	f.b.mu.Unlock()
 	mu.Lock()
 	defer mu.Unlock()
 	return n + *nodes
 }
 
-// A page call whose token is revoked after its request was let in, while
-// its body is still being read (before its lease, where the revocation
-// has nothing to cancel), reaches nothing in the browser: it answers 401
-// (PROJ-206). It tells of no file chooser or download either, and logs
-// nothing. A token lookup that fails refuses it too, and gives its call
+// A page call or an input whose token is revoked after its request was
+// let in, while its body is still being read (before its lease, where the
+// revocation has nothing to cancel), reaches nothing in the browser: it
+// answers 401 (PROJ-206, PROJ-212). It tells of no file chooser or
+// download either, logs nothing, and doesn't keep a person from taking
+// control. A token lookup that fails refuses it too, and gives its call
 // id back; a live token still gets through.
 func TestATokenRevokedBeforeItsPageCallBeginsReadsNothing(t *testing.T) {
 	for _, rt := range pageLeaseRoutes {
@@ -82,6 +90,7 @@ func TestATokenRevokedBeforeItsPageCallBeginsReadsNothing(t *testing.T) {
 				// What a call's notices would tell: an open file chooser,
 				// and a download since the last look (act's notice).
 				f.openChooser(`[{"id":"c1","multiple":false,"accept":[]}]`)
+				f.putUpload(s.Profile, "report.pdf", "%PDF") // a chooser's answer
 				f.api.files.Mark(s.Profile, s.ID).Downloads(ctx, 0)
 				dir := filepath.Join(f.m.Layout().FilesDir(s.Profile), files.Downloads)
 				if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -149,6 +158,10 @@ func TestATokenRevokedBeforeItsPageCallBeginsReadsNothing(t *testing.T) {
 					if strings.HasPrefix(what, "doomed:") {
 						t.Fatalf("logged %q", what)
 					}
+				}
+				// It wasn't the agent acting.
+				if err := f.m.TakeControl(s.ID, "person"); err != nil {
+					t.Fatalf("take control just after = %v", err)
 				}
 				if how == "lookup fails" && rt.call {
 					if _, err := f.db.ExecContext(ctx, `ALTER TABLE agent_tokens_gone RENAME TO agent_tokens`); err != nil {

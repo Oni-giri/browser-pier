@@ -256,12 +256,8 @@ func (a *API) choose(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, _ := auth.TokenFromContext(r.Context())
 	ctx, done, err := a.m.AgentInput(r.Context(), s.ID, tok.ID)
-	if errors.Is(err, sessions.ErrInputBusy) {
-		writeError(w, http.StatusConflict, "another input is still running in this browser; wait for it to finish, then send this one")
-		return
-	}
 	if err != nil {
-		writeError(w, http.StatusConflict, "a person has this browser (live view or a handoff); wait until they hand it back")
+		a.inputRefused(w, r, err)
 		return
 	}
 	defer done()
