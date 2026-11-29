@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -63,9 +64,9 @@ func (f *fixture) browserCalls(nodes *int, mu *sync.Mutex) int {
 // let in, while its body is still being read (before its lease, where the
 // revocation has nothing to cancel), reaches nothing in the browser: it
 // answers 401 (PROJ-206, PROJ-212). It tells of no file chooser or
-// download either, logs nothing, and doesn't keep a person from taking
-// control. A token lookup that fails refuses it too, and gives its call
-// id back; a live token still gets through.
+// download either, logs nothing, doesn't keep a person from taking
+// control, and gives its call id back. A token lookup that fails refuses
+// it too; a live token still gets through.
 func TestATokenRevokedBeforeItsPageCallBeginsReadsNothing(t *testing.T) {
 	for _, rt := range pageLeaseRoutes {
 		for _, how := range []string{"revoked", "lookup fails", "live"} {
@@ -163,13 +164,77 @@ func TestATokenRevokedBeforeItsPageCallBeginsReadsNothing(t *testing.T) {
 				if err := f.m.TakeControl(s.ID, "person"); err != nil {
 					t.Fatalf("take control just after = %v", err)
 				}
-				if how == "lookup fails" && rt.call {
+				if !rt.call {
+					return
+				}
+				if rc, ok := f.m.CallReceipt(s.ID, tok.ID, "k1"); ok {
+					t.Fatalf("the refused call kept its receipt: %+v", rc)
+				}
+				if how == "lookup fails" { // as its agent sees it, too
 					if _, err := f.db.ExecContext(ctx, `ALTER TABLE agent_tokens_gone RENAME TO agent_tokens`); err != nil {
 						t.Fatal(err)
 					}
 					if state := f.receipt(secret, s.ID, "k1"); state != "" {
 						t.Fatalf("the refused call kept its receipt: %s", state)
 					}
+				}
+			})
+		}
+	}
+}
+
+// A click by ref whose token is revoked, or can't be looked up, between
+// its element's read and its input (AgentInputAt) isn't sent, and leaves
+// nothing: no log entry, no receipt, nothing that delays Take control
+// (PROJ-212).
+func TestAClickByRefChecksItsTokenAgainAfterItsRead(t *testing.T) {
+	for route, body := range map[string]string{"click": `{"ref": %q}`, "computer": `{"action": "click", "ref": %q}`} {
+		for how, want := range map[string]int{"revoked": http.StatusUnauthorized, "lookup fails": http.StatusInternalServerError} {
+			t.Run(route+"/"+how, func(t *testing.T) {
+				f := newFixture(t)
+				ctx := context.Background()
+				s := f.start(f.all, "google", "visual")
+				f.setTree(loginTree(onScreen), nodeAt(615, 167, onScreen, ""))
+				_, snap := f.vsnapshot(f.all, s.ID, "")
+				btn := refNamed(t, snap, `button "Sign in"`)
+				tok, secret, err := f.tokens.Create(ctx, "doomed", true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				located := false
+				f.api.afterLocate = func() {
+					located = true
+					if how == "lookup fails" {
+						if _, err := f.db.ExecContext(ctx, `ALTER TABLE agent_tokens RENAME TO agent_tokens_gone`); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					if err := f.tokens.Revoke(ctx, tok.ID); err != nil {
+						t.Error(err)
+					}
+					f.m.DisconnectToken(tok.ID)
+				}
+				r := f.send(f.srv, secret, s.ID, route, "k1", fmt.Sprintf(body, btn))
+				if !located {
+					t.Fatalf("refused before its input: %d %s", r.code, r.raw)
+				}
+				if r.code != want || (how == "revoked" && r.raw != `{"error":"the agent token was revoked"}`+"\n") {
+					t.Fatalf("answered %d %s", r.code, r.raw)
+				}
+				if n := f.inputCount(); n != 0 {
+					t.Fatalf("%d inputs reached the browser", n)
+				}
+				if rc, ok := f.m.CallReceipt(s.ID, tok.ID, "k1"); ok {
+					t.Fatalf("the refused click kept its receipt: %+v", rc)
+				}
+				for _, what := range f.whats(s.ID) {
+					if strings.HasPrefix(what, "doomed: Clicked") || strings.Contains(what, "interrupted") {
+						t.Fatalf("logged %q", what)
+					}
+				}
+				if err := f.m.TakeControl(s.ID, "person"); err != nil {
+					t.Fatalf("take control just after = %v", err)
 				}
 			})
 		}
