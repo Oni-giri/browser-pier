@@ -812,11 +812,11 @@ func (a *API) inputRefused(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, sessions.ErrRevoked):
 		writeError(w, http.StatusUnauthorized, err.Error())
-	case errors.Is(err, sessions.ErrPersonHadIt), errors.Is(err, sessions.ErrStopping):
+	case errors.Is(err, sessions.ErrPersonHadIt), errors.Is(err, sessions.ErrStopping), errors.Is(err, sessions.ErrNotRunning):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, sessions.ErrInputBusy):
 		writeError(w, http.StatusConflict, "another input is still running in this browser; wait for it to finish, then send this one")
-	case errors.Is(err, sessions.ErrHumanDriving), errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrTookControl), errors.Is(err, sessions.ErrNotRunning):
+	case errors.Is(err, sessions.ErrHumanDriving), errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrTookControl):
 		writeError(w, http.StatusConflict, "a person has this browser (live view or a handoff); wait until they hand it back")
 	case r.Context().Err() != nil:
 		// The client went away. An answer all the same: MCP calls this
