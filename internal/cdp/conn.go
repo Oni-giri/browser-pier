@@ -48,6 +48,7 @@
 package cdp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -138,6 +139,7 @@ type objKey struct {
 
 type reply struct {
 	result json.RawMessage
+	raw    []byte // whole message when large: decoded once by Call
 	err    *Error
 }
 
@@ -250,6 +252,18 @@ func (c *Conn) read() {
 			_ = c.ws.CloseNow()
 			return
 		}
+		if len(data) > 64<<10 {
+			if id, ok := fastReplyID(data); ok {
+				c.mu.Lock()
+				ch := c.waiting[id]
+				delete(c.waiting, id)
+				c.mu.Unlock()
+				if ch != nil {
+					ch <- reply{raw: data}
+				}
+				continue
+			}
+		}
 		var msg struct {
 			ID     int64           `json:"id"`
 			Method string          `json:"method"`
@@ -274,6 +288,59 @@ func (c *Conn) read() {
 			r.err = &Error{Code: msg.Error.Code, Message: msg.Error.Message}
 		}
 		ch <- r
+	}
+}
+
+// fastReplyID reads the call ID from the header of a large CDP result
+// message ({"id":N,"result":{...}} or {"sessionId":"...","id":N,"result":{...}})
+// without scanning its multi-megabyte result body. That keeps read()
+// unblocked, lets Call's timeout measure the browser's answer rather than
+// Go's JSON scanner (particularly under -race), and decodes the body once.
+func fastReplyID(data []byte) (int64, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return 0, false
+	}
+	var id int64
+	for {
+		k, err := dec.Token()
+		if err != nil {
+			return 0, false
+		}
+		key, ok := k.(string)
+		if !ok {
+			return 0, false
+		}
+		switch key {
+		case "id":
+			v, err := dec.Token()
+			num, ok := v.(json.Number)
+			if err != nil || !ok {
+				return 0, false
+			}
+			n, err := num.Int64()
+			if err != nil || n <= 0 {
+				return 0, false
+			}
+			id = n
+		case "sessionId":
+			v, err := dec.Token()
+			if err != nil {
+				return 0, false
+			}
+			if _, ok := v.(string); !ok {
+				return 0, false
+			}
+		case "result":
+			if id <= 0 {
+				return 0, false
+			}
+			return id, true
+		default:
+			return 0, false
+		}
 	}
 }
 
@@ -326,6 +393,27 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 		if r.err != nil {
 			r.err.Method = method
 			return r.err
+		}
+		if r.raw != nil {
+			if needsRecord(method) {
+				var env struct {
+					Result json.RawMessage `json:"result"`
+				}
+				if err := json.Unmarshal(r.raw, &env); err != nil {
+					return err
+				}
+				c.record(sessionID, method, raw, env.Result)
+				if out != nil && len(env.Result) > 0 {
+					return json.Unmarshal(env.Result, out)
+				}
+				return nil
+			}
+			if out != nil {
+				return json.Unmarshal(r.raw, &struct {
+					Result any `json:"result"`
+				}{Result: out})
+			}
+			return nil
 		}
 		c.record(sessionID, method, raw, r.result)
 		if out != nil && len(r.result) > 0 {
@@ -431,11 +519,17 @@ const bootstrap = "this"
 // both are in the same world, and the function itself touches nothing.
 const verifyFn = "function(g) { return g === globalThis; }"
 
-// record notes the isolated worlds a call made and the objects it gave.
-func (c *Conn) record(sessionID, method string, params, result json.RawMessage) {
+func needsRecord(method string) bool {
 	switch method {
 	case "Page.createIsolatedWorld", "Runtime.callFunctionOn", "DOM.resolveNode":
-	default:
+		return true
+	}
+	return false
+}
+
+// record notes the isolated worlds a call made and the objects it gave.
+func (c *Conn) record(sessionID, method string, params, result json.RawMessage) {
+	if !needsRecord(method) {
 		return
 	}
 	var r struct {

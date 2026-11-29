@@ -204,8 +204,9 @@ func (h *Handler) Offer(w http.ResponseWriter, r *http.Request, profile string, 
 		// negotiating, or a registration that stalls), the control ends,
 		// rather than stay with a page that can't use or hand it back.
 		// The timer starts here, with the grant, whatever comes after.
+		wait := inputOpenWait
 		go func() {
-			t := time.NewTimer(inputOpenWait)
+			t := time.NewTimer(wait)
 			defer t.Stop()
 			select {
 			case <-opened:
