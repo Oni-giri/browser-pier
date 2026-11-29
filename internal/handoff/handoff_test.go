@@ -678,23 +678,26 @@ func TestWrongPINsAcrossLinksAndProfilesAreCapped(t *testing.T) {
 		return f.do(browser(), "POST", "/h/"+token+"/pin", url.Values{"pin": {pin}},
 			http.Header{"X-Forwarded-For": {"203.0.113." + strconv.Itoa(ip)}, "X-Forwarded-Proto": {"https"}})
 	}
-	link := func(profile string) string {
+	link := func(profile string) (Handoff, string) {
 		s, _, err := f.m.Start(ctx, profile, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, token, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
+		h, token, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return token
+		return h, token
 	}
 	burn := func(profile string) { // five wrong PINs, which cancel the link
-		token := link(profile)
+		h, token := link(profile)
 		for range MaxPINFailures {
 			if r := guess(token, "0000"); r.code != http.StatusUnauthorized && r.code != http.StatusGone {
 				t.Fatalf("%s: wrong PIN answered %d", profile, r.code)
 			}
+		}
+		if _, err := f.settled(h.ID); err != nil {
+			t.Fatal(err)
 		}
 	}
 
@@ -703,7 +706,8 @@ func TestWrongPINsAcrossLinksAndProfilesAreCapped(t *testing.T) {
 	for range 3 {
 		burn("google")
 	}
-	if r := guess(link("google"), "4821"); r.code != http.StatusTooManyRequests {
+	_, tokGoogle := link("google")
+	if r := guess(tokGoogle, "4821"); r.code != http.StatusTooManyRequests {
 		t.Fatalf("16th try for one profile: %d", r.code)
 	}
 
@@ -712,11 +716,13 @@ func TestWrongPINsAcrossLinksAndProfilesAreCapped(t *testing.T) {
 	for range 2 {
 		burn("github")
 	}
-	if r := guess(link("bank"), "4821"); r.code != http.StatusSeeOther {
+	_, tokBank := link("bank")
+	if r := guess(tokBank, "4821"); r.code != http.StatusSeeOther {
 		t.Fatalf("right PIN on another profile at 25 wrong overall: %d", r.code)
 	}
 	burn("mail")
-	if r := guess(link("github"), "4821"); r.code != http.StatusTooManyRequests {
+	_, tokGithub := link("github")
+	if r := guess(tokGithub, "4821"); r.code != http.StatusTooManyRequests {
 		t.Fatalf("a try after 30 wrong overall: %d", r.code)
 	}
 }

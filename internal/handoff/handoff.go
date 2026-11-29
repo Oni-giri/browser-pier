@@ -836,11 +836,6 @@ func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
 		s.m.NoteHandoff(h.SessionID, logNote)
 		s.log.Info("handoff finished", "handoff", h.ID, "profile", h.Profile, "status", as.status, "until_url_reached", h.Auto)
 	}
-	e.h, e.err = h, err
-	s.mu.Lock()
-	delete(s.ending, h.ID)
-	s.mu.Unlock()
-	s.wake(h.ID)
 	// Only the end whose update ended the handoff tells the webhook,
 	// queued before anyone waiting for the end hears it is over.
 	if err == nil && n == 1 {
@@ -851,6 +846,11 @@ func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
 			s.notify.HandoffCancelled(notifyInfo(h))
 		}
 	}
+	e.h, e.err = h, err
+	s.mu.Lock()
+	delete(s.ending, h.ID)
+	s.mu.Unlock()
+	s.wake(h.ID)
 	close(e.done)
 }
 
@@ -988,6 +988,31 @@ func (s *Service) replaceViewers(ctx context.Context, h Handoff) {
 	}
 }
 
+func (s *Service) endingOf(id string) *ending {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ending[id]
+}
+
+// awaitSettled waits for an end still finishing its post-update steps (such
+// as queueing its webhook event) after writing the final status.
+func (s *Service) awaitSettled(ctx context.Context, id string, deadline <-chan time.Time) error {
+	e := s.endingOf(id)
+	if e == nil {
+		return nil
+	}
+	select {
+	case <-e.done:
+		return nil
+	case <-deadline:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.base.Done():
+		return ErrClosing
+	}
+}
+
 // Wait returns the handoff once it's over, or as it stands after wait,
 // never later. Over means its browser is handed back too: its status
 // turns final only then (runEnd). It is a read: once the handoff's time
@@ -1005,9 +1030,17 @@ func (s *Service) Wait(ctx context.Context, id string, wait time.Duration) (Hand
 	s.endWG.Add(1)
 	s.mu.Unlock()
 	defer s.endWG.Done()
+	deadline := time.NewTimer(max(wait, 0))
+	defer deadline.Stop()
 	h, err := s.Get(ctx, id)
-	if err != nil || h.Status.Final() || wait <= 0 {
+	if err != nil || wait <= 0 {
 		return h, err
+	}
+	if h.Status.Final() {
+		if werr := s.awaitSettled(ctx, id, deadline.C); werr != nil {
+			return h, werr
+		}
+		return h, nil
 	}
 	if s.beforeListen != nil {
 		s.beforeListen()
@@ -1027,13 +1060,17 @@ func (s *Service) Wait(ctx context.Context, id string, wait time.Duration) (Hand
 		}
 		s.mu.Unlock()
 	}()
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
 	for {
 		// It may have ended before we listened, waking nobody: read it
 		// again. A read past its expiry starts its end.
-		if h, err = s.Get(ctx, id); err != nil || h.Status.Final() {
+		if h, err = s.Get(ctx, id); err != nil {
 			return h, err
+		}
+		if h.Status.Final() {
+			if werr := s.awaitSettled(ctx, id, deadline.C); werr != nil {
+				return h, werr
+			}
+			return h, nil
 		}
 		// Wake by the expiry too, to start the end, so a waiter learns of
 		// it without polling; once it has passed, the end wakes us.
@@ -1045,7 +1082,13 @@ func (s *Service) Wait(ctx context.Context, id string, wait time.Duration) (Hand
 		}
 		select {
 		case <-ch:
-			return s.Get(ctx, id)
+			h, err = s.Get(ctx, id)
+			if err == nil && h.Status.Final() {
+				if werr := s.awaitSettled(ctx, id, deadline.C); werr != nil {
+					return h, werr
+				}
+			}
+			return h, err
 		case <-expiry:
 		case <-deadline.C:
 			return h, nil

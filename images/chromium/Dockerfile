@@ -122,7 +122,13 @@ RUN glvnd=$(ldconfig -p | sed -n 's/^\tlibGL\.so\.1 .*=> //p' | head -n 1) \
 RUN useradd --uid 1000 --user-group --create-home --shell /usr/sbin/nologin pier \
  && mkdir -p /profile /run/browserpier /files /tmp/.X11-unix \
  && chown pier:pier /profile /run/browserpier /files \
- && chmod 1777 /tmp/.X11-unix
+ && chmod 1777 /tmp/.X11-unix \
+ # Installed after package postinsts and useradd (it answers every getpwuid),
+ # so dbus-daemon's EXTERNAL auth accepts whatever uid the orchestrator runs as.
+ && apt-get update \
+ && apt-get install -y --no-install-recommends libnss-unknown \
+ && rm -rf /var/lib/apt/lists/* \
+ && grep -Eq '^passwd:.*\bunknown\b' /etc/nsswitch.conf
 
 COPY --from=build /out/entrypoint /usr/local/bin/browserpier-entrypoint
 # Typing binds characters the keyboard map lacks to spare keys (PROJ-195),

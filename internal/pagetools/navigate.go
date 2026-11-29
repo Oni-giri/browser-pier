@@ -82,18 +82,41 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 		var what string
 		switch {
 		case target != "":
-			var r struct {
-				LoaderID  string `json:"loaderId"`
-				ErrorText string `json:"errorText"`
-			}
 			t.openingDirectly(ctx, s, target)
-			if err := c.renderer(ctx, c.t.slow, "Page.navigate", map[string]any{"url": target}, &r); err != nil {
-				return "", err
+			beforeIdx := -1
+			if beforeURL != "" && beforeURL != "about:blank" && !sameAddress(beforeURL, target) {
+				if idx, err := c.historyIndex(ctx); err == nil {
+					beforeIdx = idx
+				}
 			}
-			if r.ErrorText != "" {
-				return "", c.openFailed(ctx, before, target, r.ErrorText)
+			for try := 0; ; try++ {
+				var r struct {
+					LoaderID  string `json:"loaderId"`
+					ErrorText string `json:"errorText"`
+				}
+				if err := c.renderer(ctx, c.t.slow, "Page.navigate", map[string]any{"url": target}, &r); err != nil {
+					return "", err
+				}
+				if r.ErrorText != "" {
+					return "", c.openFailed(ctx, before, target, r.ErrorText)
+				}
+				want = r.LoaderID
+				if want == "" || beforeIdx < 0 || try >= 3 {
+					break
+				}
+				// A departing page whose timer calls location.replace while
+				// Page.navigate is still fetching target cancels target's
+				// uncommitted NavigationRequest (with no errorText) and
+				// commits its own replacement at the same history index.
+				f, err := c.topFrame(ctx, c.tgt)
+				if err != nil || f.LoaderID == before || f.LoaderID == want {
+					break
+				}
+				if idx, err := c.historyIndex(ctx); err != nil || idx != beforeIdx {
+					break
+				}
+				before = f.LoaderID
 			}
-			want = r.LoaderID
 			what = "Opened " + origin(target)
 		case in.Action == "reload":
 			if err := c.renderer(ctx, c.t.slow, "Page.reload", nil, nil); err != nil {
@@ -443,4 +466,14 @@ func failedAt(target, failed, errorText string) *Error {
 		lines = append(lines, "the browser couldn't load the page")
 	}
 	return &Error{Status: 502, Msg: msg + fence.Wrap("browser error", strings.Join(lines, "\n"))}
+}
+
+func (c *call) historyIndex(ctx context.Context) (int, error) {
+	var h struct {
+		CurrentIndex int `json:"currentIndex"`
+	}
+	hctx, cancel := context.WithTimeout(ctx, c.t.quick)
+	defer cancel()
+	err := c.tgt.Call(hctx, "Page.getNavigationHistory", nil, &h)
+	return h.CurrentIndex, err
 }

@@ -1168,6 +1168,28 @@ func TestSessionBus(t *testing.T) {
 	if logs := b.logs(); strings.Contains(logs, "no session bus") || strings.Contains(logs, "no file chooser portal") {
 		t.Errorf("the portal didn't start:\n%s", logs)
 	}
+
+	// The orchestrator runs browsers as its own uid, which need not be in
+	// /etc/passwd; dbus-daemon's EXTERNAL auth still accepts it (libnss-unknown).
+	// Clean the 0700 Default/ directory as 54321 before t.TempDir's RemoveAll
+	// runs as the test runner's uid.
+	profDir := t.TempDir()
+	if err := os.Chmod(profDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "run", "--rm", "--user", "54321:54321", "--entrypoint", "sh",
+			"-v", profDir+":/p", image, "-c", "rm -rf /p/* /p/.[!.]* /p/..?*").Run()
+	})
+	bOther := startBrowserWith(t, image, profDir, browserOptions{args: []string{"--user", "54321:54321"}})
+	respOther, err := bOther.http.Get("http://control/chooser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respOther.Body.Close()
+	if respOther.StatusCode != http.StatusOK {
+		t.Errorf("GET /chooser under uid 54321: %d", respOther.StatusCode)
+	}
 }
 
 // TestA11yBusOnlyInVisualMode (PROJ-150): a Visual-mode browser carries
