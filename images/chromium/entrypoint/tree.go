@@ -651,6 +651,12 @@ func (w *walk) read(doc dbus.ObjectPath) {
 	stop()
 }
 
+// remNodes is how many more page elements (excluding w.nodes[0], the
+// document itself) the walk may create.
+func (w *walk) remNodes() int {
+	return w.limits.Nodes - (len(w.nodes) - 1)
+}
+
 // newNode makes node i's child, if the limits allow, reporting whether
 // they did.
 func (w *walk) newNode(i int, path dbus.ObjectPath, index int) (int, bool) {
@@ -658,7 +664,7 @@ func (w *walk) newNode(i int, path dbus.ObjectPath, index int) (int, bool) {
 		w.setCut("depth")
 		return 0, false
 	}
-	if len(w.nodes) >= w.limits.Nodes {
+	if w.remNodes() <= 0 {
 		w.setCut("nodes")
 		return 0, false
 	}
@@ -685,8 +691,7 @@ func (w *walk) cursorPaused(jb job) bool {
 			minP = p
 		}
 	}
-	rem := w.limits.Nodes - len(w.nodes)
-	win := min(inFlight, max(1, rem/4))
+	win := min(inFlight, max(1, w.remNodes()/4))
 	return jb.next-minP >= win
 }
 
@@ -728,7 +733,7 @@ func (w *walk) takeFrom(stack *[]job, fromView bool) (int, bool) {
 			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
 			continue
 		}
-		if len(w.nodes) >= w.limits.Nodes {
+		if w.remNodes() <= 0 {
 			w.setCut("nodes")
 			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
 			continue
@@ -856,6 +861,7 @@ func (w *walk) worker() {
 			w.nodes[i].treeNode = n
 			w.nodes[i].read = true
 			showing := has(n.States, stateShowing)
+			// Only byIndex (> fewKids) cursors consult offAfter in takeFrom.
 			if pa := w.nodes[i].parent; pa >= 0 {
 				p := &w.nodes[pa]
 				idx := w.nodes[i].index

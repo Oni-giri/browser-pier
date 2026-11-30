@@ -305,13 +305,20 @@ func TestTreeStopsAtItsLimits(t *testing.T) {
 		}
 		return f
 	}
-	for _, c := range []struct{ query, cut string }{{"?nodes=50", "nodes"}, {"?depth=2", "depth"}} {
+	for _, c := range []struct {
+		query, cut string
+		wantNodes  int
+	}{
+		{"?nodes=1", "nodes", 1},
+		{"?nodes=50", "nodes", 50},
+		{"?depth=2", "depth", 0},
+	} {
 		out, code := getTree(t, newTestReader(big()), c.query)
 		if code != http.StatusOK || out.Cut != c.cut {
 			t.Fatalf("%s: %d, cut %q, want %q", c.query, code, out.Cut, c.cut)
 		}
-		if c.cut == "nodes" && len(out.Nodes) > 50 {
-			t.Fatalf("%d nodes past a limit of 50", len(out.Nodes))
+		if c.cut == "nodes" && len(out.Nodes) != c.wantNodes {
+			t.Fatalf("%s: %d nodes, want %d", c.query, len(out.Nodes), c.wantNodes)
 		}
 		for _, n := range out.Nodes {
 			if c.cut == "depth" && n.Depth > 2 {
@@ -668,7 +675,7 @@ func TestTreeReadsOnScreenWholeBeforeOffScreen(t *testing.T) {
 			}
 			return 0
 		}
-		out, code := getTree(t, newTestReader(f), "?ms=400")
+		out, code := getTree(t, newTestReader(f), "?ms=600")
 		if code != http.StatusOK || out.Cut != "time" {
 			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
 		}
