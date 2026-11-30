@@ -67,7 +67,7 @@ const (
 	// the page counts as not responding; slowTimeout is for reading a
 	// whole page.
 	quickTimeout = 5 * time.Second
-	slowTimeout  = 20 * time.Second
+	slowTimeout  = 30 * time.Second
 )
 
 // Error is a failure to tell the agent, with the HTTP status the API

@@ -27,8 +27,12 @@ test-docker: image-chromium
 	BROWSERPIER_TEST_IMAGE=$(CHROMIUM_IMAGE):$(VERSION) $(MAKE) test-docker-only
 
 # The same against an image that's built already, named by BROWSERPIER_TEST_IMAGE.
+# Run one package at a time by default so parallel browser suites under -race
+# don't exhaust memory or starve Chromium on 4-core / 8 GB CI runners.
+DOCKER_TEST_P       ?= 1
+DOCKER_TEST_TIMEOUT ?= 45m
 test-docker-only:
-	$(GO) test -race -count=1 -tags docker -timeout 20m -v $(DOCKER_TEST_PKGS)
+	$(GO) test -race -count=1 -tags docker -p $(DOCKER_TEST_P) -timeout $(DOCKER_TEST_TIMEOUT) -v $(DOCKER_TEST_PKGS)
 
 # The files a release of CHANGELOG.md's newest version would attach, in
 # dist/, checked as a compose file when Docker Compose is here.
