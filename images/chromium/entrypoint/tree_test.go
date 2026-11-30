@@ -34,11 +34,12 @@ type fakeObj struct {
 // fakeA11yBus answers the AT-SPI read methods for a tree of fakeObjs, and
 // fails the test on any other method: the reader must send nothing else.
 type fakeA11yBus struct {
-	t     *testing.T
-	app   string
-	mu    sync.Mutex
-	objs  map[string]*fakeObj
-	delay time.Duration
+	t        *testing.T
+	app      string
+	mu       sync.Mutex
+	objs     map[string]*fakeObj
+	delay    time.Duration
+	delayFor func(path dbus.ObjectPath, method string) time.Duration
 	// at is what the hit test answers, by point.
 	at map[[2]int32]string
 	// textReads lists the objects whose text was read.
@@ -77,11 +78,15 @@ func (f *fakeA11yBus) call(ctx context.Context, dest string, path dbus.ObjectPat
 	if f.onCall != nil {
 		f.onCall(ctx)
 	}
-	if f.delay > 0 {
+	d := f.delay
+	if f.delayFor != nil {
+		d += f.delayFor(path, method)
+	}
+	if d > 0 {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(f.delay):
+		case <-time.After(d):
 		}
 	}
 	f.mu.Lock()
@@ -519,6 +524,188 @@ func TestTreeReadsWhatIsOnScreenFirst(t *testing.T) {
 	if out.Cut != "nodes" || !links["Item 0"] || !links["Item 29"] {
 		t.Fatalf("200 nodes: cut %q, links %v", out.Cut, links)
 	}
+}
+
+// TestTreeReadsOnScreenWholeBeforeOffScreen: slow on-screen items must
+// still be read whole (children included) before off-screen items spend
+// the node or time limit.
+func TestTreeReadsOnScreenWholeBeforeOffScreen(t *testing.T) {
+	listBus := func(total, showFrom, showTo int) *fakeA11yBus {
+		f := browserBus(t)
+		f.add(p+"500", &fakeObj{role: 31, states: show(), ext: extents{8, 200, 100, 22}, parent: p + "31"})
+		for i := range total {
+			li := fmt.Sprintf("%s%d", p, 10000+i)
+			st := uint64(1 << stateVisible)
+			if i >= showFrom && i < showTo {
+				st = show()
+			}
+			f.add(li, &fakeObj{role: 32, states: st, parent: p + "500"})
+			f.add(li+"1", &fakeObj{role: 88, name: fmt.Sprintf("Item %d", i), states: st, parent: li})
+			f.add(li+"11", &fakeObj{role: 116, name: fmt.Sprintf("Item %d", i), states: st, parent: li + "1"})
+		}
+		return f
+	}
+	checkWhole := func(t *testing.T, out treeRead, from, to int) {
+		t.Helper()
+		links, texts := map[string]bool{}, map[string]bool{}
+		for _, n := range out.Nodes {
+			if n.Role == 88 {
+				links[n.Name] = true
+			}
+			if n.Role == 116 {
+				texts[n.Name] = true
+			}
+		}
+		for i := from; i < to; i++ {
+			name := fmt.Sprintf("Item %d", i)
+			if !links[name] || !texts[name] {
+				t.Fatalf("on-screen %s missing (link=%v, text=%v); total %d nodes, %d links", name, links[name], texts[name], len(out.Nodes), len(links))
+			}
+		}
+	}
+
+	t.Run("slow on-screen items under node limit", func(t *testing.T) {
+		f := listBus(3000, 0, 30)
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			if path == p+"10000" || path == p+"10029" {
+				return 5 * time.Millisecond
+			}
+			return 0
+		}
+		out, code := getTree(t, newTestReader(f), "?nodes=200")
+		if code != http.StatusOK || out.Cut != "nodes" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		checkWhole(t, out, 0, 30)
+	})
+
+	t.Run("all on-screen items slow under node limit", func(t *testing.T) {
+		f := listBus(3000, 0, 30)
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			s := strings.TrimPrefix(string(path), p)
+			if len(s) == 5 && strings.HasPrefix(s, "100") && s < "10030" {
+				return 5 * time.Millisecond
+			}
+			return 0
+		}
+		out, code := getTree(t, newTestReader(f), "?nodes=200")
+		if code != http.StatusOK || out.Cut != "nodes" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		checkWhole(t, out, 0, 30)
+	})
+
+	t.Run("off-screen sibling children don't spend node budget", func(t *testing.T) {
+		f := browserBus(t)
+		// Off-screen container with 50 children (<= fewKids) placed before
+		// a slow on-screen container with 20 children.
+		f.add(p+"600", &fakeObj{role: 31, states: 1 << stateVisible, parent: p + "31"})
+		for i := range 50 {
+			f.add(fmt.Sprintf("%s%d", p, 6000+i), &fakeObj{role: 88, name: fmt.Sprintf("Off %d", i), states: 1 << stateVisible, parent: p + "600"})
+		}
+		f.add(p+"700", &fakeObj{role: 31, states: show(), parent: p + "31"})
+		for i := range 20 {
+			f.add(fmt.Sprintf("%s%d", p, 7000+i), &fakeObj{role: 88, name: fmt.Sprintf("On %d", i), states: show(), parent: p + "700"})
+		}
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			if path == p+"700" {
+				return 5 * time.Millisecond
+			}
+			return 0
+		}
+		out, code := getTree(t, newTestReader(f), "?nodes=60")
+		if code != http.StatusOK || out.Cut != "nodes" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		got := map[string]bool{}
+		for _, n := range out.Nodes {
+			got[n.Name] = true
+		}
+		for i := range 20 {
+			name := fmt.Sprintf("On %d", i)
+			if !got[name] {
+				t.Fatalf("on-screen %s missing under node limit (%d nodes)", name, len(out.Nodes))
+			}
+		}
+	})
+
+	t.Run("scrolled list out-of-order completion", func(t *testing.T) {
+		f := listBus(300, 40, 50)
+		// Item 39 (off-screen above) finishes after Item 40 (on screen):
+		// must not trigger offAfter and defer Items 41..49 to later.
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			if path == p+"10039" {
+				return 5 * time.Millisecond
+			}
+			return 0
+		}
+		out, code := getTree(t, newTestReader(f), "?nodes=120")
+		if code != http.StatusOK || out.Cut != "nodes" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		checkWhole(t, out, 40, 50)
+	})
+
+	t.Run("slow on-screen items under time limit", func(t *testing.T) {
+		f := listBus(3000, 0, 30)
+		var mu sync.Mutex
+		onDone := false
+		earlyOff := ""
+		f.delay = time.Millisecond
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			s := string(path)
+			mu.Lock()
+			if s == p+"1000011" {
+				onDone = true
+			} else if !onDone && (s == p+"100301" || s == p+"10032") {
+				// Item 30's link (in later) or Item 32 (past the 32-item
+				// cursor window) must not run before on-screen Item 0 finishes.
+				earlyOff = s
+			}
+			mu.Unlock()
+			if path == p+"10000" || path == p+"10029" {
+				return 8 * time.Millisecond
+			}
+			return 0
+		}
+		out, code := getTree(t, newTestReader(f), "?ms=400")
+		if code != http.StatusOK || out.Cut != "time" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		checkWhole(t, out, 0, 30)
+		if earlyOff != "" {
+			t.Fatalf("off-screen %s was read while on-screen Item 0 was still unfinished", earlyOff)
+		}
+	})
+
+	t.Run("tight node limit with few on-screen items", func(t *testing.T) {
+		f := listBus(3000, 0, 5)
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			if path == p+"10000" {
+				return 5 * time.Millisecond
+			}
+			return 0
+		}
+		// Header (8) + 5 on-screen items * 3 (15) = 23 nodes; 35 leaves little room
+		// for speculative off-screen probes.
+		out, code := getTree(t, newTestReader(f), "?nodes=35")
+		if code != http.StatusOK || out.Cut != "nodes" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		checkWhole(t, out, 0, 5)
+	})
+
+	t.Run("failed child does not stall cursor", func(t *testing.T) {
+		f := listBus(200, 0, 10)
+		// Item 0 fails GetChildAtIndex (nullPath); Item 1 fails readNode (unknown object).
+		f.objs[p+"500"].kids[0] = string(nullPath)
+		delete(f.objs, p+"10001")
+		out, code := getTree(t, newTestReader(f), "?nodes=100")
+		if code != http.StatusOK || out.Cut != "nodes" {
+			t.Fatalf("%d, cut %q, %d nodes", code, out.Cut, len(out.Nodes))
+		}
+		checkWhole(t, out, 2, 10)
+	})
 }
 
 // TestTreeSendsWhatJudgesASliderSecret: a slider's value is printed, so

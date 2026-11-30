@@ -573,18 +573,22 @@ type walk struct {
 	// what is on screen.
 	inView, later []job
 	busy          int
+	busyInView    int
 	cut           string
 	failed        error
 }
 
-// job is a node to read, or a cursor over a big parent's children,
-// which makes them one at a time as it is taken: a node made is one of
-// the read's limit, so 20,000 children mustn't be made at once.
+// job is a node to read, or a cursor over a parent's children, which
+// makes them one at a time as it is taken: a node made is one of the
+// read's limit, so off-screen or long-list children mustn't be made
+// before they are read.
 type job struct {
-	node   int
-	cursor bool
-	next   int // the cursor's next child
-	count  int // the parent's children
+	node    int
+	cursor  bool
+	byIndex bool              // parent has > fewKids children: fetched by index, uses offAfter
+	kids    []dbus.ObjectPath // child paths when !byIndex
+	next    int               // the cursor's next child
+	count   int               // the parent's children
 }
 
 type walkNode struct {
@@ -592,14 +596,23 @@ type walkNode struct {
 	// path is the object's; "" until a child of a big parent is found by
 	// its index.
 	path   dbus.ObjectPath
-	parent int // index in nodes, -1 for the document
-	index  int // its index in its parent, when path is ""
+	parent int // index in nodes, -2 for the document
+	index  int // its index in its parent
 	read   bool
 	kids   []int
-	// kidShowing: a child read so far was showing; offAfter: one read
-	// after it wasn't, so the rest of a big parent's children are likely
-	// off screen too, and wait in later.
-	kidShowing, offAfter bool
+	// firstShowing and maxOff track a big parent's finished children by
+	// index so completion order can't misjudge whether an off-screen
+	// child came after a showing one. Once both are set and
+	// maxOff > firstShowing, offAfter moves the cursor to later.
+	hasShowing   bool
+	firstShowing int
+	hasOff       bool
+	maxOff       int
+	offAfter     bool
+	// pending holds the child indices currently being read from this
+	// parent's cursor in inView, so the cursor doesn't race ahead of
+	// slower earlier siblings.
+	pending []int
 }
 
 // fewKids is how many children a node may have for GetChildren to list
@@ -655,62 +668,149 @@ func (w *walk) newNode(i int, path dbus.ObjectPath, index int) (int, bool) {
 	return j, true
 }
 
-// take takes the next node to read, with w.mu held; ok is false when the
-// walk is over. A cursor makes its next child here.
-func (w *walk) take() (i int, ok bool) {
-	for {
-		if w.ctx.Err() != nil || w.failed != nil {
-			return 0, false
+// cursorPaused reports whether an inView cursor should wait for its
+// earlier in-flight children before creating another node. The window
+// stays at inFlight for almost the whole read and narrows only as the
+// node limit gets close, so speculative siblings can't spend the last
+// slots on off-screen nodes before earlier showing ones read their
+// children.
+func (w *walk) cursorPaused(jb job) bool {
+	pending := w.nodes[jb.node].pending
+	if len(pending) == 0 {
+		return false
+	}
+	minP := pending[0]
+	for _, p := range pending[1:] {
+		if p < minP {
+			minP = p
 		}
-		var jb job
-		fromView := false
-		switch {
-		case len(w.inView) > 0:
-			jb, w.inView = w.inView[len(w.inView)-1], w.inView[:len(w.inView)-1]
-			fromView = true
-		case len(w.later) > 0:
-			jb, w.later = w.later[len(w.later)-1], w.later[:len(w.later)-1]
-		case w.busy == 0:
-			w.cond.Broadcast()
-			return 0, false
-		default:
-			w.cond.Wait()
-			continue
+	}
+	rem := w.limits.Nodes - len(w.nodes)
+	win := min(inFlight, max(1, rem/4))
+	return jb.next-minP >= win
+}
+
+func removePending(s *[]int, idx int) {
+	p := *s
+	for k, v := range p {
+		if v == idx {
+			p[k] = p[len(p)-1]
+			*s = p[:len(p)-1]
+			return
 		}
+	}
+}
+
+// takeFrom pops the topmost runnable job from stack (inView or later),
+// advancing a cursor if needed. Cursors that are exhausted, hit a limit,
+// or moved to later are removed; inView cursors paused behind slower
+// siblings are skipped so lower inView jobs can still run.
+func (w *walk) takeFrom(stack *[]job, fromView bool) (int, bool) {
+	for idx := len(*stack) - 1; idx >= 0; idx-- {
+		jb := (*stack)[idx]
 		if !jb.cursor {
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
 			return jb.node, true
 		}
 		if jb.next >= jb.count {
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
 			continue
 		}
-		if fromView && w.nodes[jb.node].offAfter {
+		if fromView && jb.byIndex && w.nodes[jb.node].offAfter {
 			// The rest of a big parent's children, past one off
 			// screen, wait with what isn't showing.
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
 			w.later = append(w.later, jb)
 			continue
 		}
-		j, made := w.newNode(jb.node, "", jb.next)
-		if !made {
+		if w.nodes[jb.node].Depth+1 > w.limits.Depth {
+			w.setCut("depth")
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
 			continue
 		}
-		jb.next++
-		stack := &w.later
-		if fromView {
-			stack = &w.inView
+		if len(w.nodes) >= w.limits.Nodes {
+			w.setCut("nodes")
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
+			continue
 		}
-		*stack = append(*stack, jb, job{node: j})
+		if fromView && w.cursorPaused(jb) {
+			continue
+		}
+		var path dbus.ObjectPath
+		if !jb.byIndex {
+			path = jb.kids[jb.next]
+		}
+		j, made := w.newNode(jb.node, path, jb.next)
+		if !made {
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
+			continue
+		}
+		if fromView {
+			w.nodes[jb.node].pending = append(w.nodes[jb.node].pending, jb.next)
+		}
+		jb.next++
+		if jb.next < jb.count {
+			(*stack)[idx] = jb
+		} else {
+			*stack = append((*stack)[:idx], (*stack)[idx+1:]...)
+		}
+		return j, true
+	}
+	return 0, false
+}
+
+// take takes the next node to read, with w.mu held; ok is false when the
+// walk is over. fromView reports whether the job came from inView. A
+// cursor makes its next child here.
+func (w *walk) take() (i int, fromView, ok bool) {
+	for {
+		if w.ctx.Err() != nil || w.failed != nil {
+			return 0, false, false
+		}
+		if len(w.inView) > 0 {
+			if i, ok := w.takeFrom(&w.inView, true); ok {
+				return i, true, true
+			}
+			if len(w.inView) == 0 {
+				continue
+			}
+			// Every remaining job in inView is a paused cursor, which
+			// has at least one child in flight (busyInView > 0).
+			w.cond.Wait()
+			continue
+		}
+		if w.busyInView > 0 {
+			// Wait for all showing reads to finish before off-screen
+			// jobs spend the node limit or bus time.
+			w.cond.Wait()
+			continue
+		}
+		if len(w.later) > 0 {
+			if i, ok := w.takeFrom(&w.later, false); ok {
+				return i, false, true
+			}
+			continue
+		}
+		if w.busy == 0 {
+			w.cond.Broadcast()
+			return 0, false, false
+		}
+		w.cond.Wait()
 	}
 }
 
 func (w *walk) worker() {
 	for {
 		w.mu.Lock()
-		i, ok := w.take()
+		i, fromView, ok := w.take()
 		if !ok {
 			w.mu.Unlock()
 			return
 		}
 		w.busy++
+		if fromView {
+			w.busyInView++
+		}
 		path := w.nodes[i].path
 		var parentPath dbus.ObjectPath
 		if path == "" {
@@ -739,6 +839,12 @@ func (w *walk) worker() {
 
 		w.mu.Lock()
 		w.busy--
+		if fromView {
+			w.busyInView--
+			if pa := w.nodes[i].parent; pa >= 0 {
+				removePending(&w.nodes[pa].pending, w.nodes[i].index)
+			}
+		}
 		switch {
 		case err != nil && i == 0 && w.ctx.Err() == nil:
 			w.failed = err // the document itself
@@ -751,10 +857,21 @@ func (w *walk) worker() {
 			w.nodes[i].read = true
 			showing := has(n.States, stateShowing)
 			if pa := w.nodes[i].parent; pa >= 0 {
+				p := &w.nodes[pa]
+				idx := w.nodes[i].index
 				if showing {
-					w.nodes[pa].kidShowing = true
-				} else if w.nodes[pa].kidShowing {
-					w.nodes[pa].offAfter = true
+					if !p.hasShowing || idx < p.firstShowing {
+						p.hasShowing = true
+						p.firstShowing = idx
+					}
+				} else {
+					if !p.hasOff || idx > p.maxOff {
+						p.hasOff = true
+						p.maxOff = idx
+					}
+				}
+				if p.hasShowing && p.hasOff && p.maxOff > p.firstShowing {
+					p.offAfter = true
 				}
 			}
 			stack := &w.later
@@ -762,21 +879,17 @@ func (w *walk) worker() {
 				stack = &w.inView
 			}
 			if kids == nil && count > 0 {
-				*stack = append(*stack, job{node: i, cursor: true, count: count})
-			}
-			var added []int
-			for _, k := range kids {
-				if k.Path == nullPath || k.Path == "" {
-					continue
+				*stack = append(*stack, job{node: i, cursor: true, byIndex: true, count: count})
+			} else if len(kids) > 0 {
+				paths := make([]dbus.ObjectPath, 0, len(kids))
+				for _, k := range kids {
+					if k.Path != nullPath && k.Path != "" {
+						paths = append(paths, k.Path)
+					}
 				}
-				j, made := w.newNode(i, k.Path, 0)
-				if !made {
-					break
+				if len(paths) > 0 {
+					*stack = append(*stack, job{node: i, cursor: true, kids: paths, count: len(paths)})
 				}
-				added = append(added, j)
-			}
-			for x := len(added) - 1; x >= 0; x-- { // the first child on top
-				*stack = append(*stack, job{node: added[x]})
 			}
 		}
 		w.cond.Broadcast()
