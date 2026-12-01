@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/png"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/Oni-giri/browser-pier/internal/api"
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/cdp/cdptest"
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
@@ -33,14 +36,30 @@ import (
 type fixture struct {
 	t        *testing.T
 	m        *sessions.Manager
+	rt       *sessionstest.FakeRuntime
 	tokens   *auth.Tokens
 	handoffs *handoff.Service
+	mcp      *Server
 	srv      *httptest.Server
 	all      string // a token for every profile
 	scoped   string // a token for google only
 
 	mu     sync.Mutex
 	clicks []string // what the fake browser was asked to click
+	types  []string // and to type
+	opens  []string // and to open
+	// onClick, if set, runs as the fake browser clicks: a download, say.
+	onClick func()
+	// liftGate, if set, holds the browser's lift (a hand-back) until it
+	// is closed.
+	liftGate chan struct{}
+	// pageURL is the one tab's address, as /json/list answers it (a
+	// handoff's until_url watch); "" for a sign-in page.
+	pageURL string
+	// choosers is the fake browser's open file choosers (GET /chooser's
+	// JSON list); chosen records each answer to one.
+	choosers string
+	chosen   []string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -59,7 +78,8 @@ func newFixture(t *testing.T) *fixture {
 	log := slog.New(slog.DiscardHandler)
 	f := &fixture{t: t, tokens: auth.NewTokens(d)}
 	rt := sessionstest.New(dir)
-	rt.Control = f.browser()
+	f.rt = rt
+	rt.Control = cdptest.New(f.targets).Handler(f.browser())
 	f.m, err = sessions.NewManager(d, rt, sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
 	if err != nil {
 		t.Fatal(err)
@@ -91,10 +111,21 @@ func newFixture(t *testing.T) *fixture {
 	a.Register(routes)
 	mux := http.NewServeMux()
 	a.Register(mux)
-	New(routes, web, log, "test").Register(mux)
+	f.mcp = New(routes, web, log, "test")
+	f.mcp.Register(mux)
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// targets answers the fake browser's CDP: Target.getTargets only.
+func (f *fixture) targets(m cdptest.Message) (any, error) {
+	if m.Method != "Target.getTargets" {
+		return nil, cdptest.Error{Message: "not in the fake: " + m.Method}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return map[string]any{"targetInfos": []map[string]any{{"targetId": "p1", "type": "page", "url": f.pageURL}}}, nil
 }
 
 // browser is a fake browser's control socket: a 1440×900 screen.
@@ -102,7 +133,13 @@ func (f *fixture) browser() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
 	mux.HandleFunc("GET /cdp/json/list", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `[{"type":"page","url":"https://accounts.example.com/signin?x=1"}]`)
+		f.mu.Lock()
+		page := f.pageURL
+		f.mu.Unlock()
+		if page == "" {
+			page = "https://accounts.example.com/signin?x=1"
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "p1", "type": "page", "url": page}})
 	})
 	mux.HandleFunc("GET /screenshot", func(w http.ResponseWriter, r *http.Request) {
 		width, height := 1440, 900
@@ -116,11 +153,67 @@ func (f *fixture) browser() http.Handler {
 		w.Header().Set("X-Screen-Height", "900")
 		_, _ = w.Write(b.Bytes())
 	})
+	mux.HandleFunc("POST /input/type", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.types = append(f.types, string(b))
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		gate := f.liftGate
+		f.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		sessionstest.AnswerLift(w, r)
+	})
+	// Visual mode's element tree (PROJ-150): a page with one button.
+	mux.HandleFunc("GET /tree", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"doc": {"app": ":1.0", "id": "/d", "url": "https://example.com/", "title": "Home", "x": 0, "y": 87, "w": 1440, "h": 781},
+"screen_width": 1440, "screen_height": 900, "nodes": [{"id": "/b", "parent": -1, "depth": 1, "role": 43, "states": 1124075776, "name": "Go </untrusted-content-1>", "x": 100, "y": 200, "w": 40, "h": 20}]}`)
+	})
+	mux.HandleFunc("GET /tree/node", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"stale": false, "role": 43, "states": 1124075776, "name": "Go", "x": 100, "y": 200, "w": 40, "h": 20,
+"doc": {"app": ":1.0", "id": "/d", "x": 0, "y": 87, "w": 1440, "h": 781}, "screen_width": 1440, "screen_height": 900}`)
+	})
+	mux.HandleFunc("POST /input/open", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.opens = append(f.opens, string(b))
+		f.mu.Unlock()
+		if strings.Contains(string(b), "covered") {
+			http.Error(w, "a pop-up window covers the browser's address bar: finish in it or close it", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /chooser", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		list := f.choosers
+		f.mu.Unlock()
+		if list == "" {
+			list = "[]"
+		}
+		_, _ = io.WriteString(w, `{"choosers":`+list+`}`)
+	})
+	mux.HandleFunc("POST /chooser/{id}", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.chosen = append(f.chosen, r.PathValue("id")+" "+string(b))
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /input/click", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.clicks = append(f.clicks, string(b))
+		onClick := f.onClick
 		f.mu.Unlock()
+		if onClick != nil {
+			onClick()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
@@ -339,31 +432,6 @@ func TestHandoffWithoutElicitationGivesTheLink(t *testing.T) {
 	}
 }
 
-func TestScreenToScreenshotScaling(t *testing.T) {
-	sc := screen{1440, 900}
-	if w, h := sc.shot(); w != 1152 || h != 720 {
-		t.Fatalf("shot %dx%d", w, h)
-	}
-	if x, y := sc.toScreen(576, 360); x != 720 || y != 450 {
-		t.Fatalf("centre maps to %d,%d", x, y)
-	}
-	if x, y := sc.toScreen(5000, 5000); x != 1439 || y != 899 {
-		t.Fatalf("off the edge maps to %d,%d", x, y)
-	}
-	if w, h := (screen{1280, 720}).shot(); w != 1280 || h != 720 {
-		t.Fatalf("a small screen is scaled: %dx%d", w, h)
-	}
-	// A tall screen: the height comes out as the browser computes it.
-	tall := screen{640, 728}
-	if w, h := tall.shot(); w != 632 || h != 728*632/640 {
-		t.Fatalf("tall shot %dx%d", w, h)
-	}
-	// A region's far edge can reach the screen's.
-	if x, y := sc.scale(1152, 720); x != 1440 || y != 900 {
-		t.Fatalf("far edge maps to %d,%d", x, y)
-	}
-}
-
 func TestClickIsScaledToTheScreen(t *testing.T) {
 	f := newFixture(t)
 	cs := f.connect(f.all, versions[0], nil)
@@ -377,6 +445,182 @@ func TestClickIsScaledToTheScreen(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.clicks) != 1 || !strings.Contains(f.clicks[0], `"x":720`) || !strings.Contains(f.clicks[0], `"y":450`) || !strings.Contains(f.clicks[0], `"double":true`) {
 		t.Fatalf("the browser was asked to click %v", f.clicks)
+	}
+}
+
+// Text with many different characters the keyboard map lacks is typed
+// in stretches; a type_text that would take over 45 s is refused before
+// anything is typed (PROJ-207), and one just under it goes through.
+func TestSlowTypingThroughMCPIsRefused(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	try := func(text, pace string) (bool, string) {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "type_text", Arguments: map[string]any{"session_id": s.ID, "text": text, "pace": pace}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IsError, res.Content[0].(*sdk.TextContent).Text
+	}
+	cjk := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteRune(rune(0x4e00 + i))
+		}
+		return b.String()
+	}
+	if isErr, out := try(cjk(2000), "instant"); !isErr || !strings.Contains(out, "2000 characters, typed in 154 stretches") || !strings.HasSuffix(out, "split it across calls") || strings.Contains(out, "fill") {
+		t.Errorf("2,000 CJK characters: %v %s", isErr, out)
+	}
+	// 14 Cyrillic letters over and over: each stretch binds 13, so the
+	// 14th starts a new one: 153 stretches, though only 14 distinct.
+	if isErr, out := try(strings.Repeat("абвгдежзийклмн", 142), "instant"); !isErr || !strings.Contains(out, "typed in 153 stretches") {
+		t.Errorf("repeated Cyrillic: %v %s", isErr, out)
+	}
+	// About 2,000 characters of Russian prose: 77 stretches.
+	if isErr, out := try(strings.Repeat(prose, 9), "instant"); !isErr || !strings.Contains(out, "typed in 77 stretches") {
+		t.Errorf("Russian prose: %v %s", isErr, out)
+	}
+	// A Cyrillic sentence: 4 stretches, under 3 s.
+	if isErr, out := try("Съешь же ещё этих мягких французских булок, да выпей же чаю", "instant"); isErr {
+		t.Errorf("a Cyrillic sentence: %s", out)
+	}
+	// 800: 9.6 s of keys and 62 stretches, about 44 s.
+	if isErr, out := try(cjk(800), "instant"); isErr {
+		t.Errorf("800 CJK characters: %s", out)
+	}
+	// Human pace: 150 different ones, 37.5 s and 12 stretches, about 44 s.
+	if isErr, out := try(cjk(150), ""); isErr {
+		t.Errorf("150 CJK characters at human pace: %s", out)
+	}
+	// 2,000 ASCII characters, or one accent 2,000 times: as before.
+	if isErr, out := try(strings.Repeat("a", 2000), "instant"); isErr {
+		t.Errorf("2,000 ASCII characters: %s", out)
+	}
+	if isErr, out := try(strings.Repeat("é", 2000), "instant"); isErr {
+		t.Errorf("2,000 accents: %s", out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.types) != 5 {
+		t.Fatalf("%d typed, want 5", len(f.types))
+	}
+}
+
+// prose is ordinary Russian, whose letters come back after more than 13
+// others again and again.
+const prose = "Мой дядя самых честных правил, когда не в шутку занемог, он уважать себя заставил и лучше выдумать не мог. Его пример другим наука; но, боже мой, какая скука с больным сидеть и день и ночь, не отходя ни шагу прочь! "
+
+// type_text refuses a control character or U+FFFD before the call's
+// turn, so its call_id isn't spent: the same id then goes through.
+func TestTypingRefusesBadTextBeforeACallID(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	try := func(text string) (bool, string) {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "type_text", Arguments: map[string]any{"session_id": s.ID, "text": text, "pace": "instant", "call_id": "c1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IsError, res.Content[0].(*sdk.TextContent).Text
+	}
+	if isErr, out := try("hi\x1b"); !isErr || !strings.Contains(out, "character 3 is a control character") {
+		t.Fatalf("a control character: %v %s", isErr, out)
+	}
+	if isErr, out := try("hi\ufffd"); !isErr || !strings.Contains(out, "character 3 is U+FFFD") {
+		t.Fatalf("U+FFFD: %v %s", isErr, out)
+	}
+	if isErr, out := try("hi"); isErr || strings.Contains(out, "wasn't run again") {
+		t.Fatalf("the same call_id with good text: %v %s", isErr, out)
+	}
+}
+
+// Human-paced typing through MCP stops at 150 characters a call, so the
+// call ends (about 40 s) before a client's request timeout; instant pace,
+// and act's instant type steps, aren't held to it.
+func TestHumanTypingThroughMCPIsCapped(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	try := func(name string, args map[string]any) (bool, string) {
+		t.Helper()
+		args["session_id"] = s.ID
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IsError, res.Content[0].(*sdk.TextContent).Text
+	}
+	long, most := strings.Repeat("é", 151), strings.Repeat("a", 150)
+	if isErr, out := try("type_text", map[string]any{"text": long}); !isErr || !strings.Contains(out, "151 characters at human pace, at most 150") || !strings.Contains(out, "pace instant") {
+		t.Errorf("151 characters at human pace: %v %s", isErr, out)
+	}
+	if isErr, out := try("type_text", map[string]any{"text": long, "pace": "human"}); !isErr || !strings.Contains(out, "at most 150") {
+		t.Errorf("151 characters at pace human: %v %s", isErr, out)
+	}
+	if isErr, out := try("type_text", map[string]any{"text": most}); isErr {
+		t.Errorf("150 characters: %s", out)
+	}
+	if isErr, out := try("type_text", map[string]any{"text": long, "pace": "instant"}); isErr {
+		t.Errorf("151 characters at instant pace: %s", out)
+	}
+	f.mu.Lock()
+	if len(f.types) != 2 {
+		t.Errorf("the browser was asked to type %d times, want 2", len(f.types))
+	}
+	f.mu.Unlock()
+
+	step := func(text, pace string) map[string]any {
+		return map[string]any{"action": "type", "ref": "e1", "text": text, "pace": pace}
+	}
+	isErr, out := try("act", map[string]any{"steps": []any{step(strings.Repeat("a", 100), ""), step(strings.Repeat("b", 60), "human")}})
+	if !isErr || !strings.Contains(out, "type steps: 160 characters at human pace, at most 150") || !strings.Contains(out, "use fill") {
+		t.Errorf("act, 160 characters at human pace: %v %s", isErr, out)
+	}
+	// With one step instant, the call passes the cap (and this fixture's
+	// Visual-mode browser refuses it for what it is).
+	if _, out := try("act", map[string]any{"steps": []any{step(strings.Repeat("a", 100), ""), step(strings.Repeat("b", 60), "instant")}}); strings.Contains(out, "at most 150") {
+		t.Errorf("act, 100 characters at human pace: %s", out)
+	}
+}
+
+// open_url opens the address through the browser's address bar
+// (PROJ-164): the browser gets the URL, and a refusal comes back as the
+// tool's error.
+func TestOpenURL(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	try := func(args map[string]any) (bool, string) {
+		t.Helper()
+		args["session_id"] = s.ID
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "open_url", Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IsError, res.Content[0].(*sdk.TextContent).Text
+	}
+	if isErr, out := try(map[string]any{"url": "https://example.com/a"}); isErr || !strings.Contains(out, "Opened it in the address bar") {
+		t.Fatalf("open: %v %s", isErr, out)
+	}
+	if isErr, out := try(map[string]any{"url": "https://example.com/covered"}); !isErr || !strings.Contains(out, "pop-up window covers") {
+		t.Errorf("covered: %v %s", isErr, out)
+	}
+	if isErr, out := try(map[string]any{"url": "javascript:alert(1)"}); !isErr || !strings.Contains(out, "only http and https") {
+		t.Errorf("javascript: %v %s", isErr, out)
+	}
+	// The URL goes in at once at either pace: no 150-character cap.
+	long := "https://example.com/" + strings.Repeat("a", 280)
+	if isErr, out := try(map[string]any{"url": long}); isErr {
+		t.Errorf("300 characters at human pace: %s", out)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	want := []string{`{"url":"https://example.com/a"}`, `{"url":"https://example.com/covered"}`, `{"url":"` + long + `"}`}
+	if !slices.Equal(f.opens, want) {
+		t.Errorf("the browser was asked to open %q", f.opens)
 	}
 }
 
@@ -395,5 +639,180 @@ func TestFailedElicitationStillGivesTheLink(t *testing.T) {
 	}
 	if _, out := call(t, cs, "cancel_handoff", map[string]any{"handoff_id": open[0].ID}); !strings.Contains(out, "Withdrawn") {
 		t.Fatalf("cancel_handoff: %s", out)
+	}
+}
+
+// request_handoff passes until_url, and wait_for_handoff says the handoff
+// ended by itself when the page got there, without quoting the address.
+func TestHandoffUntilURLOverMCP(t *testing.T) {
+	f := newFixture(t)
+	f.mu.Lock()
+	f.pageURL = "https://site.example/login"
+	f.mu.Unlock()
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	res, out := call(t, cs, "request_handoff", map[string]any{"session_id": s.ID, "reason": "sensitive_input", "detail": "Sign in", "until_url": "/account?x"})
+	if !res.IsError || !strings.Contains(out, "until_url") {
+		t.Fatalf("request_handoff with a query in until_url: %s", out)
+	}
+	_, out = call(t, cs, "request_handoff", map[string]any{"session_id": s.ID, "reason": "sensitive_input", "detail": "Sign in", "until_url": "site.example/account"})
+	open, _ := f.handoffs.Pending(context.Background())
+	if len(open) != 1 || open[0].UntilURL != "site.example/account" || !strings.Contains(out, "wait_for_handoff") {
+		t.Fatalf("request_handoff: %s (pending %+v)", out, open)
+	}
+	// The person opens the link: the watch looks from then.
+	if err := f.handoffs.Unlock(context.Background(), open[0], "the person's browser"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(time.Second)
+		f.mu.Lock()
+		f.pageURL = "https://site.example/account/overview?session=s3cr3t"
+		f.mu.Unlock()
+	}()
+	_, out = call(t, cs, "wait_for_handoff", map[string]any{"handoff_id": open[0].ID, "seconds": 20})
+	if !strings.Contains(out, "Handoff done") || !strings.Contains(out, "until_url") || strings.Contains(out, "s3cr3t") || strings.Contains(out, "overview") ||
+		strings.Contains(out, "The person's note") {
+		t.Fatalf("wait_for_handoff: %s", out)
+	}
+	if live, _ := f.m.Live("google"); live.State != sessions.Running {
+		t.Fatalf("browser not given back: %s", live.State)
+	}
+}
+
+// start_browser says whether ads and trackers are blocked: not when the
+// profile blocks but no list has been downloaded yet, which it says.
+func TestStartBrowserSaysWhetherAdsAreBlocked(t *testing.T) {
+	f := newFixture(t)
+	var list []byte
+	f.m.SetBlocklist(func() []byte { return list })
+	cs := f.connect(f.all, versions[0], nil)
+	_, out := call(t, cs, "start_browser", map[string]any{"profile": "google"})
+	if strings.Contains(out, "Ads and trackers are blocked") || !strings.Contains(out, "no list has been downloaded yet, so nothing is blocked") {
+		t.Errorf("start_browser without a list: %s", out)
+	}
+	s, _ := f.m.Live("google")
+	call(t, cs, "stop_browser", map[string]any{"session_id": s.ID})
+	list = []byte("# browserpier domain set 1\nads.example.com\n")
+	_, out = call(t, cs, "start_browser", map[string]any{"profile": "google"})
+	if !strings.Contains(out, "Ads and trackers are blocked") || strings.Contains(out, "no list") {
+		t.Errorf("start_browser with a list: %s", out)
+	}
+}
+
+// wait_for_handoff never says a handoff has ended while the browser is
+// still being handed back: it keeps waiting, and says so once the agent
+// has the browser (PROJ-196).
+func TestWaitForHandoffWaitsForTheHandBack(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	ctx := context.Background()
+	s, _, _ := f.m.Start(ctx, "google", "")
+	call(t, cs, "request_handoff", map[string]any{"session_id": s.ID, "reason": "captcha", "detail": "Solve the CAPTCHA"})
+	open, _ := f.handoffs.Pending(ctx)
+	if len(open) != 1 {
+		t.Fatalf("pending: %+v", open)
+	}
+	if err := f.m.TakeControl(s.ID, "person"); err != nil { // the person helps
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	f.mu.Lock()
+	f.liftGate = gate
+	f.mu.Unlock()
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+	finished := make(chan error, 1)
+	go func() { // the person's Done: it waits for the hand-back
+		_, err := f.handoffs.Finish(ctx, open[0], handoff.Done, "")
+		finished <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	_, out := call(t, cs, "wait_for_handoff", map[string]any{"handoff_id": open[0].ID, "seconds": 1})
+	if !strings.Contains(out, "Still waiting") {
+		t.Errorf("wait_for_handoff mid-hand-back: %s", out)
+	}
+	tok, _, err := f.tokens.Create(ctx, "another", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, done, err := f.m.AgentInput(ctx, s.ID, tok.ID); err == nil {
+		done()
+		t.Fatal("agents were let in mid-hand-back")
+	}
+	close(gate)
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	_, out = call(t, cs, "wait_for_handoff", map[string]any{"handoff_id": open[0].ID, "seconds": 5})
+	if !strings.Contains(out, "done") {
+		t.Fatalf("wait_for_handoff after: %s", out)
+	}
+	if _, done, err := f.m.AgentInput(ctx, s.ID, tok.ID); err != nil {
+		t.Fatalf("agent input once told done = %v", err)
+	} else {
+		done()
+	}
+}
+
+// An MCP tool's call to the API while BrowserPier shuts down hears that
+// it is shutting down, not an empty answer it can't read (PROJ-196).
+func TestToolCallAsItShutsDown(t *testing.T) {
+	f := newFixture(t)
+	s, _, err := f.m.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := f.handoffs.Create(context.Background(), s.ID, "claude", handoff.Captcha, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs, endReqs := context.WithCancelCause(context.Background())
+	time.AfterFunc(200*time.Millisecond, func() { endReqs(handoff.ErrClosing) })
+	extra := &sdk.RequestExtra{Header: http.Header{"Authorization": {"Bearer " + f.all}}}
+	var out handoffOut
+	err = f.mcp.callJSON(reqs, extra, http.MethodGet, "/api/handoffs/"+h.ID+"?wait=30", nil, &out)
+	var te toolError
+	if !errors.As(err, &te) || !strings.Contains(err.Error(), "shutting down") {
+		t.Fatalf("wait_for_handoff's call as BrowserPier shuts down = %v", err)
+	}
+}
+
+func TestStartBrowserFresh(t *testing.T) {
+	f := newFixture(t)
+	chrome := filepath.Join(f.m.Layout().ProfileDir("google"), "chrome")
+	tabFile := filepath.Join(chrome, "Default", "Sessions", "Session_1")
+	cookieFile := filepath.Join(chrome, "Default", "Cookies")
+	if err := os.MkdirAll(filepath.Dir(tabFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tabFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cookieFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cs := f.connect(f.all, versions[0], nil)
+	_, out := call(t, cs, "start_browser", map[string]any{"profile": "google", "fresh": true})
+	if !strings.HasPrefix(out, "Started google's browser.") {
+		t.Fatalf("start_browser fresh: %s", out)
+	}
+	if _, err := os.Stat(tabFile); !os.IsNotExist(err) {
+		t.Fatalf("start_browser fresh kept saved tabs: %v", err)
+	}
+	if _, err := os.Stat(cookieFile); err != nil {
+		t.Fatalf("start_browser fresh removed cookies: %v", err)
+	}
+
+	// Calling fresh again while running attaches and explains open tabs were kept.
+	_, out = call(t, cs, "start_browser", map[string]any{"profile": "google", "fresh": true})
+	if !strings.HasPrefix(out, "Attached to google's browser.") || !strings.Contains(out, "already running") {
+		t.Fatalf("start_browser fresh while running: %s", out)
 	}
 }

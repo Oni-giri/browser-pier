@@ -1,7 +1,8 @@
-// Command entrypoint is PID 1 of the browser container. It starts Xvfb and
-// Chromium, serves the control socket for the orchestrator, reaps every
-// orphaned process, and on SIGTERM closes Chromium gracefully so recent
-// cookie writes reach the profile before the container stops.
+// Command entrypoint is PID 1 of the browser container. It starts Xvfb, a
+// window manager and Chromium, serves the control socket for the
+// orchestrator, reaps every orphaned process, and on SIGTERM closes
+// Chromium gracefully so recent cookie writes reach the profile before the
+// container stops.
 //
 // Graceful means CDP's Browser.close: Chromium's SIGTERM handler exits
 // before the cookie store is flushed, which loses a login made in the
@@ -10,6 +11,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,16 +23,40 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/Oni-giri/browser-pier/internal/domainset"
 )
 
 func main() {
+	if check := checkMode(os.Args); check != nil {
+		os.Exit(check())
+	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if err := run(log); err != nil {
 		log.Error("exiting", "err", err)
 		os.Exit(1)
 	}
+}
+
+// checkMode is the short-lived check args ask for instead of the
+// browser, or nil. A check runs before anything of the browser's: no
+// mounts checked, no profile, no Xvfb or Chromium.
+func checkMode(args []string) func() int {
+	if len(args) != 2 {
+		return nil
+	}
+	switch args[1] {
+	case sandboxCheckArg:
+		return runSandboxCheck
+	case proxyCheckArg:
+		return func() int { return runProxyCheck(os.Stdout) }
+	case spareKeysArg:
+		return func() int { return runSpareKeys(os.Stdout) }
+	}
+	return nil
 }
 
 func run(log *slog.Logger) error {
@@ -64,21 +90,27 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The blocker is there even when off, so its controls answer the
+	// same either way.
+	var set *domainset.Set
+	if cfg.BlockAds {
+		// Blocking is a convenience, not a boundary: without a usable
+		// list the browser starts anyway, blocking nothing.
+		if set, err = readBlockFile(cfg.BlockFile); err != nil {
+			log.Warn("no ad and tracker list: nothing is blocked", "err", err)
+		} else {
+			log.Info("blocking ads and trackers", "names", set.Len())
+		}
+	}
+	fwd.block = newBlocker(set)
+	fwd.block.log = log
 	fln, err := net.Listen("tcp", forwarderAddr)
 	if err != nil {
 		return fmt.Errorf("start the proxy forwarder: %w", err)
 	}
 	defer func() { _ = fln.Close() }()
 	go fwd.serve(fln)
-	// The location lookup goes out the way pages do, through the upstream
-	// proxy if any, but to the endpoint the admin set, so unchecked.
-	lookupClient := &http.Client{}
-	if upstream != nil {
-		lookupClient.Transport = &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return fwd.connect(ctx, addr) }}
-	}
-	where, err := decideGeo(cfg, upstream != nil, func() (string, string, string, error) {
-		return lookupGeo(ctx, lookupClient, cfg.GeoURL)
-	})
+	where, err := decideGeo(cfg, upstream != nil, startLookup(ctx, fwd, cfg.GeoURL))
 	if err != nil {
 		return err
 	}
@@ -102,65 +134,174 @@ func run(log *slog.Logger) error {
 	}); err != nil {
 		return fmt.Errorf("xvfb: %w", err)
 	}
+	desktop, err := startDesktop(ctx, windowManager(where.env()), desktopReady, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	desktopStopping := make(chan struct{})
+	watchDesktop(log, desktop, desktopStopping)
+	defer func() {
+		close(desktopStopping)
+		desktop.stop(syscall.SIGTERM, 5*time.Second)
+	}()
 	// Chromium starts once the network has stopped changing, so its first
 	// page loads aren't cut off as the network "changes".
 	if err := settleNetwork(ctx, log, xvfb, 5*time.Second, ipv6Settled); err != nil {
 		return err
 	}
 
+	// The session bus and the file chooser portal come up before
+	// Chromium, which looks for the portal once, as it starts. Without
+	// them the browser doesn't start: Chromium would show its GTK dialog,
+	// which lets whoever drives it hand a page any file the browser can
+	// read, the profile's cookies included (PROJ-183), and it aborts when
+	// its bus goes anyway. In Visual mode Chromium's accessibility goes
+	// over the same bus, for the element tree (PROJ-150).
+	bus, portal, err := startChooser(ctx, log, cfg)
+	if err != nil {
+		return err
+	}
+	defer bus.stop()
+	defer portal.close()
+
 	chromium := exec.Command(chromiumBinary, chromiumArgs(cfg, smallShm())...)
-	chromium.Env = append(append(os.Environ(), "DISPLAY="+display), where.env()...)
-	fatal, err := watchFatal(chromium)
+	chromium.Env = chromiumEnv(os.Environ(), where.env(), bus, cfg.Visual)
+	fatal, err := watchFatal(chromium, func(msg string) { log.Warn(msg) })
 	if err != nil {
 		return fmt.Errorf("start Chromium: %w", err)
 	}
 	browser, err := spawn(chromium)
-	fatal.started()
+	pid := 0
+	if err == nil {
+		pid = chromium.Process.Pid
+	}
+	fatal.started(pid)
 	if err != nil {
 		return fmt.Errorf("start Chromium: %w", err)
 	}
-	client := &http.Client{Timeout: time.Second}
+	portal.setBrowser(browser.pid)
+	cdp := &http.Client{Timeout: time.Second}
 	if err := waitFor(ctx, browser, 30*time.Second, func() bool {
-		resp, err := client.Get("http://" + cdpAddr + "/json/version")
+		resp, err := cdp.Get("http://" + cdpAddr + "/json/version")
 		if err != nil {
 			return false
 		}
 		_ = resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	}); err != nil {
-		_ = closeChromium(browser, cdpAddr, cfg.StopTimeout)
-		return fmt.Errorf("chromium: %w%s", err, fatal.reason(true))
+		ended, exited := time.Now(), false
+		select {
+		case <-browser.done:
+			exited = true
+		default:
+		}
+		reason := giveUp(fatal, ended, exited, func() { _ = stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus) })
+		return fmt.Errorf("chromium: %w%s", err, reason)
 	}
 
 	ln, err := listenControl(cfg.ControlSocket)
 	if err != nil {
-		_ = closeChromium(browser, cdpAddr, cfg.StopTimeout)
+		_ = stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus)
 		return err
 	}
 	defer func() { _ = os.Remove(cfg.ControlSocket) }()
+	vis := newVisual(cfg.Width, cfg.Height)
+	if cfg.Visual {
+		vis.tree = newTreeReader(bus.address(), cfg.Width, cfg.Height)
+	}
 	srv := &http.Server{
 		Handler: newControlHandler(cdpAddr,
 			&streamer{command: func() *exec.Cmd { return exec.Command("gst-launch-1.0", streamArgs()...) }},
-			newVisual(cfg.Width, cfg.Height), fwd, where),
+			&streamer{command: func() *exec.Cmd { return exec.Command("gst-launch-1.0", recordArgs(cfg.Width, cfg.Height)...) },
+				contentType: "video/mp4", wait: 2 * time.Second},
+			vis, fwd, where, portal, "the file chooser portal isn't running in this browser"),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() { _ = srv.Serve(ln) }()
 	log.Info("ready", "screen", fmt.Sprintf("%dx%d", cfg.Width, cfg.Height), "control_socket", cfg.ControlSocket)
 
-	select {
-	case <-browser.done:
+	if !waitEnd(ctx, log, browser, bus) {
+		ended := time.Now()
 		_ = srv.Close()
-		return fmt.Errorf("chromium exited on its own: %s%s", describe(browser.status), fatal.reason(false))
-	case <-ctx.Done():
+		portal.browserExited()
+		why := ""
+		if busGone(bus) {
+			why = " (the session bus had exited, and Chromium aborts without it)"
+		}
+		return fmt.Errorf("chromium exited on its own: %s%s%s", describe(browser.status), why, fatal.reason(false, ended, true))
 	}
 
 	log.Info("stopping: closing Chromium", "timeout", cfg.StopTimeout)
 	_ = srv.Close()
-	if err := closeChromium(browser, cdpAddr, cfg.StopTimeout); err != nil {
+	if err := stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus); err != nil {
 		return err
 	}
 	log.Info("Chromium closed", "status", describe(browser.status))
 	return nil
+}
+
+// lookupClient is what the location lookup goes out with: the way pages
+// do, through the upstream proxy if any, but to the endpoint the admin
+// set, so unchecked, and following a redirect only on that endpoint's
+// host (lookupRedirect). The proxy check (proxycheck.go) uses it too, so
+// it predicts a start.
+func lookupClient(fwd *forwarder) *http.Client {
+	if fwd.upstream == nil {
+		var tr http.RoundTripper
+		if lookupRoots != nil {
+			t := http.DefaultTransport.(*http.Transport).Clone()
+			t.TLSClientConfig = &tls.Config{RootCAs: lookupRoots, MinVersion: tls.VersionTLS12}
+			tr = t
+		}
+		return &http.Client{Transport: tr, CheckRedirect: lookupRedirect}
+	}
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return fwd.connect(ctx, addr)
+	}}
+	if lookupRoots != nil {
+		tr.TLSClientConfig = &tls.Config{RootCAs: lookupRoots, MinVersion: tls.VersionTLS12}
+	}
+	return &http.Client{Transport: tr, CheckRedirect: lookupRedirect}
+}
+
+// tunnelTracked is lookupClient, and whether it has opened a connection
+// (through the proxy, a tunnel) yet.
+func tunnelTracked(fwd *forwarder) (*http.Client, *atomic.Bool) {
+	client := lookupClient(fwd)
+	var tunnel atomic.Bool
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		tr = &http.Transport{}
+		client.Transport = tr
+	}
+	dial := tr.DialContext
+	if dial == nil {
+		var d net.Dialer
+		dial = d.DialContext
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err == nil {
+			tunnel.Store(true)
+		}
+		return c, err
+	}
+	return client, &tunnel
+}
+
+// startLookup is a start's location lookup through fwd. A lookup whose
+// time runs out before the tunnel opened is the proxy's timeout, as in
+// the proxy check: the transport dials apart from the request, so the
+// forwarder's own deadline hasn't passed yet and gave no proxyError.
+func startLookup(ctx context.Context, fwd *forwarder, endpoint string) func() (ip, country, tz string, err error) {
+	client, tunnel := tunnelTracked(fwd)
+	return func() (string, string, string, error) {
+		ip, country, tz, err := lookupGeo(ctx, client, endpoint)
+		if err != nil && fwd.upstream != nil && proxyKind(err) == "" && checkReason(err, tunnel.Load()) == proxyTimeout {
+			err = &proxyError{kind: proxyTimeout, err: err}
+		}
+		return ip, country, tz, err
+	}
 }
 
 // prepareProfile checks the profile is writable and clears Chromium's
@@ -247,11 +388,17 @@ func listenControl(path string) (net.Listener, error) {
 	return ln, nil
 }
 
-// closeChromium closes Chromium through Browser.close over CDP at cdp and
-// waits up to timeout, then kills it. If CDP doesn't answer it falls back to
-// SIGTERM, which can lose recent cookie writes, so that is an error too:
-// nil means the profile is safely on disk.
+// closeChromium trims excess tabs to maxRestoredTabs, then closes Chromium
+// through Browser.close over CDP at cdp and waits up to timeout, then kills
+// it. Trimming is best-effort under its own short deadline so it can never
+// stop Browser.close from flushing cookies. If CDP doesn't answer it falls
+// back to SIGTERM, which can lose recent cookie writes, so that is an error
+// too: nil means the profile is safely on disk.
 func closeChromium(p *process, cdp string, timeout time.Duration) error {
+	trimCtx, trimCancel := context.WithTimeout(context.Background(), min(trimTabsTimeout, timeout))
+	_ = trimTabs(trimCtx, cdp, maxRestoredTabs)
+	trimCancel()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := closeBrowser(ctx, cdp)
 	cancel()
@@ -268,6 +415,7 @@ func closeChromium(p *process, cdp string, timeout time.Duration) error {
 // process is a child started through the reaper.
 type process struct {
 	cmd    *exec.Cmd
+	pid    int
 	done   chan struct{}
 	status syscall.WaitStatus // valid once done is closed
 }
@@ -286,11 +434,11 @@ func spawn(cmd *exec.Cmd) (*process, error) {
 	if !out || !errOut {
 		return nil, errors.New("spawn: output must go to a file")
 	}
-	exited, err := procs.start(cmd)
+	exited, pid, err := procs.startPid(cmd)
 	if err != nil {
 		return nil, err
 	}
-	p := &process{cmd: cmd, done: make(chan struct{})}
+	p := &process{cmd: cmd, pid: pid, done: make(chan struct{})}
 	go func() {
 		p.status = <-exited
 		close(p.done)

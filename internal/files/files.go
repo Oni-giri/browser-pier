@@ -15,6 +15,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -53,6 +54,9 @@ type Store struct {
 	dir      func(profile string) string // the profile's files folder
 	limit    int64                       // bytes per profile, both folders together; 0 is no limit
 	uid, gid int                         // the browser's user, who must be able to read uploads
+
+	mu   sync.Mutex
+	seen map[string]map[string]seen // by session: its downloads folder at its last notice
 }
 
 // New makes a Store. dir gives a profile's files folder; limit caps the
@@ -79,6 +83,11 @@ func (s *Store) open(profile, sub string) (*os.Root, error) {
 		return nil, err
 	}
 	defer func() { _ = files.Close() }()
+	// Not even a link that stays inside (uploads -> downloads): the
+	// folder itself must be a real one, as the browser checks too.
+	if fi, err := files.Lstat(sub); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		return nil, ErrNotFound
+	}
 	root, err := files.OpenRoot(sub)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
@@ -102,7 +111,35 @@ func (s *Store) List(profile string) ([]File, error) {
 	}
 	out := make([]File, 0, len(all))
 	for _, f := range all {
-		if !strings.HasSuffix(f.Name, partial) {
+		// Not a download under way, nor one of Chrome's hidden temporary
+		// files on the way to one.
+		if !strings.HasSuffix(f.Name, partial) && !strings.HasPrefix(f.Name, ".") {
+			out = append(out, f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Modified.After(out[j].Modified) })
+	return out, nil
+}
+
+// ListUploads returns the profile's uploads that a file chooser can be
+// answered with, newest first: regular files with a valid name (not an
+// upload under way, which starts with a dot), as Uploaded checks them.
+func (s *Store) ListUploads(profile string) ([]File, error) {
+	root, err := s.open(profile, Uploads)
+	if errors.Is(err, ErrNotFound) {
+		return []File{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	all, err := regularFiles(root)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]File, 0, len(all))
+	for _, f := range all {
+		if ValidName(f.Name) {
 			out = append(out, f)
 		}
 	}
@@ -178,6 +215,13 @@ func (s *Store) Delete(profile, name string) error {
 // Upload stores r as uploads/name (or "name (2)" and so on if taken), at
 // most max bytes, and returns the file and its path in the browser.
 func (s *Store) Upload(profile, name string, r io.Reader, max int64) (File, string, error) {
+	return s.UploadChecked(profile, name, r, max, nil)
+}
+
+// UploadChecked is Upload, calling check once the body has been read and
+// before the file is published or the cap is enforced. If check returns
+// an error, the temporary file is removed and nothing changes in uploads.
+func (s *Store) UploadChecked(profile, name string, r io.Reader, max int64, check func() error) (File, string, error) {
 	if !ValidName(name) {
 		return File{}, "", ErrBadName
 	}
@@ -213,6 +257,11 @@ func (s *Store) Upload(profile, name string, r io.Reader, max int64) (File, stri
 	if err != nil {
 		return File{}, "", err
 	}
+	if check != nil {
+		if err := check(); err != nil {
+			return File{}, "", err
+		}
+	}
 	final, err := publish(root, tmp, name)
 	if err != nil {
 		return File{}, "", err
@@ -230,6 +279,41 @@ func (s *Store) Upload(profile, name string, r io.Reader, max int64) (File, stri
 		}
 	}
 	return File{Name: final, Size: n, Modified: time.Now()}, path.Join(MountPoint, Uploads, final), nil
+}
+
+// Uploaded checks that uploads/name is a file the browser can be given
+// (PROJ-117): a plain name (ValidName), opened inside the uploads
+// folder's root without following a link, and a regular file. It returns
+// the file and its path in the browser, /files/uploads/<name>, the only
+// kind of path act's upload step hands to DOM.setFileInputFiles. A
+// symlink, a folder, a FIFO or a missing file is ErrNotFound.
+func (s *Store) Uploaded(profile, name string) (File, string, error) {
+	if !ValidName(name) {
+		return File{}, "", ErrBadName
+	}
+	root, err := s.open(profile, Uploads)
+	if err != nil {
+		return File{}, "", err
+	}
+	defer func() { _ = root.Close() }()
+	// os.Root follows a link that stays inside the folder, but the
+	// browser resolves the path in its own filesystem: the name itself
+	// must be a regular file, not a link of any kind (Lstat), and what is
+	// opened must be that same file.
+	link, err := root.Lstat(name)
+	if err != nil || !link.Mode().IsRegular() {
+		return File{}, "", ErrNotFound
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return File{}, "", ErrNotFound
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(link, info) {
+		return File{}, "", ErrNotFound
+	}
+	return File{Name: name, Size: info.Size(), Modified: info.ModTime()}, path.Join(MountPoint, Uploads, name), nil
 }
 
 // publish links tmp in as name, or name with " (2)", " (3)"… before its

@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -25,6 +25,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/Oni-giri/browser-pier/images/chromium"
+	"github.com/Oni-giri/browser-pier/internal/docker/memusage"
 )
 
 // Labels on every browser container.
@@ -44,8 +45,38 @@ const (
 // Spec versions browserConfig. It goes up when a browser running under the
 // previous definition mustn't be picked up after an update, so the
 // orchestrator stops it instead: 2 sends every page connection through the
-// egress filter (PROJ-26).
-const Spec = "2"
+// egress filter (PROJ-26); 3 starts a window manager with a taskbar and
+// sizes Chromium's window above it (PROJ-29); 4 reopens the last tabs and
+// keeps session-only cookies (RestoreOnStartup, PROJ-112), moves Visual
+// input at a hand's pace (PROJ-113), and blocks the ad and tracker list
+// in the egress forwarder, with BROWSERPIER_BLOCK_ADS and /proxy/exempt
+// (PROJ-119): the orchestrator relies on all three; 5 adds xclip and the
+// entrypoint's /input/clipboard and /input/paste, which the orchestrator
+// calls to empty the clipboard when a person's control ends (PROJ-194);
+// 6 adds the entrypoint's /record pipeline, which the recorder reads
+// (PROJ-23); 7 answers pages' file choosers through the container's
+// portal, with no GTK dialog left (PROJ-152, PROJ-181): a browser from
+// before it would keep the dialog, which can hand a page any file in the
+// container (PROJ-183); 8 adds the entrypoint's /input/live-type, which
+// the live view's Type button calls, so a person's typing doesn't wait
+// for an agent's shortcut gap (PROJ-151), and /input/open, which the open
+// action calls (PROJ-164): a browser from before either answers them 404;
+// 9 turns address-bar search suggestions off by managed policy
+// (PROJ-191): a browser from an older image would keep sending what is
+// typed into the address bar to the search engine; 10 runs Visual-mode
+// browsers with Chromium's accessibility on the session bus and the
+// entrypoint's /tree reader, and tells the container its mode
+// (BROWSERPIER_MODE), which visual_snapshot and click by ref rely on
+// (PROJ-150); 11 types characters the keyboard map lacks by binding them
+// to spare keys for the whole call, so none is dropped (PROJ-195); 12
+// fences a person's takeover as it ends (X-BrowserPier-Takeover,
+// X-BrowserPier-Fence): the orchestrator lets agents back in only once
+// the browser answers 200 with the fence, having refused whatever of
+// that takeover is still on its way and run the live input it had
+// queued; each cleanup (the lift, the clipboard's emptying) names its
+// takeover, leaving a later one alone (PROJ-196); 13 caps restored tabs at
+// graceful stop to the 5 most recently active ones (#210).
+const Spec = "13"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
@@ -93,12 +124,25 @@ type Client struct {
 	// seccompOpt is the security option that applies it: the JSON itself
 	// for Docker, a host path for Podman (see UseDataDir).
 	seccompOpt string
-	// apparmorOpt sets the containers' AppArmor profile, or is empty for
-	// the daemon's default (see UseDataDir).
-	apparmorOpt string
-	apparmor    string // the profile asked for (Options.AppArmor)
-	userns      string
-	instance    string
+	apparmor   string       // the profile asked for (Options.AppArmor)
+	plan       appArmorPlan // how to choose one (see planAppArmor)
+	// apparmorMu guards the choice, which a browser start may make again
+	// while it isn't settled (see selectAppArmor).
+	apparmorMu sync.Mutex
+	// apparmorOpt sets new containers' AppArmor profile, or is empty for
+	// the daemon's default.
+	apparmorOpt     string
+	apparmorSettled bool
+	apparmorNote    AppArmorNote // the last one logged
+	userns          string
+	user            string // uid:gid browsers run as, and the sandbox check
+	instance        string
+	// hostDataDir is the data dir as the daemon sees it, set by
+	// UseDataDir: the create guard checks browsers' mounts against it.
+	hostDataDir string
+	log         *slog.Logger
+	// proxyTestMu is held by the one proxy test running (TestProxy).
+	proxyTestMu sync.Mutex
 }
 
 // Options configure a Client.
@@ -111,9 +155,17 @@ type Options struct {
 	// Instance identifies this BrowserPier among others on the same
 	// Docker host; it only sees and removes its own containers.
 	Instance string
-	// AppArmor names the containers' AppArmor profile. Empty means none
-	// where the daemon uses AppArmor (see appArmorOpt).
+	// AppArmor names the containers' AppArmor profile. Empty means one is
+	// chosen to suit the host (see planAppArmor).
 	AppArmor string
+	// User is the uid:gid browsers run as; the sandbox check runs as it
+	// too. Required, numeric, and not root: the create guard refuses any
+	// other.
+	User string
+	// Log gets what's worth saying about the AppArmor choice, and what
+	// the daemon reports that isn't an error for the caller (see Stop).
+	// Nil discards it.
+	Log *slog.Logger
 }
 
 // New connects to the Docker daemon named by the usual DOCKER_* variables.
@@ -125,6 +177,14 @@ func New(o Options) (*Client, error) {
 	if o.Instance == "" {
 		return nil, errors.New("no instance ID set")
 	}
+	// What the create guard would refuse at every browser start, refused
+	// now instead.
+	if p := userProblem(o.User); p != "" {
+		return nil, fmt.Errorf("the browsers' user must be a numeric uid:gid other than root, each part below 2^32; %q %s", o.User, p)
+	}
+	if !ValidUsernsMode(o.UsernsMode) {
+		return nil, fmt.Errorf("the user namespace mode must be unset or keep-id (with uid, gid or size), got %q", o.UsernsMode)
+	}
 	var seccomp bytes.Buffer
 	if err := json.Compact(&seccomp, chromium.SeccompProfile); err != nil {
 		return nil, fmt.Errorf("embedded seccomp profile: %w", err)
@@ -133,26 +193,51 @@ func New(o Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{api: api, image: image, seccomp: seccomp.String(), seccompOpt: "seccomp=" + seccomp.String(), apparmor: o.AppArmor, userns: o.UsernsMode, instance: o.Instance}, nil
+	log := o.Log
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &Client{api: api, image: image, seccomp: seccomp.String(), seccompOpt: "seccomp=" + seccomp.String(),
+		apparmor: o.AppArmor, userns: o.UsernsMode, user: o.User, instance: o.Instance, log: log}, nil
 }
 
 // UseDataDir finishes setting up against the daemon, given the data dir as
 // this process and as the daemon see it. Podman's Docker API takes the
 // seccomp profile as a path rather than inline, so for Podman the profile
-// is written into the data dir and passed by its host path.
+// is written into the data dir and passed by its host path. It then picks
+// the browser containers' AppArmor profile, which may take starting a
+// short-lived container to check (see planAppArmor). It doesn't pull the
+// browser image for that: without it, the first browser start chooses.
 func (c *Client) UseDataDir(ctx context.Context, dataDir, hostDataDir string) error {
+	if !filepath.IsAbs(hostDataDir) {
+		return fmt.Errorf("the data dir's path on the Docker host must be absolute, got %q", hostDataDir)
+	}
+	c.hostDataDir = filepath.Clean(hostDataDir)
 	info, err := c.api.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return err
 	}
-	c.apparmorOpt = appArmorOpt(info.Info.SecurityOptions, c.apparmor, ubuntuUsernsRestriction())
 	v, err := c.api.ServerVersion(ctx, client.ServerVersionOptions{})
 	if err != nil {
 		return err
 	}
-	if !isPodman(v.Components) {
-		return nil
+	if isPodman(v.Components) {
+		if err := c.writeSeccomp(dataDir, hostDataDir); err != nil {
+			return err
+		}
 	}
+	// A proxy test cut short by a killed orchestrator left its container.
+	if err := c.RemoveProxyTest(ctx); err != nil {
+		c.log.Warn("removing a proxy test's leftover container", "err", err)
+	}
+	c.apparmorMu.Lock()
+	defer c.apparmorMu.Unlock()
+	c.plan = planAppArmor(info.Info.SecurityOptions, c.apparmor, ubuntuUsernsRestriction())
+	c.selectAppArmor(ctx, false)
+	return nil
+}
+
+func (c *Client) writeSeccomp(dataDir, hostDataDir string) error {
 	root, err := os.OpenRoot(dataDir)
 	if err != nil {
 		return err
@@ -167,77 +252,6 @@ func (c *Client) UseDataDir(ctx context.Context, dataDir, hostDataDir string) er
 	c.seccompOpt = "seccomp=" + filepath.Join(hostDataDir, "seccomp.json")
 	return nil
 }
-
-// restrictSysctl is Ubuntu's switch for its user namespace restriction.
-// Other kernels don't have it. A container sees the host's.
-const restrictSysctl = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-
-// RemoteDaemon reports whether the daemon may run on another kernel than
-// this process: whenever DOCKER_HOST is set, since even a unix socket can
-// be forwarded from elsewhere. Only the default socket counts as local.
-func RemoteDaemon() bool { return os.Getenv("DOCKER_HOST") != "" }
-
-// ubuntuUsernsRestriction reports whether the Docker host's kernel has
-// Ubuntu's user namespace restriction: "absent", or "present" (on, off,
-// unreadable, or a remote daemon's kernel, which can't be checked).
-func ubuntuUsernsRestriction() string {
-	if RemoteDaemon() {
-		return "present"
-	}
-	if _, err := os.Stat(restrictSysctl); errors.Is(err, fs.ErrNotExist) {
-		return "absent"
-	}
-	return "present"
-}
-
-// appArmorOpt is the browser containers' AppArmor option, given the
-// daemon's security options, the profile asked for and Ubuntu's restriction
-// (see ubuntuUsernsRestriction). Chromium's sandbox needs a user namespace:
-//   - Under AppArmor 4 without Ubuntu's restriction (Debian 13, umbrelOS
-//     2), Docker's docker-default has no userns rule and refuses it, while
-//     an unconfined process may create one. Browsers run unconfined on any
-//     AppArmor host without that restriction, since the version isn't
-//     visible from here: on AppArmor 3 (Debian 12) that's needless.
-//   - With Ubuntu's restriction, it's the other way round: an unconfined
-//     process gets a namespace without the capabilities the sandbox needs,
-//     and docker-default works. Browsers keep Docker's profile.
-//
-// The seccomp profile, dropped capabilities and no-new-privileges apply
-// either way. PROJ-37: ship our own profile, docker-default plus userns.
-func appArmorOpt(daemonOpts []string, profile, ubuntuRestriction string) string {
-	if profile != "" {
-		return "apparmor=" + profile
-	}
-	if ubuntuRestriction != "absent" {
-		return ""
-	}
-	// Only Docker's stock profile, reported as "name=apparmor" before Docker
-	// 29.x and "name=apparmor,profile=default" since. A default the admin
-	// set for the daemon ("name=apparmor,profile=/path") may allow userns,
-	// and is kept.
-	for _, o := range daemonOpts {
-		if o == "name=apparmor" || o == "name=apparmor,profile=default" {
-			return "apparmor=unconfined"
-		}
-	}
-	return ""
-}
-
-// Spec is the definition version this client labels its containers with:
-// docker.Spec, plus the AppArmor option when there is one, so that a
-// browser started under another AppArmor choice isn't picked up after a
-// restart (see sessions.Reconcile).
-func (c *Client) Spec() string {
-	if c.apparmorOpt == "" {
-		return Spec
-	}
-	return Spec + ";" + c.apparmorOpt
-}
-
-// AppArmor is the browser containers' AppArmor profile: "unconfined", a
-// profile's name, or empty for none on a daemon without AppArmor. Known
-// after UseDataDir.
-func (c *Client) AppArmor() string { return strings.TrimPrefix(c.apparmorOpt, "apparmor=") }
 
 func isPodman(components []system.ComponentVersion) bool {
 	for _, comp := range components {
@@ -262,22 +276,41 @@ func (c *Client) Ping(ctx context.Context) error {
 // Create creates a browser container, pulling the image first if Docker
 // doesn't have it.
 func (c *Client) Create(ctx context.Context, spec BrowserSpec) (string, error) {
-	cfg, host := browserConfig(c.image, c.seccompOpt, c.apparmorOpt, spec)
-	cfg.Labels[LabelInstance] = c.instance
-	cfg.Labels[LabelSpec] = c.Spec()
-	host.UsernsMode = container.UsernsMode(c.userns)
-	opts := client.ContainerCreateOptions{Name: spec.Name, Config: cfg, HostConfig: host}
-	res, err := c.api.ContainerCreate(ctx, opts)
+	// The body under the current AppArmor option goes through the guard
+	// first: choosing the option may pull the image, while the choice
+	// isn't settled, and a body the guard refuses mustn't get that far.
+	// The option chosen next is one the plan allows too, so a refusal here
+	// is about the body, not the option.
+	c.apparmorMu.Lock()
+	current := c.apparmorOpt
+	c.apparmorMu.Unlock()
+	if err := c.guardCreate(kindBrowser, c.browserCreateOptions(current, spec)); err != nil {
+		return "", err
+	}
+	opts := c.browserCreateOptions(c.appArmorForCreate(ctx), spec)
+	// Both attempts go through the guard; a refusal isn't NotFound, so it
+	// never leads to a pull.
+	res, err := c.create(ctx, kindBrowser, opts)
 	if cerrdefs.IsNotFound(err) {
 		if err := c.pull(ctx); err != nil {
 			return "", err
 		}
-		res, err = c.api.ContainerCreate(ctx, opts)
+		res, err = c.create(ctx, kindBrowser, opts)
 	}
 	if err != nil {
 		return "", err
 	}
 	return res.ID, nil
+}
+
+// browserCreateOptions is the body Create sends for spec, under the
+// AppArmor option opt.
+func (c *Client) browserCreateOptions(opt string, spec BrowserSpec) client.ContainerCreateOptions {
+	cfg, host := browserConfig(c.image, c.seccompOpt, opt, spec)
+	cfg.Labels[LabelInstance] = c.instance
+	cfg.Labels[LabelSpec] = specLabel(opt)
+	host.UsernsMode = container.UsernsMode(c.userns)
+	return client.ContainerCreateOptions{Name: spec.Name, Config: cfg, HostConfig: host}
 }
 
 func (c *Client) pull(ctx context.Context) error {
@@ -336,14 +369,49 @@ func browserConfig(image, seccompOpt, apparmorOpt string, spec BrowserSpec) (*co
 
 func (c *Client) Start(ctx context.Context, id string) error {
 	_, err := c.api.ContainerStart(ctx, id, client.ContainerStartOptions{})
-	return err
+	if !isAppArmorError(err) {
+		return err
+	}
+	c.apparmorMu.Lock()
+	defer c.apparmorMu.Unlock()
+	profile, auto := strings.TrimPrefix(c.apparmorOpt, "apparmor="), c.plan.try != nil
+	if auto {
+		// Unloaded since the check, say with apparmor_parser -R: check
+		// again before the next start.
+		c.apparmorSettled = false
+	}
+	return appArmorStartError(err, profile, auto)
 }
 
 // Stop asks the container to stop and returns once it has, killing it after
 // StopTimeout.
+//
+// An error from a stop that did leave the container stopped is logged, not
+// returned: the container has stopped all the same, and the session's
+// outcome comes from its exit status, which tells a clean close from a
+// kill. Rootless Podman on Ubuntu reports one when the host's AppArmor
+// profile for pasta keeps it from tearing down the network after the
+// last container stops (PROJ-64). By the time that error arrives, the
+// session's watcher may have seen the container exit and removed it, so a
+// container that is gone counts as stopped too, unless the stop itself
+// found no container.
 func (c *Client) Stop(ctx context.Context, id string) error {
 	_, err := c.api.ContainerStop(ctx, id, client.ContainerStopOptions{})
-	return err
+	if err == nil || ctx.Err() != nil || cerrdefs.IsNotFound(err) {
+		return err
+	}
+	state := "removed"
+	res, ierr := c.api.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	switch {
+	case cerrdefs.IsNotFound(ierr):
+	case ierr != nil || res.Container.State == nil || res.Container.State.Running:
+		return err
+	default:
+		state = string(res.Container.State.Status)
+	}
+	c.log.Warn("the browser container stopped, but Docker reported an error stopping it; check the host's container runtime",
+		"container", id, "state", state, "err", err)
+	return nil
 }
 
 // Wait blocks until the container isn't running and returns its exit code.
@@ -465,25 +533,5 @@ func User(uid, gid int) string { return strconv.Itoa(uid) + ":" + strconv.Itoa(g
 // MemoryUsage is how much memory the container uses now, counted as
 // docker stats does: usage less the page cache the kernel can drop.
 func (c *Client) MemoryUsage(ctx context.Context, id string) (int64, error) {
-	res, err := c.api.ContainerStats(ctx, id, client.ContainerStatsOptions{})
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = res.Body.Close() }()
-	var s container.StatsResponse
-	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&s); err != nil {
-		return 0, err
-	}
-	return memoryInUse(s.MemoryStats), nil
-}
-
-func memoryInUse(m container.MemoryStats) int64 {
-	used := m.Usage
-	// cgroup v2 calls it inactive_file, v1 total_inactive_file.
-	for _, k := range []string{"inactive_file", "total_inactive_file"} {
-		if v, ok := m.Stats[k]; ok && v < used {
-			return int64(used - v) //nolint:gosec // v < used
-		}
-	}
-	return int64(used) //nolint:gosec // memory sizes fit
+	return memusage.Read(ctx, c.api.ContainerStats, id)
 }

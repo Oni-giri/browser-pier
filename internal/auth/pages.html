@@ -12,7 +12,7 @@
 <body>
 <div class="sign">
   <div class="sign-main">
-    <a class="logo" href="/"><svg width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="#0F172A"/><path d="M5 12h18M8 12v9M14 12v9M20 12v9" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/><circle cx="20" cy="6.5" r="2.2" fill="#2F6BFF"/></svg>BrowserPier</a>
+    <a class="logo" href="/"><svg width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="#0F172A"/><path class="logo-mark" d="M5.5 13.8h17M8.5 5.6v13M14 13.8v4.8M19.5 13.8v4.8" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/><polygon points="10.8,5.4 21.5,5.4 19,8.1 21.5,10.8 10.8,10.8" fill="#2F6BFF"/><path d="M5.5 22.2q4.25-1.5 8.5 0t8.5 0" fill="none" stroke="#2F6BFF" stroke-width="2" stroke-linecap="round"/></svg>BrowserPier</a>
     <main class="sign-form">{{template "body" .}}</main>
     <p class="caption">Self-hosted</p>
   </div>
@@ -41,6 +41,19 @@
 <label class="check"><input type="checkbox" name="remember" value="1"{{if .Remember}} checked{{end}}> Remember this device for 30 days</label>
 <button class="btn primary wide" type="submit">Continue <kbd>↵</kbd></button>
 </form>
+{{end}}
+
+{{define "code-body"}}
+<h1>Enter your code</h1>
+<p>Open your authenticator app and enter the 6‑digit code for BrowserPier.</p>
+<form method="post" action="/login/code">
+<label for="code">Code</label>
+<input class="input mono{{if .Error}} bad{{end}}" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="40" required autofocus{{if .Error}} aria-invalid="true" aria-describedby="error"{{end}}>
+{{if .Error}}<div id="error" class="error" role="alert">{{.Error}}</div>{{end}}
+<p class="hint">Lost your phone? Use a recovery code, or reset from the server: see <a href="https://github.com/Oni-giri/browser-pier/blob/main/deploy/README.md#two-step-sign-in">the docs</a>.</p>
+<button class="btn primary wide" type="submit">Sign in <kbd>↵</kbd></button>
+</form>
+<p class="alt"><a href="/login{{with .Next}}?next={{.}}{{end}}">Back to the password</a></p>
 {{end}}
 
 {{define "setup-body"}}

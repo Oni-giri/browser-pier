@@ -32,10 +32,13 @@ const forwarderAddr = "127.0.0.1:1080"
 // Chromium sends host names over SOCKS5, and the upstream proxy resolves
 // them: nothing resolves DNS locally, so lookups don't leak around it.
 // Without one, the forwarder resolves names itself, checks every address
-// and connects to the ones it checked.
+// and connects to the ones it checked. With the profile's ad and tracker
+// list on, it also refuses names on the list (block.go), before any lookup
+// or upstream dial.
 type forwarder struct {
 	upstream *url.URL // nil: connect directly
 	policy   egressPolicy
+	block    *blocker // nil: no list
 	dialer   net.Dialer
 	lookup   func(ctx context.Context, host string) ([]netip.Addr, error)
 	up, down atomic.Int64 // bytes sent and received
@@ -117,8 +120,13 @@ func (f *forwarder) handle(client net.Conn) {
 			code = 0x02 // not allowed by ruleset
 			f.refused.Add(1)
 			f.log.Info("refused a connection to the local network", "to", addr)
+		case errors.Is(err, errBlocked):
+			code = 0x02
+			f.block.blocked.Add(1)
 		case f.upstream != nil:
-			f.log.Warn("proxy: upstream refused a connection", "err", err)
+			// err is a proxyError, in BrowserPier's own words: this line
+			// can end up in what agents are told of a session (LastLog).
+			f.log.Warn("proxy: upstream refused a connection", "kind", proxyKind(err), "err", err)
 		}
 		_, _ = client.Write([]byte{0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		_ = client.Close()
@@ -219,6 +227,12 @@ func (f *forwarder) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if localhostName(host) {
 		return nil, fmt.Errorf("%w: %s", errRefused, host)
 	}
+	// Names only: an address was judged above, by the policy alone. The
+	// list is checked before the name is looked up or sent upstream, so a
+	// blocked name doesn't even leave the container.
+	if f.block.blocks(host) {
+		return nil, fmt.Errorf("%w: %s", errBlocked, host)
+	}
 	if f.upstream != nil {
 		// The upstream resolves the name, on its own network, which is
 		// what the profile's proxy is for. Looking it up here to check it
@@ -249,23 +263,32 @@ func (f *forwarder) dial(ctx context.Context, addr string) (net.Conn, error) {
 
 // connect opens a connection to addr through the upstream proxy, or
 // straight to it without one. It checks nothing: dial does, for pages.
+// An error reaching or going through the upstream is a *proxyError,
+// which says what kind of failure it was, in BrowserPier's words only.
 func (f *forwarder) connect(ctx context.Context, addr string) (net.Conn, error) {
 	if f.upstream == nil {
 		return f.dialer.DialContext(ctx, "tcp", addr)
 	}
 	conn, err := f.dialer.DialContext(ctx, "tcp", f.upstream.Host)
 	if err != nil {
-		return nil, err
+		return nil, &proxyError{kind: failKind(err, proxyUnreachable), err: err}
 	}
 	if f.upstream.Scheme == "https" {
 		tc := tls.Client(conn, &tls.Config{ServerName: f.upstream.Hostname(), MinVersion: tls.VersionTLS12})
 		if err := tc.HandshakeContext(ctx); err != nil {
 			_ = conn.Close()
-			return nil, err
+			return nil, &proxyError{kind: failKind(err, proxyTLS), err: err}
 		}
 		conn = tc
 	}
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	// The handshake with the proxy ends 30 s after the dial began, or at
+	// the caller's deadline if sooner (the dial counts against both): a
+	// proxy that never answers is then a timeout, not a hang.
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
 	if f.upstream.Scheme == "socks5" {
 		err = socks5Connect(conn, addr, f.upstream.User)
 	} else {
@@ -273,10 +296,75 @@ func (f *forwarder) connect(ctx context.Context, addr string) (net.Conn, error) 
 	}
 	if err != nil {
 		_ = conn.Close()
+		var pe *proxyError
+		if !errors.As(err, &pe) {
+			// Cut off or garbled: the proxy answered, but no tunnel.
+			err = &proxyError{kind: failKind(err, proxyRefused), err: err}
+		}
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
+}
+
+// The kinds of proxyError: a fixed set, which the proxy check reports
+// (proxycheck.go) instead of any text.
+const (
+	proxyUnreachable = "unreachable" // the name doesn't resolve, or nothing answers
+	proxyTLS         = "tls_proxy"   // the TLS handshake with an https proxy failed
+	proxyAuth        = "auth"        // 407, or SOCKS5 refusing the method or the credentials
+	proxyRefused     = "refused"     // the proxy answered but opened no tunnel
+	proxyTimeout     = "timeout"     // the deadline passed
+)
+
+// proxyError is a failure reaching the upstream proxy or getting a
+// tunnel through it. Its text is BrowserPier's own, never the cause's:
+// a dial or TLS error names the proxy's host, port or address, and a
+// proxy's reason phrase is its own words. The text reaches the browser's
+// log, whose last line agents are shown (a failed start's error and
+// last_log, PROJ-205), so it names only the kind of failure, and a
+// detail BrowserPier wrote itself (an HTTP status code, a SOCKS5 reply
+// code). The proxy check reports only the kind.
+type proxyError struct {
+	kind string
+	msg  string // BrowserPier's own words; "" for the kind's phrase
+	err  error  // the cause, for errors.Is; its text is never shown
+}
+
+// proxyPhrases are the kinds' texts.
+var proxyPhrases = map[string]string{
+	proxyUnreachable: "couldn't reach the proxy",
+	proxyTLS:         "the TLS handshake with the proxy failed",
+	proxyAuth:        "the proxy refused the credentials",
+	proxyRefused:     "the proxy opened no tunnel",
+	proxyTimeout:     "the proxy didn't answer in time",
+}
+
+func (e *proxyError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	return proxyPhrases[e.kind]
+}
+
+func (e *proxyError) Unwrap() error { return e.err }
+
+// proxyKind is err's proxyError kind, or "".
+func proxyKind(err error) string {
+	var pe *proxyError
+	if errors.As(err, &pe) {
+		return pe.kind
+	}
+	return ""
+}
+
+// failKind is kind, unless err is a deadline passing.
+func failKind(err error, kind string) string {
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return proxyTimeout
+	}
+	return kind
 }
 
 // httpConnect asks an HTTP proxy for a tunnel to addr.
@@ -299,7 +387,12 @@ func httpConnect(conn net.Conn, addr string, user *url.Userinfo) error {
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("the proxy answered %s", resp.Status)
+		kind := proxyRefused
+		if resp.StatusCode == http.StatusProxyAuthRequired {
+			kind = proxyAuth
+		}
+		// The code only: the reason phrase is the proxy's own words.
+		return &proxyError{kind: kind, msg: fmt.Sprintf("the proxy answered %d", resp.StatusCode)}
 	}
 	return nil
 }
@@ -338,13 +431,19 @@ func socks5Connect(conn net.Conn, addr string, user *url.Userinfo) error {
 		return err
 	}
 	if reply[0] != 0x05 || reply[1] != method {
-		return errors.New("the SOCKS5 proxy refused our authentication method")
+		// Not SOCKS5 at all is no tunnel; a SOCKS5 proxy that wants
+		// another method wants credentials, or others.
+		kind := proxyAuth
+		if reply[0] != 0x05 {
+			kind = proxyRefused
+		}
+		return &proxyError{kind: kind, msg: "the SOCKS5 proxy refused our authentication method"}
 	}
 	if user != nil {
 		pass, _ := user.Password()
 		name := user.Username()
 		if len(name) > 255 || len(pass) > 255 {
-			return errors.New("SOCKS5 username or password over 255 bytes")
+			return &proxyError{kind: proxyAuth, msg: "SOCKS5 username or password over 255 bytes"}
 		}
 		msg := append([]byte{0x01, byte(len(name))}, name...) //nolint:gosec // checked ≤ 255 above
 		msg = append(append(msg, byte(len(pass))), pass...)   //nolint:gosec // checked ≤ 255 above
@@ -355,7 +454,7 @@ func socks5Connect(conn net.Conn, addr string, user *url.Userinfo) error {
 			return err
 		}
 		if reply[1] != 0x00 {
-			return errors.New("the SOCKS5 proxy rejected the username or password")
+			return &proxyError{kind: proxyAuth, msg: "the SOCKS5 proxy rejected the username or password"}
 		}
 	}
 	if len(host) > 255 {
@@ -378,7 +477,7 @@ func socks5Connect(conn net.Conn, addr string, user *url.Userinfo) error {
 		return err
 	}
 	if head[1] != 0x00 {
-		return fmt.Errorf("the SOCKS5 proxy couldn't connect (code %d)", head[1])
+		return &proxyError{kind: proxyRefused, msg: fmt.Sprintf("the SOCKS5 proxy couldn't connect (code %d)", head[1])}
 	}
 	var skip int
 	switch head[3] {
@@ -415,5 +514,9 @@ func (c counter) Write(p []byte) (int, error) {
 // stats serves the counters on the control socket.
 func (f *forwarder) stats(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]int64{"bytes_sent": f.up.Load(), "bytes_received": f.down.Load(), "refused": f.refused.Load()})
+	out := map[string]int64{"bytes_sent": f.up.Load(), "bytes_received": f.down.Load(), "refused": f.refused.Load(), "blocked": 0, "block_list": 0}
+	if f.block != nil {
+		out["blocked"], out["block_list"] = f.block.blocked.Load(), int64(f.block.set.Len())
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }

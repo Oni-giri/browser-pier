@@ -43,7 +43,7 @@ func TestAgentLogsInThroughMCP(t *testing.T) {
 		t.Skip("BROWSERPIER_TEST_IMAGE not set; run `make test-docker`")
 	}
 	ctx := context.Background()
-	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
+	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), User: docker.User(os.Getuid(), os.Getgid()), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,15 +106,7 @@ func TestAgentLogsInThroughMCP(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	host := os.Getenv("BROWSERPIER_TEST_SITE_HOST")
-	if host == "" {
-		out, err := exec.Command("docker", "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}").Output()
-		if err != nil {
-			t.Fatalf("can't find the bridge gateway (%v); set BROWSERPIER_TEST_SITE_HOST", err)
-		}
-		host = strings.TrimSpace(string(out))
-	}
-	site := browsertest.NewSite(t, host)
+	site := browsertest.NewSite(t, browsertest.SiteHost(t))
 
 	f := &fixture{t: t, srv: srv}
 	cs := f.connect(secret, versions[0], func(r *sdk.ElicitRequest) (*sdk.ElicitResult, error) {

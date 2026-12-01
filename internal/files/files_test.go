@@ -161,6 +161,58 @@ func TestUpload(t *testing.T) {
 	}
 }
 
+// TestUploadedStaysInTheFolder is PROJ-117's confinement: act's upload
+// step only hands the browser a regular file in uploads, by its name.
+func TestUploadedStaysInTheFolder(t *testing.T) {
+	s, dir := setup(t, 0)
+	up := filepath.Join(dir, Uploads)
+	write(t, filepath.Join(up, "report.pdf"), "%PDF", 0)
+	write(t, filepath.Join(dir, "secret"), "outside", 0)
+	if err := os.Symlink(filepath.Join(dir, "secret"), filepath.Join(up, "link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("report.pdf", filepath.Join(up, "inside-link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(up, "passwd")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(up, "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(up, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, Downloads, "downloaded.pdf"), "dl", 0)
+
+	f, p, err := s.Uploaded("google", "report.pdf")
+	if err != nil || f.Name != "report.pdf" || f.Size != 4 || p != "/files/uploads/report.pdf" {
+		t.Fatalf("Uploaded = %+v, %q, %v", f, p, err)
+	}
+	for _, name := range []string{"link.pdf", "inside-link.pdf", "passwd", "folder", "fifo", "missing.pdf", "downloaded.pdf"} {
+		if _, p, err := s.Uploaded("google", name); !errors.Is(err, ErrNotFound) || p != "" {
+			t.Errorf("Uploaded(%q) = %q, %v; want ErrNotFound", name, p, err)
+		}
+	}
+	for _, bad := range []string{"../secret", "..", "a/b", `a\b`, "nul\x00.pdf", ".hidden", "", strings.Repeat("a", 256)} {
+		if _, p, err := s.Uploaded("google", bad); !errors.Is(err, ErrBadName) || p != "" {
+			t.Errorf("Uploaded(%q) = %q, %v; want ErrBadName", bad, p, err)
+		}
+	}
+	// The uploads folder replaced by a link out of the files folder.
+	if err := os.RemoveAll(up); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "report.pdf"), "outside", 0)
+	if err := os.Symlink(outside, up); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Uploaded("google", "report.pdf"); err == nil {
+		t.Error("followed an uploads folder that links out")
+	}
+}
+
 func TestEnforceEvictsOldestFirst(t *testing.T) {
 	s, dir := setup(t, 10)
 	write(t, filepath.Join(dir, Downloads, "a"), "aaaa", 3*time.Hour)
@@ -271,5 +323,53 @@ func TestUploadIsCountedOnce(t *testing.T) {
 	write(t, filepath.Join(dir, Uploads, ".upload-123"), "1234567890", 0)
 	if removed, err := s.Enforce("google"); err != nil || len(removed) != 0 {
 		t.Fatalf("Enforce removed %v, %v", removed, err)
+	}
+}
+
+// TestListUploads (PROJ-181): the person's picker lists what a chooser
+// can be answered with, newest first, and nothing else.
+func TestListUploads(t *testing.T) {
+	s, dir := setup(t, 0)
+	up := filepath.Join(dir, Uploads)
+	write(t, filepath.Join(up, "old.pdf"), "old", time.Hour)
+	write(t, filepath.Join(up, "new <b>.pdf"), "new", time.Minute)
+	write(t, filepath.Join(up, ".upload-123"), "partial", 0)
+	if err := os.Symlink("/etc/passwd", filepath.Join(up, "link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(up, "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListUploads("google")
+	if err != nil || len(got) != 2 || got[0].Name != "new <b>.pdf" || got[1].Name != "old.pdf" || got[1].Size != 3 {
+		t.Fatalf("ListUploads = %+v, %v", got, err)
+	}
+	if got, err := s.ListUploads("nobody"); err != nil || len(got) != 0 {
+		t.Fatalf("a profile with no files: %+v, %v", got, err)
+	}
+}
+
+func TestUploadCheckedRefusalLeavesNothing(t *testing.T) {
+	s, dir := setup(t, 10)
+	write(t, filepath.Join(dir, Uploads, "keep.txt"), "123456", time.Hour)
+	refused := errors.New("revoked")
+	_, _, err := s.UploadChecked("google", "blocked.txt", strings.NewReader("123456"), 100, func() error {
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("UploadChecked = %v, want %v", err, refused)
+	}
+	// Existing file wasn't evicted, blocked file wasn't published, and
+	// no temporary .upload-* file remains.
+	entries, err := os.ReadDir(filepath.Join(dir, Uploads))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keep.txt" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("uploads after refused UploadChecked = %v, want [keep.txt]", names)
 	}
 }

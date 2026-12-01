@@ -120,6 +120,49 @@ var migrations = []string{
 	ALTER TABLE profiles ADD COLUMN site_inferred TEXT NOT NULL DEFAULT '';
 	ALTER TABLE profiles ADD COLUMN icon_glyph TEXT NOT NULL DEFAULT '';
 	ALTER TABLE profiles ADD COLUMN icon_color TEXT NOT NULL DEFAULT '';`,
+
+	// A handoff can end by itself when the page reaches an address the
+	// agent gave (PROJ-118): the pattern, and whether it ended that way.
+	`ALTER TABLE handoffs ADD COLUMN until_url TEXT NOT NULL DEFAULT '';
+	ALTER TABLE handoffs ADD COLUMN auto_done INTEGER NOT NULL DEFAULT 0;`,
+
+	// Whether a profile's browser blocks ad and tracker domains (PROJ-119):
+	// off for the profiles that exist, which ran without it; new ones get
+	// the admin's default. And whether each session did, since an agent
+	// can turn it off for one session.
+	`ALTER TABLE profiles ADD COLUMN block_ads INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE sessions ADD COLUMN block_ads INTEGER NOT NULL DEFAULT 0;`,
+
+	// Whether BrowserPier typed a secret into a session's page (PROJ-125):
+	// the values live in memory only, so a browser that outlives the
+	// orchestrator with one is stopped when it is picked up, not answered
+	// for unscrubbed. Only the flag is stored, never a value.
+	`ALTER TABLE sessions ADD COLUMN had_fills INTEGER NOT NULL DEFAULT 0;`,
+
+	// PROJ-23: the profile's Record sessions setting, off until the admin
+	// turns it on.
+	`ALTER TABLE profiles ADD COLUMN record_sessions INTEGER NOT NULL DEFAULT 0;`,
+
+	// What {sticky} becomes in a profile's proxy (PROJ-153): empty for
+	// the profiles that exist, which get one the first time they need it.
+	`ALTER TABLE profiles ADD COLUMN sticky_token TEXT NOT NULL DEFAULT '';`,
+
+	// The admin's two-step recovery codes (PROJ-162), by their SHA-256:
+	// 80 random bits each, so a slow hash would add nothing. Each row goes
+	// when its code is used.
+	`CREATE TABLE admin_recovery_codes (
+		hash       TEXT PRIMARY KEY,
+		created_at INTEGER NOT NULL
+	);`,
+
+	// PROJ-196: the highest takeover a session handed out, saved before it
+	// is handed out, so a browser picked up after a restart can fence it
+	// and the takeovers after it number above it; and which time a session
+	// went to Needs help, and the time each handoff opened, so a
+	// handoff's end ends only its own help.
+	`ALTER TABLE sessions ADD COLUMN takeover_gen INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE sessions ADD COLUMN help_epoch INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE handoffs ADD COLUMN help_epoch INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

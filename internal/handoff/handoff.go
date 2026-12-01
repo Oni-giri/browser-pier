@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -23,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/notify"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/webrtc"
@@ -74,6 +75,8 @@ var (
 	ErrOpen         = errors.New("this browser already has a handoff open")
 	ErrOtherBrowser = errors.New("this link was opened in another browser")
 	ErrInUse        = errors.New("a person has opened this link; wait for them to hand back")
+	// ErrBadUntilURL wraps why an until_url pattern was refused.
+	ErrBadUntilURL = errors.New("until_url")
 )
 
 // Handoff is one request for help.
@@ -84,14 +87,24 @@ type Handoff struct {
 	Detail                 string
 	// Origin is the page's scheme and host, never its path or query,
 	// which the page controls and could word a phishing message with.
-	Origin      string
-	Policy      profiles.HandoffPolicy
-	Status      Status
-	Note        string // the person's, for the agent
+	Origin string
+	Policy profiles.HandoffPolicy
+	Status Status
+	Note   string // the person's, for the agent
+	// UntilURL, if set, ends the handoff as done once a tab reaches an
+	// address it is part of (see watch.go); Auto says it ended that way.
+	UntilURL    string
+	Auto        bool
 	PINFailures int
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	unlocked    bool // a browser has passed the policy check
+	// helpEpoch is which time the browser went to Needs help for this
+	// handoff (sessions.Manager.OpenHelp): its end ends only that help.
+	helpEpoch uint64
+	// Notified, set by Open only, says a handoff.requested event was
+	// queued for the admin's webhook: queued, not delivered.
+	Notified bool
 }
 
 // Service creates and tracks handoffs.
@@ -100,18 +113,105 @@ type Service struct {
 	m   *sessions.Manager
 	log *slog.Logger
 	now func() time.Time
+	// notify tells the admin's webhook; nil for none (SetNotifier).
+	notify *notify.Notifier
 	// beforeListen, if set, runs in Wait between its first read and
 	// registering to be woken (tests).
 	beforeListen func()
 
-	mu       sync.Mutex
-	waiters  map[string][]chan struct{}
+	// base ends every address watch when the service closes; watchPoll is
+	// how often a watch looks at the tabs (watchEvery; tests shorten it).
+	base      context.Context
+	closeBase context.CancelFunc
+	watchPoll time.Duration
+	watchWG   sync.WaitGroup
+	// endWG counts the ends under way (runEnd), the sweep (Sweep) and the
+	// waits (Wait), which Close waits for.
+	endWG sync.WaitGroup
+	// handBackWait bounds how long an explicit end (Finish, Withdraw)
+	// waits for the browser's hand-back (sessions.HandBackWait; tests
+	// shorten it).
+	handBackWait time.Duration
+
+	mu      sync.Mutex
+	waiters map[string][]chan struct{}
+	// ending are the handoffs whose end is under way (runEnd): one at a
+	// time per handoff, which any other end of it joins.
+	ending   map[string]*ending
 	viewers  map[string][]*webrtc.Viewer // live views opened through a handoff
 	checking map[string]int              // PIN checks under way, per handoff
+	watching map[string]*watch           // address watches, per handoff (watch.go)
 }
 
 func New(db *sql.DB, m *sessions.Manager, log *slog.Logger) *Service {
-	return &Service{db: db, m: m, log: log, now: time.Now, waiters: map[string][]chan struct{}{}, viewers: map[string][]*webrtc.Viewer{}, checking: map[string]int{}}
+	base, closeBase := context.WithCancel(context.Background())
+	s := &Service{db: db, m: m, log: log, now: time.Now, base: base, closeBase: closeBase, watchPoll: watchEvery, handBackWait: sessions.HandBackWait,
+		waiters: map[string][]chan struct{}{}, ending: map[string]*ending{}, viewers: map[string][]*webrtc.Viewer{}, checking: map[string]int{}, watching: map[string]*watch{}}
+	if m != nil {
+		m.OnEnd(s.sessionEnded)
+	}
+	return s
+}
+
+// sessionEnded cancels any pending handoff for sessionID as soon as its
+// browser stops, closing its live views and waking waiters without
+// waiting for the sweep (#269).
+func (s *Service) sessionEnded(sessionID string) {
+	s.mu.Lock()
+	if s.base.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.endWG.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.endWG.Done()
+		rows, err := s.db.QueryContext(s.base, `SELECT `+columns+` FROM handoffs WHERE session_id = ? AND status = 'pending'`, sessionID)
+		if err != nil {
+			return
+		}
+		var open []Handoff
+		for rows.Next() {
+			if h, err := scan(rows); err == nil {
+				open = append(open, h)
+			}
+		}
+		_ = rows.Close()
+		for _, h := range open {
+			_, _, _ = s.startEnd(h, endAs{status: Cancelled, note: "the browser stopped", how: endAny, stopped: true})
+		}
+	}()
+}
+
+// SetNotifier tells n of handoffs asked for, expired or cancelled by
+// wrong PINs. Call it before the service is used.
+func (s *Service) SetNotifier(n *notify.Notifier) { s.notify = n }
+
+// SetHandBackWait changes how long an explicit end (Finish, Withdraw)
+// waits for the browser's hand-back before it answers ErrHandingBack
+// (sessions.HandBackWait by default; tests shorten it). Call it before
+// the service is used.
+func (s *Service) SetHandBackWait(d time.Duration) { s.handBackWait = d }
+
+// Close stops every address watch and waits for them, and for the sweep,
+// the waits (Wait, which answer ErrClosing) and the ends under way
+// (runEnd), so nothing of the service touches the database once Close
+// has returned. Call it before the sessions manager closes and the
+// database does. Open handoffs stay open; the next start's sweep watches
+// them again.
+//
+// An end whose hand-back hasn't finished stops waiting for it and leaves
+// the handoff pending, saving nothing: its browser isn't fenced in this
+// process, so no agent is told it is over (done, say) on the strength of
+// it. The next start's Reconcile fences the browser, and the first read
+// of the handoff then ends it, cancelled, its browser no longer waiting
+// for its help (checkLive) (PROJ-196).
+func (s *Service) Close() {
+	s.mu.Lock() // so watch and startEnd, which check base under it, start nothing after
+	s.closeBase()
+	s.mu.Unlock()
+	s.watchWG.Wait()
+	s.endWG.Wait()
 }
 
 var rank = map[profiles.HandoffPolicy]int{profiles.PolicyLink: 0, profiles.PolicyPIN: 1, profiles.PolicySignIn: 2}
@@ -137,10 +237,28 @@ func hash(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Create opens a handoff for a running session and pauses the agent
+// Request is what an agent asks for when it opens a handoff.
+type Request struct {
+	SessionID string
+	Agent     string // the token's name
+	Reason    Reason
+	Detail    string
+	Require   profiles.HandoffPolicy // stricter than the profile's, or ignored
+	// UntilURL, if not empty, ends the handoff by itself once a tab
+	// reaches an address with it in its origin and path (CheckUntilURL).
+	UntilURL string
+}
+
+// Create opens a handoff with no until_url; see Open.
+func (s *Service) Create(ctx context.Context, sessionID, agent string, reason Reason, detail string, require profiles.HandoffPolicy) (Handoff, string, error) {
+	return s.Open(ctx, Request{SessionID: sessionID, Agent: agent, Reason: reason, Detail: detail, Require: require})
+}
+
+// Open opens a handoff for a running session and pauses the agent
 // (Needs help closes its connections). It returns the handoff and the
 // link's token, which is not stored.
-func (s *Service) Create(ctx context.Context, sessionID, agent string, reason Reason, detail string, require profiles.HandoffPolicy) (Handoff, string, error) {
+func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) {
+	sessionID, agent, reason, detail, require := r.SessionID, r.Agent, r.Reason, r.Detail, r.Require
 	if _, ok := reasons[reason]; !ok {
 		return Handoff{}, "", ErrBadReason
 	}
@@ -148,6 +266,10 @@ func (s *Service) Create(ctx context.Context, sessionID, agent string, reason Re
 		if _, ok := rank[require]; !ok {
 			return Handoff{}, "", ErrBadRequire
 		}
+	}
+	until, err := CheckUntilURL(r.UntilURL)
+	if err != nil {
+		return Handoff{}, "", err
 	}
 	detail = strings.TrimSpace(detail)
 	if len(detail) > 500 {
@@ -171,25 +293,73 @@ func (s *Service) Create(ctx context.Context, sessionID, agent string, reason Re
 	h := Handoff{
 		ID: "h_" + randomToken()[:16], SessionID: sessionID, Profile: sess.Profile, Agent: agent,
 		Reason: reason, Detail: detail, Origin: s.pageOrigin(ctx, sess.Profile),
-		Policy: Stricter(p.HandoffPolicy, require), Status: Pending, CreatedAt: now, ExpiresAt: now.Add(Lifetime),
+		Policy: Stricter(p.HandoffPolicy, require), Status: Pending, UntilURL: until, CreatedAt: now, ExpiresAt: now.Add(Lifetime),
 	}
 	token := randomToken()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	// The browser goes to Needs help for this handoff alone first: it
+	// refuses if another handoff has it there already (one that got in
+	// after the Running check), and the epoch it answers is stored with
+	// the handoff's row in the same insert, so no open handoff is ever
+	// stored without it: its end ends this help and no other.
+	epoch, err := s.m.OpenHelp(sessionID)
+	if err != nil {
+		if errors.Is(err, sessions.ErrHelpOpen) {
+			return Handoff{}, "", ErrOpen
+		}
+		return Handoff{}, "", err
+	}
+	h.helpEpoch = epoch
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.ID, h.SessionID, h.Profile, h.Agent, h.Reason, h.Detail, h.Origin, h.Policy, h.Status, hash(token),
-		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli()); err != nil {
+		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch); err != nil {
+		// No handoff, so no help: the browser is the agent's again.
+		_, _ = s.m.EndHandoff(sessionID, epoch)
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: handoffs.session_id") {
 			return Handoff{}, "", ErrOpen // another Create got in first
 		}
 		return Handoff{}, "", err
 	}
-	if _, err := s.m.SetNeedsHelp(sessionID, true); err != nil {
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM handoffs WHERE id = ?`, h.ID)
-		return Handoff{}, "", err
-	}
-	s.m.NoteAttention(sessionID, agent, "Paused, waiting for you: "+reason.Label())
-	s.log.Info("handoff opened", "handoff", h.ID, "profile", h.Profile, "agent", agent, "reason", reason, "policy", h.Policy)
+	s.m.NoteAttention(ctx, sessionID, agent, "Paused, waiting for you: "+reason.Label())
+	s.log.Info("handoff opened", "handoff", h.ID, "profile", h.Profile, "agent", agent, "reason", reason, "policy", h.Policy, "until_url", h.UntilURL != "")
+	s.watch(h)
+	h.Notified = s.tellRequested(h, token)
 	return h, token, nil
+}
+
+// tellRequested queues handoff.requested without waiting. The link goes
+// in it only for a PIN or sign-in handoff (its policy after Stricter):
+// opening one asks for the PIN or the password and unlocks nothing, so a
+// chat's preview fetch can't take it. A link-only handoff unlocks on the
+// first open, so the event links to the profile's page instead. The
+// token is never stored or logged; the event holds it in memory until
+// it is delivered.
+func (s *Service) tellRequested(h Handoff, token string) bool {
+	if s.notify == nil {
+		return false
+	}
+	link := ""
+	if h.Policy == profiles.PolicyPIN || h.Policy == profiles.PolicySignIn {
+		link = token
+	}
+	return s.notify.HandoffRequested(notifyInfo(h), link, func() bool {
+		// Get, not the row's status alone: a handoff whose time is up or
+		// whose browser stopped stays pending until something looks, and
+		// its link is no use. Get starts its end, as the sweep would; one
+		// that is ending is no longer open.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cur, err := s.Get(ctx, h.ID)
+		return err == nil && cur.Status == Pending && !s.isEnding(h.ID)
+	})
+}
+
+// notifyInfo is what an event says of a handoff: typed fields, the
+// token's name and the origin. Never Detail, Note or UntilURL, which an
+// agent, a person or a page wrote.
+func notifyInfo(h Handoff) notify.Handoff {
+	return notify.Handoff{ID: h.ID, Profile: h.Profile, Reason: string(h.Reason), ReasonLabel: h.Reason.Label(),
+		Policy: string(h.Policy), Agent: h.Agent, Origin: h.Origin, ExpiresAt: h.ExpiresAt}
 }
 
 // pageOrigin is the origin of the browser's current page, or "" if it
@@ -198,10 +368,7 @@ func (s *Service) Create(ctx context.Context, sessionID, agent string, reason Re
 func (s *Service) pageOrigin(ctx context.Context, profile string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	sock := s.m.Layout().ControlSocket(profile)
-	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-	}}}
+	c := controlClient(s.m.Layout().ControlSocket(profile))
 	defer c.CloseIdleConnections()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://control/cdp/json/list", nil)
 	resp, err := c.Do(req)
@@ -231,14 +398,14 @@ func Origin(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-const columns = `id, session_id, profile, agent, reason, detail, origin, policy, status, note, pin_failures, created_at, expires_at, browser_hash`
+const columns = `id, session_id, profile, agent, reason, detail, origin, policy, status, note, pin_failures, created_at, expires_at, browser_hash, until_url, auto_done, help_epoch`
 
 func scan(row interface{ Scan(...any) error }) (Handoff, error) {
 	var h Handoff
 	var created, expires int64
 	var browser string
 	err := row.Scan(&h.ID, &h.SessionID, &h.Profile, &h.Agent, &h.Reason, &h.Detail, &h.Origin, &h.Policy, &h.Status, &h.Note,
-		&h.PINFailures, &created, &expires, &browser)
+		&h.PINFailures, &created, &expires, &browser, &h.UntilURL, &h.Auto, &h.helpEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Handoff{}, ErrNotFound
 	}
@@ -247,7 +414,9 @@ func scan(row interface{ Scan(...any) error }) (Handoff, error) {
 	return h, err
 }
 
-// Get returns a handoff, expiring it first if its time is up.
+// Get returns a handoff as it stands, starting its end if its time is up
+// or its browser stopped (checkLive): a read, which never waits for a
+// browser.
 func (s *Service) Get(ctx context.Context, id string) (Handoff, error) {
 	h, err := scan(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM handoffs WHERE id = ?`, id))
 	if err != nil {
@@ -256,7 +425,7 @@ func (s *Service) Get(ctx context.Context, id string) (Handoff, error) {
 	return s.checkLive(ctx, h)
 }
 
-// ByToken finds the handoff a link points to.
+// ByToken finds the handoff a link points to: a read, as Get.
 func (s *Service) ByToken(ctx context.Context, token string) (Handoff, error) {
 	h, err := scan(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM handoffs WHERE token_hash = ?`, hash(token)))
 	if err != nil {
@@ -265,8 +434,11 @@ func (s *Service) ByToken(ctx context.Context, token string) (Handoff, error) {
 	return s.checkLive(ctx, h)
 }
 
-// Pending returns the open handoffs, oldest first, ending any whose time
-// is up or whose browser stopped.
+// Pending returns the open handoffs, oldest first, starting the end of
+// any whose time is up or whose browser stopped (checkLive). It never
+// waits for a browser: a handoff whose end is under way is listed as it
+// stands, still pending, and one that can't be checked is listed all the
+// same, logged, rather than hide the others.
 func (s *Service) Pending(ctx context.Context) ([]Handoff, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM handoffs WHERE status = 'pending' ORDER BY created_at`)
 	if err != nil {
@@ -286,12 +458,13 @@ func (s *Service) Pending(ctx context.Context) ([]Handoff, error) {
 	}
 	var out []Handoff
 	for _, h := range open {
-		h, err := s.checkLive(ctx, h)
+		cur, err := s.checkLive(ctx, h)
 		if err != nil {
-			return nil, err
+			s.log.Warn("checking a handoff", "handoff", h.ID, "err", fmt.Sprint(err))
+			cur = h
 		}
-		if h.Status == Pending {
-			out = append(out, h)
+		if cur.Status == Pending {
+			out = append(out, cur)
 		}
 	}
 	return out, nil
@@ -331,33 +504,64 @@ func (s *Service) Stats(ctx context.Context, since time.Time) (count int, median
 	return count, median, nil
 }
 
-// checkLive ends a pending handoff whose time is up or whose browser stopped.
+// checkLive is what every read of a handoff does: it starts the end of a
+// pending handoff whose time is up or whose browser stopped, or whose
+// browser no longer waits for its help (an end cut short by a restart, or
+// whose final status couldn't be saved), joining an end already under
+// way, and returns the handoff as it stands. It never waits for that end,
+// which waits for the browser's hand-back: until it is over, the handoff
+// reads as pending (PROJ-196). Only explicit ends wait (Finish, Withdraw).
 func (s *Service) checkLive(ctx context.Context, h Handoff) (Handoff, error) {
 	if h.Status.Final() {
 		return h, nil
 	}
-	if !s.now().Before(h.ExpiresAt) {
-		return s.finish(ctx, h, Expired, "")
+	var as endAs
+	switch {
+	case !s.now().Before(h.ExpiresAt):
+		as = endAs{status: Expired, how: endAny, tell: notify.HandoffExpired}
+	case !s.browserLive(ctx, h):
+		as = endAs{status: Cancelled, note: "the browser stopped", how: endAny, stopped: true}
+	case !s.isEnding(h.ID) && !s.m.WaitsForHelp(h.SessionID, h.helpEpoch):
+		as = endAs{status: Cancelled, note: "the browser stopped waiting for help", how: endAny}
+	default:
+		return h, nil
 	}
-	if sess, err := s.m.Get(ctx, h.SessionID); err != nil || !sess.State.Live() {
-		return s.finish(ctx, h, Cancelled, "the browser stopped")
-	}
-	return h, nil
+	_, cur, err := s.startEnd(h, as)
+	return cur, err
+}
+
+// browserLive reports whether h's browser still runs.
+func (s *Service) browserLive(ctx context.Context, h Handoff) bool {
+	sess, err := s.m.Get(ctx, h.SessionID)
+	return err == nil && sess.State.Live()
 }
 
 // Unlock binds the handoff to one browser, identified by the value of a
 // cookie only that browser holds. The first browser to pass the policy
-// check gets it; any other is refused, so the link works once.
+// check gets it; any other is refused, so the link works once. The
+// first one is noted in the agent log, once per handoff.
 func (s *Service) Unlock(ctx context.Context, h Handoff, browser string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE handoffs SET browser_hash = ? WHERE id = ? AND status = 'pending' AND (browser_hash = '' OR browser_hash = ?)`,
-		hash(browser), h.ID, hash(browser))
+	// Not one that is ending: under s.mu, as startEnd's checks are, so a
+	// withdrawal that found it unopened ends it unopened.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ending[h.ID] != nil {
+		return ErrOtherBrowser
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE handoffs SET browser_hash = ? WHERE id = ? AND status = 'pending' AND browser_hash = ''`,
+		hash(browser), h.ID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrOtherBrowser
+	if n, _ := res.RowsAffected(); n == 1 {
+		s.m.NoteHandoff(h.SessionID, openedLog)
+		return nil
 	}
-	return nil
+	// Already this browser's: unlocking again (a reload) is no news.
+	if s.Unlocked(ctx, h, browser) {
+		return nil
+	}
+	return ErrOtherBrowser
 }
 
 // Unlocked reports whether this browser holds the handoff.
@@ -377,6 +581,9 @@ func (s *Service) Unlocked(ctx context.Context, h Handoff, browser string) bool 
 func (s *Service) ReservePINTry(ctx context.Context, h Handoff) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ending[h.ID] != nil {
+		return false, nil // being handed back: no guess is counted
+	}
 	var failures int
 	err := s.db.QueryRowContext(ctx, `SELECT pin_failures FROM handoffs WHERE id = ? AND status = 'pending'`, h.ID).Scan(&failures)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -431,13 +638,17 @@ func (s *Service) PINWrong(ctx context.Context, h Handoff) (int, error) {
 	}
 	left := MaxPINFailures - h.PINFailures
 	if left <= 0 && !h.Status.Final() {
-		_, err := s.finish(ctx, h, Cancelled, "five wrong PINs")
+		// Its end starts; the guesser's request doesn't wait for the
+		// browser's hand-back (an admin may be driving it meanwhile).
+		_, _, err := s.startEnd(h, endAs{status: Cancelled, note: "five wrong PINs", how: endAny, logLine: pinsLog, tell: notify.HandoffCancelled})
 		return 0, err
 	}
 	return max(left, 0), nil
 }
 
-// Finish records the person's answer: done or can't, with a note.
+// Finish records the person's answer: done or can't, with a note. It is
+// an explicit end: it waits for the browser's hand-back, no longer than
+// ctx or handBackWait, and returns ErrHandingBack if that passes first.
 func (s *Service) Finish(ctx context.Context, h Handoff, status Status, note string) (Handoff, error) {
 	if status != Done && status != Cant {
 		return h, errors.New("status: want done or cant")
@@ -446,11 +657,14 @@ func (s *Service) Finish(ctx context.Context, h Handoff, status Status, note str
 	if len(note) > 1000 {
 		note = note[:1000]
 	}
-	return s.finish(ctx, h, status, note)
+	ctx, cancel := context.WithTimeout(ctx, s.handBackWait)
+	defer cancel()
+	return s.finish(ctx, h, status, note, "")
 }
 
 // Withdraw cancels a pending handoff at the agent's request; the agent
-// gets its browser back. A handoff already over is returned as it is.
+// gets its browser back. A handoff already over is returned as it is. It
+// waits for the hand-back as Finish does.
 //
 // Once a person has opened the link it is theirs until they hand back: an
 // agent taking the browser back then could read what they were typing.
@@ -459,43 +673,263 @@ func (s *Service) Withdraw(ctx context.Context, h Handoff, note string) (Handoff
 	if len(note) > 300 {
 		note = note[:300]
 	}
-	return s.end(ctx, h, Cancelled, note, true)
+	ctx, cancel := context.WithTimeout(ctx, s.handBackWait)
+	defer cancel()
+	return s.endSaying(ctx, h, Cancelled, note, endUnopened, withdrawnLog)
 }
 
 // finish ends a pending handoff, gives the browser back to the agent and
-// wakes anyone waiting.
-func (s *Service) finish(ctx context.Context, h Handoff, status Status, note string) (Handoff, error) {
-	return s.end(ctx, h, status, note, false)
+// wakes anyone waiting. tell is the event for the admin's webhook, "" for
+// none.
+func (s *Service) finish(ctx context.Context, h Handoff, status Status, note string, tell notify.Kind) (Handoff, error) {
+	return s.endWith(ctx, h, status, note, endAny, "", tell)
 }
 
-// end is finish; with unopened, only if no person has opened the link.
-func (s *Service) end(ctx context.Context, h Handoff, status Status, note string, unopened bool) (Handoff, error) {
-	query := `UPDATE handoffs SET status = ?, note = ?, finished_at = ? WHERE id = ? AND status = 'pending'`
-	if unopened {
-		query = `UPDATE handoffs SET status = ?, note = ?, finished_at = ? WHERE id = ? AND status = 'pending' AND browser_hash = ''`
-	}
-	res, err := s.db.ExecContext(ctx, query, status, note, s.now().UnixMilli(), h.ID)
-	if err != nil {
-		return h, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		// Someone else finished it first, or the condition didn't hold.
-		cur, err := scan(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM handoffs WHERE id = ?`, h.ID))
-		if err == nil && cur.Status == Pending {
-			return cur, ErrInUse
-		}
+// How end may end a handoff.
+type endHow int
+
+const (
+	endAny      endHow = iota // whatever stage it is at
+	endUnopened               // only if no person has opened the link
+	endAuto                   // as done, by its until_url, only before it expires
+)
+
+// endSaying is endWith telling the webhook nothing.
+func (s *Service) endSaying(ctx context.Context, h Handoff, status Status, note string, how endHow, logLine string) (Handoff, error) {
+	return s.endWith(ctx, h, status, note, how, logLine, "")
+}
+
+// endWith ends h as how says, with logLine what the agent log says, in
+// fixed words ("" for the status's own, finishedNotes), and tells the
+// webhook of tell ("" for nothing). It is for explicit ends, which wait;
+// reads only start an end (startEnd, through checkLive). The end runs on
+// its own (runEnd), once per handoff: an end asked for while one is under
+// way joins it, and gets its outcome, never undoing it, so a sweep and a
+// Get that both find it expired send one event. The handoff's status
+// turns final only once its browser is handed back (fenced, its
+// clipboard emptied, agents let in again), so whoever reads it final can
+// act on the browser at once; until then it reads as pending. endWith
+// waits for that, no longer than ctx: if ctx ends first it returns
+// ErrHandingBack, and the end goes on without it.
+func (s *Service) endWith(ctx context.Context, h Handoff, status Status, note string, how endHow, logLine string, tell notify.Kind) (Handoff, error) {
+	e, cur, err := s.startEnd(h, endAs{status: status, note: note, how: how, logLine: logLine, tell: tell})
+	if e == nil || err != nil {
 		return cur, err
 	}
-	h.Status, h.Note = status, note
-	s.m.ReleaseControl(h.SessionID)
-	if _, err := s.m.SetNeedsHelp(h.SessionID, false); err != nil && !errors.Is(err, sessions.ErrNotRunning) {
+	select {
+	case <-e.done:
+		return e.h, e.err
+	case <-ctx.Done():
+		return cur, ErrHandingBack
+	}
+}
+
+// ErrHandingBack: the handoff is ending, but its browser isn't handed
+// back yet; ask again shortly.
+var ErrHandingBack = sessions.ErrHandingBack
+
+// endAs is how an end ends a handoff: its final status and note, the
+// condition it ends it on, what the agent log says ("" for the status's
+// own), the webhook's event ("" for none), and whether the end is due to
+// the browser stopping (so open viewers are told the browser stopped).
+type endAs struct {
+	status  Status
+	note    string
+	how     endHow
+	logLine string
+	tell    notify.Kind
+	stopped bool
+}
+
+// ending is a handoff's end under way: done closes once it is over, with
+// the handoff as it ended (h) or why it couldn't (err).
+type ending struct {
+	done chan struct{}
+	h    Handoff
+	err  error
+}
+
+// startEnd starts ending handoff h, as endWith describes, unless an end of
+// it is under way, which it returns to join. It returns no ending, but
+// the handoff as it stands, if the handoff has ended already, or with
+// ErrInUse if how's condition doesn't hold (opened, for endUnopened;
+// expired, for endAuto). Its checks, and Unlock's, run under s.mu.
+func (s *Service) startEnd(h Handoff, as endAs) (*ending, Handoff, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.ending[h.ID]; e != nil {
+		return e, h, nil
+	}
+	if s.base.Err() != nil {
+		return nil, h, ErrClosing // the service is closing: the next start ends it
+	}
+	cur, err := scan(s.db.QueryRow(`SELECT `+columns+` FROM handoffs WHERE id = ?`, h.ID))
+	switch {
+	case err != nil:
+		return nil, h, err
+	case cur.Status.Final():
+		return nil, cur, nil // someone else ended it first
+	case as.how == endUnopened && cur.unlocked:
+		return nil, cur, ErrInUse
+	case as.how == endAuto && !s.now().Before(cur.ExpiresAt):
+		return nil, cur, ErrInUse
+	}
+	e := &ending{done: make(chan struct{})}
+	s.ending[h.ID] = e
+	s.endWG.Add(1)
+	go func() {
+		defer s.endWG.Done()
+		s.runEnd(e, cur, as)
+	}()
+	return e, cur, nil
+}
+
+// ErrClosing: the service is closing, and starts no end; ask again once
+// BrowserPier is back. The server also ends every request's context with
+// it as its cause as shutdown begins (cmd/browserpier's serve), so a
+// handler can tell a shutdown from a client that went away
+// (ShuttingDown).
+var ErrClosing = auth.ErrClosing
+
+// ShuttingDown reports whether ctx, a request's, ended because
+// BrowserPier is shutting down, not because its client went away: the
+// client is still there, and is answered 503.
+func ShuttingDown(ctx context.Context) bool {
+	return auth.ShuttingDown(ctx)
+}
+
+// ending reports whether an end of handoff id is under way.
+func (s *Service) isEnding(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ending[id] != nil
+}
+
+// runEnd is the end startEnd began: the browser stops waiting for this
+// handoff's help and is handed back, then the status turns final.
+func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
+	// The link is dead: so are the live views it opened.
+	s.closeViewers(h.ID, as.stopped)
+	// One step: the browser stops waiting for this handoff's help, so no
+	// live view of it can take control any more (TakeControlTurnByLink),
+	// and the control of the person helping, if any, begins to end. A
+	// take after this is someone else's, left alone, as is help another
+	// handoff asked for.
+	done, err := s.m.EndHandoff(h.SessionID, h.helpEpoch)
+	if errors.Is(err, sessions.ErrHandoffEnded) {
+		done, err = s.repairHelp(h)
+	}
+	if err != nil && !errors.Is(err, sessions.ErrNotRunning) {
 		s.log.Warn("handing the browser back", "handoff", h.ID, "err", err)
 	}
-	s.m.Note(h.SessionID, "", finishedNotes[status])
-	s.log.Info("handoff finished", "handoff", h.ID, "profile", h.Profile, "status", status)
+	if done != nil {
+		// However long the browser takes: a browser that never answers is
+		// still stopped (idle, for room, or by the admin), which ends it.
+		// Or the service closes (Close): the status is saved without it,
+		// and the next start's Reconcile fences the browser before any
+		// agent can use it.
+		select {
+		case <-done:
+		case <-s.base.Done():
+			select {
+			case <-done: // over just as the service closes: saved
+			default:
+				s.abandonEnd(e, h)
+				return
+			}
+		}
+	}
+	now := s.now()
+	auto := as.how == endAuto
+	res, err := s.db.Exec(`UPDATE handoffs SET status = ?, note = ?, finished_at = ?, auto_done = ? WHERE id = ? AND status = 'pending'`,
+		as.status, as.note, now.UnixMilli(), auto, h.ID)
+	var n int64
+	if err == nil {
+		n, _ = res.RowsAffected()
+	}
+	switch {
+	case err != nil:
+		// The next look at it ends it (checkLive): its browser no longer
+		// waits for its help.
+		s.log.Error("saving a handoff's end", "handoff", h.ID, "err", err)
+	case n == 0:
+		// Ended some other way meanwhile (a BrowserPier sharing the
+		// database, or a row changed by hand): as it is now.
+		if cur, gerr := scan(s.db.QueryRow(`SELECT `+columns+` FROM handoffs WHERE id = ?`, h.ID)); gerr == nil {
+			h = cur
+		}
+	default:
+		h.Status, h.Note, h.Auto = as.status, as.note, auto
+		logNote := finishedNotes[as.status]
+		switch {
+		case h.Auto:
+			logNote = autoDoneLog
+		case as.logLine != "":
+			logNote = as.logLine
+		}
+		// A handoff cancelled because its browser stopped ends after the
+		// session, where this does nothing: the session's own end says so
+		// (sessions, "Help request cancelled: the browser stopped").
+		s.m.NoteHandoff(h.SessionID, logNote)
+		s.log.Info("handoff finished", "handoff", h.ID, "profile", h.Profile, "status", as.status, "until_url_reached", h.Auto)
+	}
+	// Only the end whose update ended the handoff tells the webhook,
+	// queued before anyone waiting for the end hears it is over.
+	if err == nil && n == 1 {
+		switch as.tell {
+		case notify.HandoffExpired:
+			s.notify.HandoffExpired(notifyInfo(h))
+		case notify.HandoffCancelled:
+			s.notify.HandoffCancelled(notifyInfo(h))
+		}
+	}
+	e.h, e.err = h, err
+	s.mu.Lock()
+	delete(s.ending, h.ID)
+	s.mu.Unlock()
 	s.wake(h.ID)
-	return h, nil
+	close(e.done)
 }
+
+// abandonEnd lets go of end e of h as the service closes before its
+// browser was handed back (Close): the handoff stays pending, nothing is
+// saved, logged to the agent or told to the webhook.
+func (s *Service) abandonEnd(e *ending, h Handoff) {
+	s.log.Info("a handoff's end was left to the next start: BrowserPier is shutting down before its browser was handed back", "handoff", h.ID)
+	e.h, e.err = h, ErrClosing
+	s.mu.Lock()
+	delete(s.ending, h.ID)
+	s.mu.Unlock()
+	close(e.done)
+}
+
+// repairHelp ends the help a handoff's browser waits for when its epoch
+// isn't the handoff's (one stored by an older BrowserPier): only if that
+// help is no newer than the handoff's, so it can't be a later handoff's.
+// Logged.
+func (s *Service) repairHelp(h Handoff) (<-chan struct{}, error) {
+	cur, waiting := s.m.HelpEpoch(h.SessionID)
+	if !waiting || cur > h.helpEpoch {
+		return nil, nil // no help, or a later handoff's: left alone
+	}
+	s.log.Warn("a handoff ended without its browser's help epoch; ending the help it waits for all the same", "handoff", h.ID, "session", h.SessionID, "epoch", h.helpEpoch, "browser_epoch", cur)
+	return s.m.EndHandoff(h.SessionID, cur)
+}
+
+// AutoNote is the note of a handoff its until_url ended. It is fixed, so
+// it never quotes the address the person was on.
+const AutoNote = "the page reached a matching address"
+
+// autoDoneLog is what the agent log says then, without the address too.
+const autoDoneLog = "Handed back when the page reached the expected address"
+
+// What the agent log says when a link is opened, and why a handoff was
+// cancelled: fixed words, never the note, the detail or an address.
+const (
+	openedLog    = "The handoff link was opened"
+	withdrawnLog = "Help request withdrawn by the agent"
+	pinsLog      = "Help request cancelled: five wrong PINs"
+)
 
 // finishedNotes are what the agent log says when a handoff ends.
 var finishedNotes = map[Status]string{
@@ -506,18 +940,36 @@ var finishedNotes = map[Status]string{
 }
 
 func (s *Service) wake(id string) {
+	s.closeViewers(id, false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ch := range s.waiters[id] {
 		close(ch)
 	}
 	delete(s.waiters, id)
-	// The link is dead: so are the live views it opened.
-	for _, v := range s.viewers[id] {
-		v.Close()
-	}
+}
+
+// closeViewers ends what a handoff that has ended still has going: the
+// link is dead, so are the live views it opened, and its address watch.
+// When stopped is true, viewers are told the browser stopped (Stop) so
+// this converges with Relay.End instead of racing to cut off the notice.
+func (s *Service) closeViewers(id string, stopped bool) {
+	s.mu.Lock()
+	vs := slices.Clone(s.viewers[id])
 	delete(s.viewers, id)
 	delete(s.checking, id)
+	w := s.watching[id]
+	s.mu.Unlock()
+	if w != nil {
+		w.cancel()
+	}
+	for _, v := range vs {
+		if stopped {
+			go v.Stop()
+		} else {
+			v.Close()
+		}
+	}
 }
 
 // track remembers a live view opened through a handoff, to close it when
@@ -527,7 +979,7 @@ func (s *Service) track(id string, v *webrtc.Viewer) {
 	s.mu.Lock()
 	var status Status
 	err := s.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, id).Scan(&status)
-	if err != nil || status.Final() {
+	if err != nil || status.Final() || s.ending[id] != nil {
 		s.mu.Unlock()
 		v.Close()
 		return
@@ -535,7 +987,9 @@ func (s *Service) track(id string, v *webrtc.Viewer) {
 	s.viewers[id] = append(s.viewers[id], v)
 	s.mu.Unlock()
 	go func() {
-		<-v.Done()
+		// Listed until it has gone and handed its control back, so a
+		// reload of the page waits for that (replaceViewers).
+		<-v.Gone()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		list := s.viewers[id]
@@ -559,38 +1013,79 @@ func (s *Service) replaceViewers(ctx context.Context, h Handoff) {
 	s.mu.Lock()
 	old := slices.Clone(s.viewers[h.ID])
 	s.mu.Unlock()
-	if len(old) == 0 {
-		return
-	}
 	for _, v := range old {
 		v.Close()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// A view stays listed until it has handed its control back (track),
+	// even one already gone (a page closed, then reloaded): waiting for
+	// each to be gone waits for its hand-back's own end, so the new view
+	// finds the browser free. Bounded by the request and by
+	// sessions.HandBackWait, as a live view's own hand-back is: a browser
+	// that doesn't answer leaves the new view refused, not hanging.
+	ctx, cancel := context.WithTimeout(ctx, sessions.HandBackWait)
 	defer cancel()
 	for _, v := range old {
 		select {
-		case <-v.Done():
-		case <-ctx.Done():
-			return
-		}
-	}
-	for {
-		if sess, ok := s.m.Live(h.Profile); !ok || !sess.HumanControl {
-			return
-		}
-		select {
-		case <-time.After(20 * time.Millisecond):
+		case <-v.Gone():
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-// Wait returns the handoff once it's over, or as it stands after wait.
+func (s *Service) endingOf(id string) *ending {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ending[id]
+}
+
+// awaitSettled waits for an end still finishing its post-update steps (such
+// as queueing its webhook event) after writing the final status.
+func (s *Service) awaitSettled(ctx context.Context, id string, deadline <-chan time.Time) error {
+	e := s.endingOf(id)
+	if e == nil {
+		return nil
+	}
+	select {
+	case <-e.done:
+		return nil
+	case <-deadline:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.base.Done():
+		return ErrClosing
+	}
+}
+
+// Wait returns the handoff once it's over, or as it stands after wait,
+// never later. Over means its browser is handed back too: its status
+// turns final only then (runEnd). It is a read: once the handoff's time
+// is up it starts the end (checkLive) and goes on waiting for it, within
+// wait, but a browser that doesn't answer its hand-back holds it no
+// longer than that, and it answers pending.
 func (s *Service) Wait(ctx context.Context, id string, wait time.Duration) (Handoff, error) {
+	// Counted, so Close waits for it, and ended by Close: no wait reads
+	// the database once the service has closed.
+	s.mu.Lock()
+	if s.base.Err() != nil {
+		s.mu.Unlock()
+		return Handoff{}, ErrClosing
+	}
+	s.endWG.Add(1)
+	s.mu.Unlock()
+	defer s.endWG.Done()
+	deadline := time.NewTimer(max(wait, 0))
+	defer deadline.Stop()
 	h, err := s.Get(ctx, id)
-	if err != nil || h.Status.Final() || wait <= 0 {
+	if err != nil || wait <= 0 {
 		return h, err
+	}
+	if h.Status.Final() {
+		if werr := s.awaitSettled(ctx, id, deadline.C); werr != nil {
+			return h, werr
+		}
+		return h, nil
 	}
 	if s.beforeListen != nil {
 		s.beforeListen()
@@ -610,32 +1105,68 @@ func (s *Service) Wait(ctx context.Context, id string, wait time.Duration) (Hand
 		}
 		s.mu.Unlock()
 	}()
-	// It may have ended before we listened, waking nobody: read it again.
-	if h, err = s.Get(ctx, id); err != nil || h.Status.Final() {
-		return h, err
+	for {
+		// It may have ended before we listened, waking nobody: read it
+		// again. A read past its expiry starts its end.
+		if h, err = s.Get(ctx, id); err != nil {
+			return h, err
+		}
+		if h.Status.Final() {
+			if werr := s.awaitSettled(ctx, id, deadline.C); werr != nil {
+				return h, werr
+			}
+			return h, nil
+		}
+		// Wake by the expiry too, to start the end, so a waiter learns of
+		// it without polling; once it has passed, the end wakes us.
+		var expiry <-chan time.Time
+		if until := h.ExpiresAt.Sub(s.now()); until >= 0 {
+			t := time.NewTimer(until + 10*time.Millisecond)
+			defer t.Stop()
+			expiry = t.C
+		}
+		select {
+		case <-ch:
+			h, err = s.Get(ctx, id)
+			if err == nil && h.Status.Final() {
+				if werr := s.awaitSettled(ctx, id, deadline.C); werr != nil {
+					return h, werr
+				}
+			}
+			return h, err
+		case <-expiry:
+		case <-deadline.C:
+			return h, nil
+		case <-ctx.Done():
+			return h, ctx.Err()
+		case <-s.base.Done():
+			return h, ErrClosing
+		}
 	}
-	// Wake by the expiry too, so a waiter learns of it without polling.
-	until := time.Until(h.ExpiresAt)
-	t := time.NewTimer(min(wait, max(until, 0)+time.Second))
-	defer t.Stop()
-	select {
-	case <-ch:
-	case <-t.C:
-	case <-ctx.Done():
-		return h, ctx.Err()
-	}
-	return s.Get(ctx, id)
 }
 
 // Sweep checks every pending handoff, every interval: one whose time is
 // up expires and one whose browser stopped is cancelled, so the agents
 // waiting on them hear at once and their browsers go back to them.
+//
+// It stops when ctx ends or the service closes, and Close waits for it,
+// so no sweep reads the database after Close has returned.
 func (s *Service) Sweep(ctx context.Context, every time.Duration) {
+	s.mu.Lock()
+	if s.base.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.endWG.Add(1)
+	s.mu.Unlock()
+	defer s.endWG.Done()
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-s.base.Done():
 			return
 		case <-t.C:
 			s.sweep(ctx)
@@ -656,9 +1187,19 @@ func (s *Service) sweep(ctx context.Context) {
 		}
 	}
 	_ = rows.Close()
+	// Get only starts an end (checkLive), which runs on its own: one
+	// whose browser doesn't answer its hand-back holds up neither the
+	// others nor the sweep.
 	for _, id := range ids {
-		if _, err := s.Get(ctx, id); err != nil { // Get ends it if it should
+		h, err := s.Get(ctx, id)
+		if err != nil {
 			s.log.Warn("checking a handoff", "handoff", id, "err", fmt.Sprint(err))
+			continue
+		}
+		// An open handoff with an until_url and no watch (the
+		// orchestrator restarted) is watched again.
+		if h.Status == Pending && !s.isEnding(id) {
+			s.watch(h)
 		}
 	}
 }

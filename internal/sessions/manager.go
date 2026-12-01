@@ -10,8 +10,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +25,8 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/docker"
 	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/recording"
+	"github.com/Oni-giri/browser-pier/internal/scrub"
 )
 
 // Runtime runs browser containers; *docker.Client is the real one.
@@ -35,9 +40,12 @@ type Runtime interface {
 	RemoveStale(ctx context.Context, name, profile string) error
 	List(ctx context.Context) ([]docker.Container, error)
 	MemoryUsage(ctx context.Context, id string) (int64, error)
-	// Spec is the definition version new containers get; one running under
-	// another is stopped by Reconcile.
-	Spec() string
+	// Outdated reports whether a container labelled with this definition
+	// version (docker.Container.Spec) must not run on: Reconcile stops it.
+	Outdated(spec string) bool
+	// TestProxy runs the proxy check with the proxy file in spec.Dir
+	// (see TestProxy).
+	TestProxy(ctx context.Context, spec docker.ProxyTestSpec) (docker.ProxyResult, error)
 }
 
 // Layout is where profile folders live:
@@ -108,6 +116,9 @@ type Manager struct {
 	now          func() time.Time
 	geoURL       string // where browsers look up their exit location; "" for nowhere
 	hostIPs      string // the Docker host's own addresses, comma separated
+	// blocklist returns the ad and tracker list's file for a browser
+	// container, nil for none (SetBlocklist).
+	blocklist func() []byte
 	// mem is the memory cap, set by SetMemoryLimit; nil for none.
 	mem atomic.Pointer[memLimits]
 	// hostFree reads what the host has free, set by SetHostFree; nil to
@@ -125,12 +136,37 @@ type Manager struct {
 	held map[string]bool  // profiles whose folder is being exported or imported (Hold)
 	// draining is set by StopAll: no browser starts any more.
 	draining bool
-	// inputsDone is signalled, with mu, when an agent input action ends.
+	// inputsDone is signalled, with mu, when an agent input action ends,
+	// and when a person's input or hand-back does.
 	inputsDone *sync.Cond
+	// onEnd is called with a session's ID once it has ended (OnEnd).
+	onEnd []func(id string)
+	// tokenCheck, if set, looks the token of a page call or an agent
+	// input up again once its lease is registered (SetTokenCheck).
+	tokenCheck func(ctx context.Context, tokenID string) error
+	// onFailed is called with each session that failed, and how (OnFailed).
+	onFailed []func(s Session, how EndReason)
+	// secrets are the values BrowserPier typed into each live session's
+	// page, by session ID (RegisterSecret); in memory only. Its lock
+	// nests inside mu.
+	secrets *scrub.Registry
+	// markMu makes RegisterSecret's first secret wait until the session's
+	// mark is stored, so no second caller types before it is.
+	markMu sync.Mutex
+	// kept are the runs whose sessions ended, by profile, oldest first
+	// (Runs); in memory only.
+	kept map[string][]*keptRun
+
+	// rec records screens and recStore keeps the recordings
+	// (SetRecorder); nil for none.
+	rec      Recorder
+	recStore *recording.Store
 
 	// admit is held from checking there is room for a new browser to
 	// recording its session, so two starts can't both squeeze in.
 	admit sync.Mutex
+	// proxyTest is held by the one proxy test running (TestProxy).
+	proxyTest sync.Mutex
 }
 
 // live is a session with a container, from Starting until it is final.
@@ -144,20 +180,115 @@ type live struct {
 	failure string
 	// stop is the stop in progress, if any; everyone stopping waits on it.
 	stop *stopAttempt
+	// stopPrev is the state a failed stop puts back: what the session was
+	// as the stop began, or what a handoff ending meanwhile left it
+	// (SetNeedsHelp).
+	stopPrev State
+	// opCtx is for this session's calls on its profile's control socket
+	// that run without m.mu: the person's input (HumanInput) and a
+	// hand-back's lift and clipboard emptying. It ends as the session
+	// does (end), and end waits for those calls (sockOps, humanInputs)
+	// before it lets go of the profile, so none outlives the session to
+	// reach the next browser on the same socket.
+	opCtx    context.Context
+	opCancel context.CancelFunc
+	sockOps  int
+	// stops counts the stops begun, failed ones included: a Take control
+	// that waited across one gives up (TakeControlTurn).
+	stops uint64
+	// takeCtx is for the person's operations admitted under the takeover
+	// in progress (HumanInput): a child of opCtx, cancelled the moment
+	// its hand-back begins, so nothing admitted for it can reach the
+	// browser once the clipboard is being emptied.
+	takeCtx    context.Context
+	takeCancel context.CancelFunc
 	// conns are the agents' open connections to the browser.
 	conns map[*conn]struct{}
+	// proxyHide hides the parts of the proxy the browser was given from
+	// its last log line and error (end); nil without a proxy.
+	proxyHide *scrub.Scrubber
 	// lastActivity is when an agent or person last used the browser.
 	lastActivity time.Time
 	// lastAgentInput is when an agent last clicked or typed.
 	lastAgentInput time.Time
-	// inputs counts agent input actions under way (AgentInput leases).
-	inputs int
-	// human is set while a person has control from the live view.
-	human bool
+	// inputs are agent input actions under way (AgentInput leases).
+	inputs map[*lease]struct{}
+	// leases are BrowserPier's own calls into the page under way
+	// (PageLease); turn lets one run at a time.
+	leases map[*lease]struct{}
+	turn   chan struct{}
+	// queued are page calls waiting for their turn, which a token's
+	// revocation ends as it ends leases.
+	queued map[*lease]struct{}
+	// holds counts HoldSession holds: page calls wait while there is one.
+	holds int
+	// generation changes each time a person takes the browser.
+	generation uint64
+	// human is set while a person has control from the live view, and
+	// holder names who: the opaque id TakeControl was given (PROJ-184).
+	// humanGen is the generation the person in control took it at, which
+	// is the number of their turn (TakeControlTurn): only input and a
+	// hand-back that name it count, so a live view whose control ended
+	// elsewhere can't use, or end, the next person's (PROJ-196).
+	human    bool
+	holder   string
+	humanGen uint64
+	// releasing is set while ReleaseControl empties the clipboard, before
+	// human is cleared; humanInputs counts the person's inputs under way
+	// (HumanInput), which it waits for first.
+	releasing   bool
+	humanInputs int
+	// clipboardLeft is set when a hand-back came while the browser was
+	// stopping and left its clipboard as it was: the container takes it
+	// along, but if the stop fails, runStop empties it, for the takeover
+	// clipboardLeftGen, before agents get the browser back.
+	clipboardLeft    bool
+	clipboardLeftGen uint64
+	// released is closed once the hand-back in progress (releasing) is
+	// over; releaseStarted is when it began.
+	released       chan struct{}
+	releaseStarted time.Time
 	// viewers counts open live views.
 	viewers int
-	// activity is what agents did, oldest first; it goes with the session.
-	activity []Activity
+	// exemptFull is set once the browser refused an exemption from the ad
+	// and tracker list for its cap (logged once).
+	exemptFull atomic.Bool
+	// activity is the run's log, oldest first, and activityBytes what it
+	// counts for (entrySize); it moves to the kept runs when the session
+	// ends (keepRunLocked).
+	activity      []Activity
+	activityBytes int
+	// lastTitle is a hash of the last tab title recorded (NoteTitle).
+	lastTitle [32]byte
+	// unwatchedAt is when the last live view went, if its "Nobody is
+	// watching" entry may still be taken back.
+	unwatchedAt time.Time
+	// startedBy, fromApp and fresh record how this session was started (StartOptions).
+	startedBy string
+	fromApp   bool
+	fresh     bool
+	// stopWhy is why the stop in progress was asked for (stopPrev, what
+	// it stopped from).
+	stopWhy StopReason
+	// record is the profile's Record sessions setting, as of the start or
+	// the admin's last change (RefreshRecording).
+	record bool
+	// agentAt is when an agent last began or ended an action (a CDP
+	// connection, a page call, an input action), for the recording's
+	// tail; zero once a person takes the browser.
+	agentAt time.Time
+	// recPauses counts PauseRecording holds.
+	recPauses int
+	// recAllow and recWhy are what the recorder was last told
+	// (regateLocked); recTimer looks again when the tail ends.
+	recAllow bool
+	recWhy   recording.Reason
+	recEver  bool // the recorder was told yes once
+	recTimer *time.Timer
+	// calls are the receipts of calls with an id (PROJ-156), by token and
+	// id; endSeq counts the ones that ended. They go with the session.
+	calls  map[callKey]*receipt
+	endSeq uint64
 }
 
 // conn is one agent connection to a browser; cancelling it closes it.
@@ -171,8 +302,10 @@ type stopAttempt struct {
 	err  error // set before done closes
 }
 
-func newLive(s Session) *live {
-	return &live{sess: s, ready: make(chan struct{}), done: make(chan struct{}), lastActivity: time.Now()}
+func newLive(parent context.Context, s Session) *live {
+	l := &live{sess: s, ready: make(chan struct{}), done: make(chan struct{}), lastActivity: time.Now()}
+	l.opCtx, l.opCancel = context.WithCancel(parent)
+	return l
 }
 
 // markReady unblocks everyone waiting for the start to resolve, either way.
@@ -195,9 +328,31 @@ func NewManager(db *sql.DB, rt Runtime, layout Layout, log *slog.Logger) (*Manag
 		cancel:       cancel,
 		live:         map[string]*live{},
 		held:         map[string]bool{},
+		secrets:      scrub.NewRegistry(),
+		kept:         map[string][]*keptRun{},
 	}
 	m.inputsDone = sync.NewCond(&m.mu)
 	return m, nil
+}
+
+// OnEnd registers f to be called, without the manager's lock, with each
+// session's ID once the session has ended (stopped or failed), so what
+// others keep about it can go.
+func (m *Manager) OnEnd(f func(id string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onEnd = append(m.onEnd, f)
+}
+
+// OnFailed registers f to be called, without the manager's lock, with each
+// session that fails and how: one of the failed EndReasons (EndReason.
+// Failed), in fixed words, never its error or its container's log, which a
+// page can write to. A start cut short by BrowserPier shutting down ends
+// with EndShutdown, so it isn't one. f must not wait.
+func (m *Manager) OnFailed(f func(s Session, how EndReason)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onFailed = append(m.onFailed, f)
 }
 
 // Close stops tracking sessions. Browsers keep running; Reconcile picks them
@@ -253,10 +408,36 @@ func (m *Manager) Layout() Layout { return m.layout }
 
 func containerName(profile string) string { return "browserpier-" + profile }
 
+// StartOptions are what a start may ask beyond the profile's settings.
+type StartOptions struct {
+	// Mode is the session's mode; "" means the profile's default.
+	Mode profiles.Mode
+	// AllowAds turns the profile's ad and tracker blocking off for this
+	// session, a running one included. Blocking can only be turned off
+	// this way, never on, and the profile's setting doesn't change.
+	AllowAds bool
+	// Fresh starts with no restored tabs from the last run (removing
+	// Chromium's saved session files before launch while keeping cookies
+	// and logins). If a session is already running for the profile,
+	// StartWith attaches to it as usual and leaves its open tabs alone.
+	Fresh bool
+	// By is the name of the agent's token starting it, if an agent is.
+	By string
+	// FromApp: the admin starts it from the web UI. The run's log then
+	// starts with "Started from the app" (or "Started clean from the app"
+	// when Fresh is set).
+	FromApp bool
+}
+
 // Start starts the profile's browser, or attaches to it if it is already
 // starting or running (attached is then true). It returns once the browser
 // is ready or has failed. mode "" means the profile's default.
 func (m *Manager) Start(ctx context.Context, profile string, mode profiles.Mode) (s Session, attached bool, err error) {
+	return m.StartWith(ctx, profile, StartOptions{Mode: mode})
+}
+
+// StartWith is Start with options.
+func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptions) (s Session, attached bool, err error) {
 	if m.ctx.Err() != nil {
 		return Session{}, false, ErrClosed
 	}
@@ -271,9 +452,18 @@ func (m *Manager) Start(ctx context.Context, profile string, mode profiles.Mode)
 				}
 				continue
 			}
-			return m.awaitStart(ctx, l, true)
+			s, attached, err := m.awaitStart(ctx, l, true)
+			if err == nil && opts.AllowAds && s.BlockAds {
+				s = m.allowAds(ctx, l)
+			} else if err == nil && opts.AllowAds && s.AdListMissing {
+				// Nothing to turn off, but it is off now by the agent's
+				// choice, not for want of a list.
+				_ = m.update(l, func(s *Session) { s.AdListMissing = false })
+				s = m.snapshot(l)
+			}
+			return s, attached, err
 		}
-		l, p, again, err := m.admitAndBegin(ctx, profile, mode)
+		l, p, again, err := m.admitAndBegin(ctx, profile, opts)
 		if err != nil {
 			return Session{}, false, err
 		}
@@ -281,7 +471,10 @@ func (m *Manager) Start(ctx context.Context, profile string, mode profiles.Mode)
 			continue // another start got there first: attach to it
 		}
 		if !m.spawn(func() { m.launch(l, p) }) {
-			m.end(l, "", func(s *Session) { s.State, s.Error = Failed, "BrowserPier was shutting down" })
+			m.end(l, "", func(s *Session) StopReason {
+				s.State, s.Error = Failed, "BrowserPier was shutting down"
+				return stopShutdown // not a failure: no webhook is told
+			})
 			return Session{}, false, ErrClosed
 		}
 		return m.awaitStart(ctx, l, false)
@@ -292,7 +485,8 @@ func (m *Manager) Start(ctx context.Context, profile string, mode profiles.Mode)
 // start at a time: the admission lock is held from the memory check until
 // the session counts towards memory. again is true if a session for the
 // profile appeared meanwhile, to attach to instead.
-func (m *Manager) admitAndBegin(ctx context.Context, profile string, mode profiles.Mode) (l *live, p profiles.Profile, again bool, err error) {
+func (m *Manager) admitAndBegin(ctx context.Context, profile string, opts StartOptions) (l *live, p profiles.Profile, again bool, err error) {
+	mode := opts.Mode
 	// Check the request before stopping anyone's browser for it.
 	if _, err := m.profiles.Get(ctx, profile); err != nil {
 		return nil, p, false, err
@@ -313,7 +507,7 @@ func (m *Manager) admitAndBegin(ctx context.Context, profile string, mode profil
 	if _, ok := m.live[profile]; ok {
 		return nil, p, true, nil
 	}
-	l, p, err = m.begin(ctx, profile, mode)
+	l, p, err = m.begin(ctx, profile, opts)
 	return l, p, false, err
 }
 
@@ -325,7 +519,8 @@ func (m *Manager) hasLive(profile string) bool {
 }
 
 // begin records a new Starting session. m.mu must be held.
-func (m *Manager) begin(ctx context.Context, profile string, mode profiles.Mode) (*live, profiles.Profile, error) {
+func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) (*live, profiles.Profile, error) {
+	mode := opts.Mode
 	if m.draining {
 		return nil, profiles.Profile{}, ErrClosed
 	}
@@ -349,12 +544,21 @@ func (m *Manager) begin(ctx context.Context, profile string, mode profiles.Mode)
 		WHERE profile = ? AND state IN ('starting', 'running', 'needs_help', 'stopping')`, now.UnixMilli(), profile); err != nil {
 		return nil, p, err
 	}
-	s := Session{ID: newID(), Profile: profile, Mode: mode, State: Starting, CreatedAt: now, UpdatedAt: now}
+	s := Session{ID: newID(), Profile: profile, Mode: mode, State: Starting, CreatedAt: now, UpdatedAt: now, BlockAds: p.BlockAds && !opts.AllowAds}
 	if err := insertSession(ctx, m.db, s); err != nil {
 		return nil, p, err
 	}
-	l := newLive(s)
+	l := newLive(m.ctx, s)
 	l.lastActivity = now
+	l.record = p.Record
+	l.startedBy, l.fromApp, l.fresh = opts.By, opts.FromApp, opts.Fresh
+	if opts.FromApp {
+		what := startedFromApp
+		if opts.Fresh {
+			what = startedCleanFromApp
+		}
+		l.noteLocked(now, KindSession, what)
+	}
 	m.live[profile] = l
 	return l, p, nil
 }
@@ -380,16 +584,46 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 		m.abort(l, "", fmt.Sprintf("preparing the profile folder: %v", err))
 		return
 	}
-	if err := m.writeProxyFile(p); err != nil {
+	if l.fresh {
+		if err := forgetTabs(m.layout.dir(p.Name, "chrome")); err != nil {
+			m.abort(l, "", fmt.Sprintf("forgetting the profile's saved tabs: %v", err))
+			return
+		}
+		m.log.Info("starting clean: not reopening the profile's saved tabs", "profile", p.Name, "session", id)
+	} else if err := m.forgetTabsIfFilled(ctx, p.Name, id); err != nil {
+		m.abort(l, "", fmt.Sprintf("closing the tabs of a session a secret was typed into: %v", err))
+		return
+	}
+	proxy, err := m.writeProxyFile(ctx, p)
+	if err != nil {
 		m.abort(l, "", fmt.Sprintf("handing over the proxy: %v", err))
 		return
+	}
+	if hide := scrub.New(proxySecrets(proxy)); hide != nil {
+		m.mu.Lock()
+		l.proxyHide = hide
+		m.mu.Unlock()
+	}
+	wantBlocking := m.snapshot(l).BlockAds
+	blocking, err := m.writeBlockFile(p.Name, wantBlocking)
+	if err != nil {
+		m.abort(l, "", fmt.Sprintf("handing over the ad and tracker list: %v", err))
+		return
+	}
+	if wantBlocking && !blocking {
+		// No list yet: the session says what the browser does, which is
+		// block nothing, and why.
+		if err := m.update(l, func(s *Session) { s.BlockAds, s.AdListMissing = false, true }); err != nil {
+			m.abort(l, "", fmt.Sprintf("saving the session: %v", err))
+			return
+		}
 	}
 	// A container left behind by a crash would hold the name.
 	if err := m.rt.RemoveStale(ctx, containerName(p.Name), p.Name); err != nil {
 		m.abort(l, "", err.Error())
 		return
 	}
-	cid, err := m.rt.Create(ctx, docker.BrowserSpec{
+	spec := docker.BrowserSpec{
 		Name:       containerName(p.Name),
 		Profile:    p.Name,
 		Session:    id,
@@ -407,18 +641,43 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 			"BROWSERPIER_LOCALE_OVERRIDE=" + p.Locale,
 			"BROWSERPIER_LOCAL_NETWORK=" + strconv.FormatBool(p.LocalNetwork),
 			"BROWSERPIER_HOST_IPS=" + m.hostIPs,
+			"BROWSERPIER_BLOCK_ADS=" + strconv.FormatBool(blocking),
+			// Visual mode turns on Chromium's accessibility, for its
+			// element tree (PROJ-150); fixed for the session, as its
+			// mode is. The guard allows it (internal/docker/guard.go).
+			"BROWSERPIER_MODE=" + string(m.snapshot(l).Mode),
 		},
-	})
-	if err != nil {
-		m.abort(l, "", fmt.Sprintf("creating the browser container: %v", err))
-		return
 	}
-	if err := m.update(l, func(s *Session) { s.ContainerID = cid }); err != nil {
-		// Unrecorded, the container would be stopped as a stray after a restart.
-		m.abort(l, cid, fmt.Sprintf("saving the session: %v", err))
-		return
-	}
-	if err := m.rt.Start(ctx, cid); err != nil {
+	var cid string
+	for retried := false; ; retried = true {
+		var err error
+		cid, err = m.rt.Create(ctx, spec)
+		if errors.Is(err, docker.ErrOutsideEnvelope) {
+			// It says which container it refused, and why.
+			m.abort(l, "", err.Error())
+			return
+		}
+		if err != nil {
+			m.abort(l, "", fmt.Sprintf("creating the browser container: %v", err))
+			return
+		}
+		if err := m.update(l, func(s *Session) { s.ContainerID = cid }); err != nil {
+			// Unrecorded, the container would be stopped as a stray after a restart.
+			m.abort(l, cid, fmt.Sprintf("saving the session: %v", err))
+			return
+		}
+		err = m.rt.Start(ctx, cid)
+		if err == nil {
+			break
+		}
+		// The AppArmor profile BrowserPier chose was unloaded since, say with
+		// apparmor_parser -R: the runtime checks again at the next Create.
+		if !retried && errors.Is(err, docker.ErrAppArmorNotLoaded) {
+			m.log.Warn("the browser's AppArmor profile isn't loaded any more; choosing again", "profile", p.Name, "err", err)
+			if rmErr := m.rt.Remove(ctx, cid); rmErr == nil {
+				continue
+			}
+		}
 		m.abort(l, cid, fmt.Sprintf("starting the browser container: %v", err))
 		return
 	}
@@ -598,18 +857,30 @@ func (m *Manager) finish(l *live, cid string, code int, waitErr error) {
 	if graceful {
 		m.refreshIcon(profile)
 	}
-	m.end(l, lastLog, func(s *Session) {
+	m.end(l, lastLog, func(s *Session) StopReason {
 		switch {
 		case l.failure != "":
+			// Set while it was starting: it never got to Running.
 			s.State, s.Error = Failed, l.failure
+			return endStartFailed
 		case waitErr != nil:
 			s.State, s.Error = Failed, fmt.Sprintf("lost track of the browser container: %v", waitErr)
+			return endLost
 		case s.State == Stopping && code == 0:
 			s.State = Stopped
+			if l.stopWhy.end == "" {
+				return endUnknown // a stop the BrowserPier before a restart began
+			}
+			return l.stopWhy
 		case s.State == Stopping:
 			s.State, s.Error = Failed, fmt.Sprintf("the browser didn't close cleanly (exit status %d), so recent logins may be lost", code)
+			return endUnclean
+		case s.State == Starting:
+			s.State, s.Error = Failed, fmt.Sprintf("the browser exited unexpectedly (exit status %d)", code)
+			return endStartFailed
 		default:
 			s.State, s.Error = Failed, fmt.Sprintf("the browser exited unexpectedly (exit status %d)", code)
+			return endCrashed
 		}
 	})
 }
@@ -665,13 +936,24 @@ func capRunes(s string, n int) string {
 	return s
 }
 
-// abort fails a session whose container never got going.
+// abort fails a session whose container never got going. With
+// BrowserPier shutting down, which cancels whatever the start was
+// waiting on, it is no failure to tell anyone of.
 func (m *Manager) abort(l *live, cid, reason string) {
 	lastLog := ""
 	if cid != "" {
 		lastLog = m.cleanup(cid)
 	}
-	m.end(l, lastLog, func(s *Session) { s.State, s.Error = Failed, reason })
+	closing := m.ctx.Err() != nil
+	m.end(l, lastLog, func(s *Session) StopReason {
+		if closing {
+			// Ended with BrowserPier, not a failure: no webhook is told.
+			s.State, s.Error = Failed, "BrowserPier was shutting down: "+reason
+			return stopShutdown
+		}
+		s.State, s.Error = Failed, reason
+		return endStartFailed
+	})
 }
 
 // proxyFile is where the proxy URL waits for the entrypoint, which reads
@@ -680,37 +962,131 @@ const proxyFile = "proxy.json"
 
 // writeProxyFile hands the profile's proxy, credentials included, to the
 // browser container through its control folder, never its environment.
-func (m *Manager) writeProxyFile(p profiles.Profile) error {
+// A template's {sticky} is filled in here, and only here, with the
+// profile's own token: what is stored and shown to the admin stays the
+// template. It returns the URL it wrote, filled in, or "" for none.
+func (m *Manager) writeProxyFile(ctx context.Context, p profiles.Profile) (string, error) {
 	root, err := os.OpenRoot(m.layout.dir(p.Name, "run"))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = root.Close() }()
 	if err := root.Remove(proxyFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
 	if p.Proxy == "" {
-		return nil
+		return "", nil
 	}
-	b, err := json.Marshal(map[string]string{"url": p.Proxy})
+	proxy := p.Proxy
+	if profiles.HasSticky(proxy) {
+		// Read again rather than taken from p: a profile from before
+		// tokens gets its own here, once.
+		tok, err := m.profiles.StickyToken(ctx, p.Name)
+		if err != nil {
+			return "", err
+		}
+		proxy = profiles.FillSticky(proxy, tok)
+	}
+	b, err := json.Marshal(map[string]string{"url": proxy})
 	if err != nil {
-		return err
+		return "", err
 	}
 	f, err := root.OpenFile(proxyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if os.Getuid() == 0 {
 		if err := f.Chown(m.layout.UID, m.layout.GID); err != nil {
 			_ = f.Close()
-			return err
+			return "", err
 		}
 	}
 	_, err = f.Write(b)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	return err
+	return proxy, err
+}
+
+// proxySecrets are the parts of a proxy URL that name the proxy or its
+// account, in the forms a log could quote them: the URL as given and as
+// net/url writes it (with the password masked too), its user info raw,
+// escaped and decoded, and its host with and without the port, lowercased
+// (as a resolver or TLS error writes a name) and, for an IP, in its
+// canonical form. A browser's log can quote them (an older image's dial
+// or TLS error, PROJ-205), and its last line reaches agents (a session's
+// last_log and error), so they are hidden there. A bare host name with no
+// dot (a container's name, "proxy") is left out: it would hide ordinary
+// words; with its port it is hidden all the same.
+func proxySecrets(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	out := []string{raw}
+	if _, rest, ok := strings.Cut(raw, "://"); ok {
+		authority, _, _ := strings.Cut(rest, "/")
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			user, pass, hasPass := strings.Cut(authority[:at], ":")
+			out = append(out, authority[:at], user)
+			if hasPass {
+				out = append(out, pass)
+			}
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return out
+	}
+	out = append(out, u.String(), u.Redacted())
+	host := u.Hostname()
+	hosts := []string{host, strings.ToLower(host)}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		hosts = append(hosts, ip.String(), ip.Unmap().String())
+	}
+	for _, h := range hosts {
+		out = append(out, net.JoinHostPort(h, u.Port()))
+		if strings.Contains(h, ".") || strings.Contains(h, ":") {
+			out = append(out, h)
+		}
+	}
+	if u.User != nil {
+		name := u.User.Username()
+		out = append(out, u.User.String(), name, url.User(name).String())
+		if pw, ok := u.User.Password(); ok {
+			out = append(out, pw, strings.TrimPrefix(url.UserPassword("", pw).String(), ":"))
+		}
+	}
+	return out
+}
+
+// proxyHideFor hides the parts of p's proxy, its {sticky} filled in with
+// the profile's token, as a start gave it to the browser. For a browser
+// picked up after a restart (Reconcile), whose start this BrowserPier
+// didn't see.
+func proxyHideFor(p profiles.Profile) *scrub.Scrubber {
+	proxy := p.Proxy
+	if profiles.HasSticky(proxy) && p.StickyToken != "" {
+		proxy = profiles.FillSticky(proxy, p.StickyToken)
+	}
+	return scrub.New(proxySecrets(proxy))
+}
+
+// scrubLogLine hides sc's secrets in a container's log line, but not in
+// its leading time= and level= fields: a secret that happens to be a
+// word such as ERROR must not hide what the line is (entrypointError).
+func scrubLogLine(sc *scrub.Scrubber, line string) string {
+	head, rest := "", line
+	for _, field := range []string{"time=", "level="} {
+		if !strings.HasPrefix(rest, field) {
+			continue
+		}
+		f, after, ok := strings.Cut(rest, " ")
+		if !ok {
+			break
+		}
+		head, rest = head+f+" ", after
+	}
+	return head + sc.String(rest)
 }
 
 // removeProxyFile deletes the credentials if the browser never read them.
@@ -771,14 +1147,27 @@ func (m *Manager) cleanup(cid string) string {
 }
 
 // end makes the session final and releases its profile, and makes sure no
-// proxy credentials are left in its control folder. If the final
-// state can't be saved after a few tries, the profile is released anyway:
-// the next Start for it, or the next Reconcile, clears the stale row.
-func (m *Manager) end(l *live, lastLog string, final func(*Session)) {
-	m.mu.Lock()
-	final(&l.sess)
-	l.sess.LastLog = lastLog
+// proxy credentials are left in its control folder. final sets the final
+// state and says how the run ended, which ends its activity log before
+// the log is kept (Runs). If the final state can't be saved after a few
+// tries, the profile is released anyway: the next Start for it, or the
+// next Reconcile, clears the stale row.
+func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) {
+	// The container's words are kept and shown after the session, when
+	// its secrets are gone: scrubbed now (PROJ-125), and its proxy's
+	// parts hidden from them too (PROJ-205).
+	sc := scrub.Union(m.lockScrubber(l.sess.ID), l.proxyHide)
+	// A handoff was open: it is cancelled once the session has ended.
+	inHelp := l.sess.State == NeedsHelp || (l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp)
+	why := final(&l.sess)
+	l.sess.LastLog = scrubLogLine(sc, lastLog)
+	l.sess.Error = sc.String(l.sess.Error)
 	l.sess.UpdatedAt = m.now()
+	m.regateLocked(l)
+	// No more calls on the control socket for this session: those under
+	// way break off (and are waited for below), and HumanInput and a
+	// hand-back admit no more, the session being final.
+	l.opCancel()
 	s := l.sess
 	m.mu.Unlock()
 	m.removeProxyFile(s.Profile)
@@ -791,11 +1180,42 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session)) {
 		m.log.Error("saving the final session state", "session", s.ID, "state", s.State, "try", i+1, "err", err)
 	}
 	m.mu.Lock()
+	// The profile's next browser listens on the same socket: nothing
+	// admitted for this one may still be on its way there.
+	m.waitSockOpsLocked(l)
+	m.mu.Unlock()
+	// The session's final secrets: one registered while the state was
+	// saved is in them.
+	sc = m.lockScrubber(s.ID)
 	if m.live[s.Profile] == l {
 		delete(m.live, s.Profile)
 	}
+	m.inputsDone.Broadcast() // a hand-back waiting on this session's input
+	// Scrubbed with them before they are forgotten: after that, nothing
+	// could hide them in the kept log (PROJ-158).
+	m.keepRunLocked(l, s, why, inHelp, sc)
+	m.secrets.Forget(s.ID)
+	l.calls = nil
 	l.disconnectLocked()
+	l.cancelAllLocked(ErrStopping) // the person's input broke off with opCtx, above
+	hooks := slices.Clone(m.onEnd)
+	if l.recTimer != nil {
+		l.recTimer.Stop()
+		l.recTimer = nil
+	}
+	failed := slices.Clone(m.onFailed)
 	m.mu.Unlock()
+	if m.rec != nil {
+		m.rec.End(s.ID)
+	}
+	for _, f := range hooks {
+		f(s.ID)
+	}
+	if s.State == Failed && why.Reason().Failed() {
+		for _, f := range failed {
+			f(s, why.Reason())
+		}
+	}
 	if s.State == Failed {
 		m.log.Warn("session failed", "session", s.ID, "profile", s.Profile, "err", s.Error, "last_log", s.LastLog)
 	} else {
@@ -818,6 +1238,7 @@ func (m *Manager) update(l *live, change func(*Session)) error {
 		m.log.Error("saving session state", "session", before.ID, "err", err)
 		return err
 	}
+	m.regateLocked(l)
 	return nil
 }
 
@@ -839,6 +1260,7 @@ func (l *live) snapshotLocked() Session {
 	}
 	sort.Strings(s.InUseBy)
 	s.HumanControl, s.Viewers = l.human, l.viewers
+	s.Record, s.Recording = l.record, l.recAllow
 	return s
 }
 
@@ -864,6 +1286,7 @@ func (m *Manager) Attach(ctx context.Context, id, tokenID, agent string) (contex
 	}
 	l.conns[c] = struct{}{}
 	l.lastActivity = m.now()
+	m.agentActedLocked(l)
 	var once sync.Once
 	return cctx, func() {
 		once.Do(func() {
@@ -871,6 +1294,9 @@ func (m *Manager) Attach(ctx context.Context, id, tokenID, agent string) (contex
 			m.mu.Lock()
 			delete(l.conns, c)
 			l.lastActivity = m.now()
+			if m.live[l.sess.Profile] == l {
+				m.agentActedLocked(l)
+			}
 			m.mu.Unlock()
 		})
 	}, nil
@@ -884,7 +1310,8 @@ func (l *live) disconnectLocked() {
 }
 
 // DisconnectToken closes every connection opened with a token, for when
-// it is revoked.
+// it is revoked, and cancels its page calls (PageLease) and input actions
+// (AgentInput) under way with ErrRevoked.
 func (m *Manager) DisconnectToken(tokenID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -894,21 +1321,50 @@ func (m *Manager) DisconnectToken(tokenID string) {
 				c.cancel()
 			}
 		}
+		for ls := range l.leases {
+			if ls.tokenID == tokenID {
+				ls.cancel(ErrRevoked)
+			}
+		}
+		for q := range l.queued {
+			if q.tokenID == tokenID {
+				q.cancel(ErrRevoked)
+			}
+		}
+		for in := range l.inputs {
+			if in.tokenID == tokenID {
+				in.cancel(ErrRevoked)
+			}
+		}
 	}
 }
 
-// ConnectedTokens lists the tokens with an open connection to any browser.
+// ConnectedTokens lists the tokens with an open connection to any
+// browser, or a page call (PageLease) under way or waiting for its turn,
+// or an input action (AgentInput) under way.
 func (m *Manager) ConnectedTokens() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	seen := map[string]bool{}
 	var out []string
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
 	for _, l := range m.live {
 		for c := range l.conns {
-			if !seen[c.tokenID] {
-				seen[c.tokenID] = true
-				out = append(out, c.tokenID)
-			}
+			add(c.tokenID)
+		}
+		for ls := range l.leases {
+			add(ls.tokenID)
+		}
+		for q := range l.queued {
+			add(q.tokenID) // waiting for its turn
+		}
+		for in := range l.inputs {
+			add(in.tokenID)
 		}
 	}
 	return out
@@ -926,12 +1382,19 @@ func (m *Manager) stopContainer(cid string) {
 	})
 }
 
-// Stop closes the session's browser gracefully and waits until its
-// container is gone. Stopping a session that has already ended returns it.
-// If Docker fails to stop the container, the session goes back to the
-// state it was in and every caller gets the error.
+// Stop is StopFor with StopFromApp, the admin's reason.
 func (m *Manager) Stop(ctx context.Context, id string) (Session, error) {
-	return m.stopIf(ctx, id, nil)
+	return m.StopFor(ctx, id, StopFromApp)
+}
+
+// StopFor closes the session's browser gracefully and waits until its
+// container is gone; why says who asked, in the run's log and its kept
+// run (the first stop's reason, when several ask at once). Stopping a
+// session that has already ended returns it. If Docker fails to stop
+// the container, the session goes back to the state it was in and every
+// caller gets the error.
+func (m *Manager) StopFor(ctx context.Context, id string, why StopReason) (Session, error) {
+	return m.stopIf(ctx, id, nil, why)
 }
 
 // errStillInUse: stopIf found the session no longer met its condition.
@@ -941,7 +1404,7 @@ var errStillInUse = errors.New("the browser is in use again")
 // step that moves the session to Stopping) holds; otherwise it returns
 // errStillInUse. It closes the race between picking an idle browser and
 // an agent attaching to it.
-func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool) (Session, error) {
+func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, why StopReason) (Session, error) {
 	if m.ctx.Err() != nil {
 		return Session{}, ErrClosed
 	}
@@ -960,17 +1423,39 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool) 
 			m.mu.Unlock()
 			return snap, errStillInUse
 		}
-		prev := l.sess.State
+		l.stopPrev = l.sess.State
 		l.sess.State = Stopping
+		l.stops++
 		l.sess.UpdatedAt = m.now()
+		m.regateLocked(l)
 		if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 			// Stopping anyway beats refusing; the final state is saved with retries.
 			m.log.Error("saving session state", "session", id, "err", err)
 		}
 		attempt = &stopAttempt{done: make(chan struct{})}
 		l.stop = attempt
+		l.stopWhy = why
+		// Page calls under way stop first (an act lets go of what it
+		// pressed), then the browser closes.
+		l.cancelAllLocked(ErrStopping)
+		// The person's input under way breaks off too (a long Type,
+		// PROJ-195), and new input is refused while stopping; should the
+		// stop fail, runStop gives their takeover a new context.
+		if l.human && !l.releasing {
+			l.takeCancel()
+		}
+		for len(l.leases) > 0 {
+			m.inputsDone.Wait()
+		}
+		// The wait let go of the lock: the browser may have exited and
+		// the session ended meanwhile, with nothing left to stop.
+		if m.findLocked(id) != l || l.sess.State != Stopping {
+			close(attempt.done)
+			m.mu.Unlock()
+			return m.waitStopped(ctx, l)
+		}
 		cid := l.sess.ContainerID
-		if !m.spawn(func() { m.runStop(l, attempt, cid, prev) }) {
+		if !m.spawn(func() { m.runStop(l, attempt, cid) }) {
 			m.mu.Unlock()
 			return Session{}, ErrClosed
 		}
@@ -990,64 +1475,227 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool) 
 	return m.snapshot(l), nil
 }
 
+// waitStopped waits for a session to end and returns it.
+func (m *Manager) waitStopped(ctx context.Context, l *live) (Session, error) {
+	if err := m.wait(ctx, l.done); err != nil {
+		return m.snapshot(l), err
+	}
+	return m.snapshot(l), nil
+}
+
 // runStop asks Docker to stop the container. On failure it puts the
-// session back as it was, so a later Stop can try again.
-func (m *Manager) runStop(l *live, attempt *stopAttempt, cid string, prev State) {
+// session back as it was, so a later Stop can try again. An error that
+// comes back after the container has exited and the session has ended is
+// no failure: the session's final state says how the browser stopped
+// (PROJ-64).
+func (m *Manager) runStop(l *live, attempt *stopAttempt, cid string) {
 	ctx, cancel := context.WithTimeout(m.ctx, stopTimeout)
 	defer cancel()
 	err := m.rt.Stop(ctx, cid)
 	if err != nil && m.ctx.Err() == nil {
-		m.log.Warn("stopping the browser container", "container", cid, "err", err)
-		m.mu.Lock()
-		if l.sess.State == Stopping {
-			l.sess.State = prev
-			l.sess.UpdatedAt = m.now()
-			if err := updateSession(context.Background(), m.db, l.sess); err != nil {
-				m.log.Error("saving session state", "session", l.sess.ID, "err", err)
+		select {
+		case <-l.done:
+			m.log.Warn("the browser container stopped, but Docker reported an error stopping it; check the host's container runtime",
+				"container", cid, "err", err)
+			err = nil
+		default:
+			m.log.Warn("stopping the browser container", "container", cid, "err", err)
+			m.mu.Lock()
+			if l.sess.State == Stopping && l.clipboardLeft {
+				// A person's control ended during the stop, with no
+				// clipboard emptied: empty it now, while the session is
+				// still Stopping and agents are kept out, before the
+				// gate or any agent can have the browser (PROJ-194,
+				// PROJ-23).
+				l.clipboardLeft = false
+				id, profile, gen := l.sess.ID, l.sess.Profile, l.clipboardLeftGen
+				m.unlockedOpLocked(l, func(ctx context.Context) {
+					// As ReleaseControl does: a copy pressed just before
+					// the stop lands first, and is emptied too.
+					if settle(ctx) {
+						m.emptyClipboard(ctx, id, profile, gen)
+					}
+				})
 			}
+			if l.sess.State == Stopping && l.human && !l.releasing {
+				// The stop broke off the person's input; their control
+				// goes on, with a context of its own again.
+				l.takeCtx, l.takeCancel = context.WithCancel(l.opCtx)
+			}
+			if l.sess.State == Stopping {
+				l.sess.State = l.stopPrev
+				l.sess.UpdatedAt = m.now()
+				m.regateLocked(l)
+				if err := updateSession(context.Background(), m.db, l.sess); err != nil {
+					m.log.Error("saving session state", "session", l.sess.ID, "err", err)
+				}
+			}
+			l.stop = nil
+			l.stopWhy = StopReason{}
+			m.mu.Unlock()
 		}
-		l.stop = nil
-		m.mu.Unlock()
 	}
 	attempt.err = err
 	close(attempt.done)
 }
 
-// SetNeedsHelp moves a running session to Needs help and back.
-func (m *Manager) SetNeedsHelp(id string, needsHelp bool) (Session, error) {
-	from, to := Running, NeedsHelp
-	if !needsHelp {
-		from, to = NeedsHelp, Running
+// ErrHelpOpen: the browser already waits for help (another handoff).
+var ErrHelpOpen = errors.New("the browser already waits for help")
+
+// OpenHelp moves a running session to Needs help for a handoff, and
+// returns which time it went there (its help epoch), which the handoff
+// keeps to end only its own help (EndHandoff). A session that already
+// waits for help refuses, with ErrHelpOpen: two handoffs never share one.
+func (m *Manager) OpenHelp(id string) (epoch uint64, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.findLocked(id)
+	switch {
+	case l == nil:
+		return 0, ErrNotRunning
+	case l.sess.State == NeedsHelp:
+		return 0, ErrHelpOpen
+	case l.sess.State != Running:
+		return 0, ErrNotRunning
 	}
+	if _, err := m.setNeedsHelpLocked(l, true); err != nil {
+		return 0, err
+	}
+	return l.sess.helpEpoch, nil
+}
+
+// SetNeedsHelp moves a running session to Needs help and back. A handoff
+// opens with OpenHelp and ends with EndHandoff, which also ends its
+// person's control.
+func (m *Manager) SetNeedsHelp(id string, needsHelp bool) (Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l := m.findLocked(id)
 	if l == nil {
 		return Session{}, ErrNotRunning
 	}
+	return m.setNeedsHelpLocked(l, needsHelp)
+}
+
+// EndHandoff ends the handoff that opened Needs help as epoch (OpenHelp),
+// in one step under m.mu: the browser stops waiting for that help, and
+// the control of whoever has it then, the person helping, begins to end.
+// It doesn't wait for that itself: done is closed once agents have the
+// browser (nil if no one had control), and the handoff waits for it
+// before it tells anyone the handoff has ended, so that is only ever said
+// once true (internal/handoff). Whoever takes control after it is someone
+// else, whose control this never ends; nor does an end for another
+// handoff's epoch, which changes nothing and returns ErrHandoffEnded
+// (PROJ-196).
+//
+// The browser stops waiting for help even if that can't be saved (it is
+// logged, and a restart finds no open handoff and puts it back Running):
+// a handoff that has ended never leaves its agent paused.
+func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.findLocked(id)
+	if l == nil {
+		return nil, ErrNotRunning
+	}
+	if epoch == 0 || l.sess.helpEpoch != epoch {
+		return nil, ErrHandoffEnded
+	}
+	switch {
+	case l.sess.State == NeedsHelp:
+		l.sess.State = Running
+		l.sess.UpdatedAt = m.now()
+		if err := updateSession(context.Background(), m.db, l.sess); err != nil {
+			m.log.Error("saving session state", "session", id, "err", err)
+		}
+		m.personTookLocked(l)
+		// A file chooser open passes back to the agent with its whole
+		// time limit (PROJ-181).
+		m.restartChoosers(l.sess.Profile)
+	case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
+		// Should the stop fail, it is put back Running.
+		l.stopPrev = Running
+	default:
+		return nil, ErrHandoffEnded
+	}
+	l.lastActivity = m.now() // idle time starts at hand-back
+	if l.human {
+		done = m.beginReleaseLocked(l, id)
+	}
+	return done, nil
+}
+
+// setNeedsHelpLocked is SetNeedsHelp, with m.mu held.
+func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
+	from, to := Running, NeedsHelp
+	if !needsHelp {
+		from, to = NeedsHelp, Running
+	}
 	switch l.sess.State {
 	case to:
+	case Stopping:
+		if needsHelp || l.stop == nil || l.stopPrev != from {
+			return l.sess, ErrNotRunning
+		}
+		// A handoff ending while the browser stops: should the stop
+		// fail, it is put back Running, not waiting for help that is
+		// over (and with no one left to hand back).
+		l.stopPrev = to
+		l.lastActivity = m.now() // idle time starts at hand-back
 	case from:
 		before := l.sess
 		l.sess.State = to
+		if to == NeedsHelp {
+			l.sess.helpEpoch++ // saved with the state
+		}
 		l.sess.UpdatedAt = m.now()
 		if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 			l.sess = before
 			return before, err
 		}
+		// Recording stops before anything else, and before the handoff
+		// can open: the person's input mustn't be kept.
+		m.personTookLocked(l)
 		if to == NeedsHelp {
 			// The agent is paused while a person has the browser: its
 			// connections close, and new ones are refused until hand-back.
 			l.disconnectLocked()
-			// Input already on its way finishes before the person gets
-			// the browser; new input is refused from now on.
-			for l.inputs > 0 {
-				m.inputsDone.Wait()
+			l.generation++
+			// Page calls and agent input under way are cancelled (a long
+			// human-paced type breaks off at once); they finish before
+			// the person gets the browser. New ones are refused from now
+			// on.
+			l.cancelAllLocked(ErrHandedOver)
+			stops := l.stops
+			epoch := l.sess.helpEpoch
+			m.waitLeasesLocked(l)
+			if m.findLocked(l.sess.ID) != l || l.sess.State != NeedsHelp || l.sess.helpEpoch != epoch || l.stops != stops {
+				// A stop began meanwhile (even one that failed and put the
+				// browser back before this woke), or this help was ended:
+				// refuse so no handoff opens on a stopping browser (#270).
+				if m.findLocked(l.sess.ID) == l && l.sess.helpEpoch == epoch {
+					switch {
+					case l.sess.State == NeedsHelp:
+						l.sess.State = Running
+						l.sess.UpdatedAt = m.now()
+						l.lastActivity = l.sess.UpdatedAt
+						if err := updateSession(context.Background(), m.db, l.sess); err != nil {
+							m.log.Error("saving session state", "session", l.sess.ID, "err", err)
+						}
+						m.regateLocked(l)
+					case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
+						l.stopPrev = Running
+					}
+				}
+				return l.sess, ErrNotRunning
 			}
 		}
 		if to == Running {
 			l.lastActivity = m.now() // idle time starts at hand-back
 		}
+		// A file chooser open at either end passes to the person, or back
+		// to the agent, with its whole time limit (PROJ-181).
+		m.restartChoosers(l.sess.Profile)
 	default:
 		return l.sess, ErrNotRunning
 	}
@@ -1108,19 +1756,36 @@ func (m *Manager) DeleteProfile(ctx context.Context, name string) error {
 		}
 		moved = false
 	}
-	if err := m.profiles.Delete(ctx, name); err != nil {
+	putBack := func() {
 		if moved {
 			if rerr := os.Rename(tomb, dir); rerr != nil {
 				m.log.Error("putting the profile folder back", "profile", name, "err", rerr)
 			}
 		}
+	}
+	// Its recordings go with it, moved aside the same way.
+	restoreRec, removeRec := func() error { return nil }, func() {}
+	if m.recStore != nil {
+		var err error
+		if restoreRec, removeRec, err = m.recStore.MoveAside(name, newID()); err != nil {
+			putBack()
+			return err
+		}
+	}
+	if err := m.profiles.Delete(ctx, name); err != nil {
+		putBack()
+		if rerr := restoreRec(); rerr != nil {
+			m.log.Error("putting the profile's recordings back", "profile", name, "err", rerr)
+		}
 		return err
 	}
+	removeRec()
 	if moved {
 		if err := os.RemoveAll(tomb); err != nil {
 			m.log.Warn("removing a deleted profile's folder; will retry at the next start", "profile", name, "err", err)
 		}
 	}
+	delete(m.kept, name)
 	return nil
 }
 

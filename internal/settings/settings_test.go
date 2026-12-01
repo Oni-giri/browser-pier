@@ -28,14 +28,15 @@ func TestDefaultsAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Settings{DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute}); got != want {
+	if want := (Settings{DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, DefaultBlockAds: true,
+		RecordingRetentionDays: 7, RecordingCapMiB: 2048}); got != want {
 		t.Fatalf("defaults %+v, want %+v", got, want)
 	}
 	if p := got.NewProfile("fresh"); p != profiles.New("fresh") {
 		t.Fatalf("the defaults change new profiles: %+v", p)
 	}
 
-	set := Settings{DefaultPolicy: profiles.PolicySignIn, DefaultAutoStop: 0, DefaultProxy: "socks5://u:p@proxy.example:1080", RAMLimitPercent: 50}
+	set := Settings{DefaultPolicy: profiles.PolicySignIn, DefaultAutoStop: 0, DefaultProxy: "socks5://u:p@proxy.example:1080", RAMLimitPercent: 50, DefaultBlockAds: false}
 	if err := s.Save(ctx, set); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +44,7 @@ func TestDefaultsAndSave(t *testing.T) {
 		t.Fatalf("saved %+v, got %+v, %v", set, got, err)
 	}
 	p := got.NewProfile("work")
-	if p.Name != "work" || p.HandoffPolicy != profiles.PolicySignIn || p.AutoStop != 0 || p.Proxy != set.DefaultProxy || p.Width != 1440 {
+	if p.Name != "work" || p.HandoffPolicy != profiles.PolicySignIn || p.AutoStop != 0 || p.Proxy != set.DefaultProxy || p.Width != 1440 || p.BlockAds {
 		t.Fatalf("NewProfile = %+v", p)
 	}
 	if err := p.Validate(); err != nil {
@@ -64,6 +65,10 @@ func TestSaveRefusesBadSettings(t *testing.T) {
 		"auto-stop": {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 7 * time.Minute},
 		"ram":       {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, RAMLimitPercent: 101},
 		"negative":  {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, RAMLimitPercent: -1},
+		"retention": {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, RecordingRetentionDays: 91},
+		"no days":   {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, RecordingRetentionDays: -1},
+		"rec cap":   {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, RecordingCapMiB: 63},
+		"huge cap":  {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, RecordingCapMiB: 1<<20 + 1},
 		"scheme":    {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, DefaultProxy: "ftp://u:" + secret + "@corp-proxy.test:21"},
 		"no port":   {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, DefaultProxy: "http://u:" + secret + "@corp-proxy.test"},
 		"path":      {DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, DefaultProxy: "http://u:" + secret + "@corp-proxy.test:80/x"},
@@ -80,5 +85,55 @@ func TestSaveRefusesBadSettings(t *testing.T) {
 	}
 	if got, err := s.Get(ctx); err != nil || got != good {
 		t.Fatalf("a refused save changed the settings to %+v, %v", got, err)
+	}
+}
+
+func TestRecordingLimits(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	got, err := s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := got.RecordingLimits(); l.Retention != 7*24*time.Hour || l.Cap != 2<<30 || l.KeepFree != 1<<30 {
+		t.Fatalf("default limits %+v, want 7 days, 2 GiB, 1 GiB free", l)
+	}
+	got.RecordingRetentionDays, got.RecordingCapMiB = 90, 64
+	if err := s.Save(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := s.Get(ctx); again.RecordingLimits().Retention != 90*24*time.Hour || again.RecordingLimits().Cap != 64<<20 {
+		t.Fatalf("saved limits %+v", again.RecordingLimits())
+	}
+}
+
+// TestStickyDefaultProxy: a default proxy holding {sticky} saves, and
+// every profile made from it keeps the template and gets a token of its
+// own, so each has its own exit.
+func TestStickyDefaultProxy(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	set := Settings{DefaultPolicy: profiles.PolicyPIN, DefaultAutoStop: 15 * time.Minute, DefaultProxy: "http://pier-{sticky}:pw@proxy.example:8080"}
+	if err := s.Save(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx)
+	if err != nil || got.DefaultProxy != set.DefaultProxy {
+		t.Fatalf("saved %q, got %q, %v", set.DefaultProxy, got.DefaultProxy, err)
+	}
+	ps := profiles.NewStore(s.db)
+	var made []profiles.Profile
+	for _, name := range []string{"bank", "shop"} {
+		p, err := ps.Create(ctx, got.NewProfile(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		made = append(made, p)
+	}
+	if made[0].Proxy != set.DefaultProxy || made[1].Proxy != set.DefaultProxy {
+		t.Fatalf("the profiles' proxies are %q and %q, want the template", made[0].Proxy, made[1].Proxy)
+	}
+	if made[0].StickyToken == "" || made[0].StickyToken == made[1].StickyToken {
+		t.Fatalf("tokens %q and %q, want two different ones", made[0].StickyToken, made[1].StickyToken)
 	}
 }

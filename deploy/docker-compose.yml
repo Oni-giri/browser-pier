@@ -5,6 +5,9 @@
 #   docker compose up -d                   # behind your own HTTPS proxy, or Tailscale
 #   docker compose --profile https up -d   # with Caddy getting a certificate
 #
+# On Debian 13 or later, also add --profile apparmor (see "AppArmor" in
+# README.md), e.g. `docker compose --profile https --profile apparmor up -d`.
+#
 # Browser containers are started by BrowserPier itself, from its own
 # browser image; they aren't listed here.
 
@@ -12,6 +15,12 @@ services:
   browserpier:
     image: ghcr.io/oni-giri/browser-pier:${BROWSERPIER_VERSION:-latest}
     restart: unless-stopped
+    # Starts after the apparmor service when that's enabled, whether or not
+    # it loaded the profile; without it, BrowserPier says what it chose.
+    depends_on:
+      apparmor:
+        condition: service_completed_successfully
+        required: false
     # Your user, so the files in ./data are yours. Browsers run as it too.
     user: "${PUID:-1000}:${PGID:-1000}"
     # The Docker socket's group, so BrowserPier can start browsers:
@@ -31,6 +40,14 @@ services:
       # below. With your own proxy on this host, set it to the network's
       # gateway (10.247.74.1) instead; set it empty to believe none.
       BROWSERPIER_TRUSTED_PROXIES: ${BROWSERPIER_TRUSTED_PROXIES-10.247.74.3}
+      # TURN, for viewers on networks that block UDP or direct connections:
+      # the bundled server below, or another. See "TURN" in README.md.
+      BROWSERPIER_TURN_URLS: ${BROWSERPIER_TURN_URLS:-}
+      BROWSERPIER_TURN_SECRET: ${BROWSERPIER_TURN_SECRET:-}
+      BROWSERPIER_TURN_USERNAME: ${BROWSERPIER_TURN_USERNAME:-}
+      BROWSERPIER_TURN_PASSWORD: ${BROWSERPIER_TURN_PASSWORD:-}
+      # The bundled TURN server relays to BrowserPier here, on this network.
+      BROWSERPIER_TURN_PEER_IPS: ${BROWSERPIER_NET:-10.247.74}.2
     networks:
       default:
         ipv4_address: ${BROWSERPIER_NET:-10.247.74}.2
@@ -41,6 +58,32 @@ services:
       # Live views (WebRTC): open to the people who'll watch or take over.
       - "7438:7438/udp"
       - "7438:7438/tcp"
+
+  # With --profile apparmor: runs once at `docker compose up` and exits. On
+  # AppArmor 4 hosts without Ubuntu's user namespace restriction (Debian
+  # 13), the AppArmor profile of Docker 29.1 and earlier refuses Chromium's
+  # sandbox, so this loads BrowserPier's own (docker-default plus user
+  # namespaces), whatever Docker's version, and
+  # installs it in the host's /etc/apparmor.d, which the host loads at
+  # boot. Anywhere else it says so and does nothing. It needs rootful
+  # Docker and a host with /etc/apparmor.d: not rootless Docker or Podman.
+  apparmor:
+    image: ghcr.io/oni-giri/browser-pier-chromium:${BROWSERPIER_VERSION:-latest}
+    profiles: [apparmor]
+    entrypoint: ["/usr/share/browserpier/apparmor/load", "--persist", "/host/etc/apparmor.d"]
+    restart: "no"
+    # Loading AppArmor policy takes root with CAP_MAC_ADMIN and the host's
+    # securityfs, which Docker's own AppArmor profile would hide. Nothing
+    # else: no network, a read-only root, every other capability dropped.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [MAC_ADMIN]
+    security_opt: ["apparmor=unconfined", "no-new-privileges:true"]
+    network_mode: none
+    read_only: true
+    volumes:
+      - /sys/kernel/security:/sys/kernel/security
+      - /etc/apparmor.d:/host/etc/apparmor.d
 
   caddy:
     image: caddy:2
@@ -64,6 +107,84 @@ services:
     networks:
       default:
         ipv4_address: ${BROWSERPIER_NET:-10.247.74}.3
+
+  turn:
+    # coturn, for live viewers on networks that block UDP or direct
+    # connections (`--profile turn`, with BROWSERPIER_TURN_SECRET and
+    # BROWSERPIER_TURN_URLS in .env). It relays only to BrowserPier's
+    # address on this network, UDP only, so it publishes no relay ports
+    # and can't be used to reach anything else.
+    image: docker.io/coturn/coturn:4.7.0
+    profiles: [turn]
+    restart: unless-stopped
+    # One capability: 3478 isn't a privileged port, but the image's
+    # turnserver carries NET_BIND_SERVICE as a file capability and won't
+    # start without it. It writes only its settings and pid file, to /tmp.
+    # The image declares /var/lib/coturn a volume; a tmpfs there keeps
+    # Docker from leaving an anonymous volume behind for it.
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp, /var/lib/coturn]
+    environment:
+      BROWSERPIER_TURN_SECRET: ${BROWSERPIER_TURN_SECRET:-}
+      TURN_IP: ${BROWSERPIER_NET:-10.247.74}.4
+      BROWSERPIER_IP: ${BROWSERPIER_NET:-10.247.74}.2
+    # The settings, secret included, go to a file only coturn reads, not
+    # its command line, which every process on the host can see.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ "$${#BROWSERPIER_TURN_SECRET}" -lt 16 ]; then
+          echo "turn: set BROWSERPIER_TURN_SECRET in .env, at least 16 characters (openssl rand -hex 32)" >&2
+          exit 1
+        fi
+        umask 077
+        cat >/tmp/turnserver.conf <<EOF
+        listening-ip=$$TURN_IP
+        listening-port=$${TURN_PORT:-3478}
+        relay-ip=$$TURN_IP
+        no-tls
+        no-dtls
+        realm=browserpier
+        use-auth-secret
+        static-auth-secret=$$BROWSERPIER_TURN_SECRET
+        fingerprint
+        stale-nonce=600
+        # TURN only: no answers to unauthenticated STUN requests.
+        no-stun
+        # Relay to BrowserPier and nowhere else: not to the host, its LAN
+        # or other containers, and not to the internet. This allows an
+        # address, every port on it; relaying UDP only (no TCP relays)
+        # keeps BrowserPier's web app out of reach.
+        denied-peer-ip=0.0.0.0-255.255.255.255
+        denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+        allowed-peer-ip=$$BROWSERPIER_IP
+        no-tcp-relay
+        no-multicast-peers
+        # Relays per viewer (BrowserPier gives each its own user), and in
+        # all. Generous: a page asks for one per TURN URL and network
+        # interface, and a UDP relay a page left without releasing it
+        # counts until it times out (up to 10 minutes).
+        user-quota=40
+        total-quota=300
+        no-cli
+        pidfile=/tmp/turnserver.pid
+        log-file=stdout
+        simple-log
+        EOF
+        unset BROWSERPIER_TURN_SECRET
+        exec turnserver -c /tmp/turnserver.conf
+    ports:
+      # Open to the people who'll watch or take over browsers. TCP is
+      # for networks that block UDP.
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+    networks:
+      default:
+        ipv4_address: ${BROWSERPIER_NET:-10.247.74}.4
 
 # A network of its own, with fixed addresses, so BrowserPier can believe
 # Caddy and no one else. If 10.247.74.0/24 clashes with a network you

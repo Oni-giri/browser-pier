@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,8 +19,8 @@ import (
 // SetHandoffs enables the handoff routes.
 func (a *API) SetHandoffs(svc *handoff.Service) { a.handoffs = svc }
 
-func (a *API) registerHandoffs(mux *http.ServeMux) {
-	t := func(h http.HandlerFunc) http.Handler { return a.web.RequireToken(h) }
+func (a *API) registerHandoffs(mux Router) {
+	t := a.agent
 	mux.Handle("POST /api/sessions/{id}/handoff", t(a.createHandoff))
 	mux.Handle("GET /api/handoffs/{id}", t(a.getHandoff))
 	mux.Handle("DELETE /api/handoffs/{id}", t(a.withdrawHandoff))
@@ -36,33 +37,45 @@ type handoffJSON struct {
 	URL       string    `json:"url,omitempty"` // only when created
 	ExpiresAt time.Time `json:"expires_at"`
 	ExpiresIn int       `json:"expires_in,omitempty"` // seconds, only when created
-	Note      string    `json:"note,omitempty"`       // the person's
+	Note      string    `json:"note,omitempty"`       // the person's, or AutoNote
+	// UntilURL is the agent's own pattern; Reached says the handoff ended
+	// because a tab got there, not because the person tapped Done.
+	UntilURL string `json:"until_url,omitempty"`
+	Reached  bool   `json:"until_url_reached,omitempty"`
+	// Notified, only when created, says the admin's webhook was queued an
+	// event about it: queued, not delivered.
+	Notified bool `json:"notified,omitempty"`
 	// Message says what to do next.
 	Message string `json:"message"`
 }
 
 func handoffOut(h handoff.Handoff) handoffJSON {
 	out := handoffJSON{ID: h.ID, Session: h.SessionID, Profile: h.Profile, Status: string(h.Status), Reason: string(h.Reason),
-		Policy: string(h.Policy), Origin: h.Origin, ExpiresAt: h.ExpiresAt, Note: h.Note}
-	switch h.Status {
-	case handoff.Pending:
+		Policy: string(h.Policy), Origin: h.Origin, ExpiresAt: h.ExpiresAt, Note: h.Note, UntilURL: h.UntilURL, Reached: h.Auto, Notified: h.Notified}
+	switch {
+	case h.Status == handoff.Done && h.Auto:
+		out.Message = "The tab in front reached the address you gave in until_url, so the handoff ended without the person tapping Done. The page may have changed: re-read it before acting."
+	case h.Status == handoff.Pending && h.Notified:
+		out.Message = "Send the URL to the person through your own channel; the admin was also notified by webhook. Then wait on GET /api/handoffs/{id}?wait=900. You are paused until they hand back."
+	case h.Status == handoff.Pending:
 		out.Message = "Send the URL to the person through your own channel, then wait on GET /api/handoffs/{id}?wait=900. You are paused until they hand back."
-	case handoff.Done:
+	case h.Status == handoff.Done:
 		out.Message = "The person handed back. The page may have changed: re-read it before acting."
-	case handoff.Cant:
+	case h.Status == handoff.Cant:
 		out.Message = "The person couldn't do it. Stop this task cleanly and report back. The page may have changed."
-	case handoff.Cancelled:
+	case h.Status == handoff.Cancelled:
 		out.Message = "The handoff was cancelled (" + h.Note + "). You have the browser back; re-read the page before acting."
-	case handoff.Expired:
+	case h.Status == handoff.Expired:
 		out.Message = "Nobody took the handoff within 15 minutes. You have the browser back; re-read the page before acting."
 	}
 	return out
 }
 
 type createHandoffJSON struct {
-	Reason  string `json:"reason"`
-	Detail  string `json:"detail"`
-	Require string `json:"require"`
+	Reason   string `json:"reason"`
+	Detail   string `json:"detail"`
+	Require  string `json:"require"`
+	UntilURL string `json:"until_url"`
 }
 
 func (a *API) createHandoff(w http.ResponseWriter, r *http.Request) {
@@ -72,6 +85,10 @@ func (a *API) createHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	var in createHandoffJSON
 	if !readJSON(w, r, &in) {
+		return
+	}
+	if _, err := handoff.CheckUntilURL(in.UntilURL); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// A PIN link with no PIN set can't be opened: say so now, rather than
@@ -93,7 +110,8 @@ func (a *API) createHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tok, _ := auth.TokenFromContext(r.Context())
-	h, token, err := a.handoffs.Create(r.Context(), s.ID, tok.Name, handoff.Reason(in.Reason), in.Detail, profiles.HandoffPolicy(in.Require))
+	h, token, err := a.handoffs.Open(r.Context(), handoff.Request{SessionID: s.ID, Agent: tok.Name, Reason: handoff.Reason(in.Reason),
+		Detail: in.Detail, Require: profiles.HandoffPolicy(in.Require), UntilURL: in.UntilURL})
 	switch {
 	case errors.Is(err, handoff.ErrOpen):
 		msg := "a handoff is already open for this browser"
@@ -109,7 +127,7 @@ func (a *API) createHandoff(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, handoff.ErrNotRunning), errors.Is(err, sessions.ErrNotRunning):
 		writeError(w, http.StatusConflict, "the session isn't running")
 		return
-	case errors.Is(err, handoff.ErrBadReason), errors.Is(err, handoff.ErrBadRequire):
+	case errors.Is(err, handoff.ErrBadReason), errors.Is(err, handoff.ErrBadRequire), errors.Is(err, handoff.ErrBadUntilURL):
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	case err != nil:
@@ -136,7 +154,7 @@ func (a *API) withdrawHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		a.internal(w, "loading a handoff", err)
+		a.handoffError(w, r, "loading a handoff", err)
 		return
 	}
 	var in struct {
@@ -166,7 +184,7 @@ func (a *API) withdrawHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		a.internal(w, "withdrawing a handoff", err)
+		a.handoffError(w, r, "withdrawing a handoff", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, handoffOut(h))
@@ -181,7 +199,7 @@ func (a *API) getHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		a.internal(w, "loading a handoff", err)
+		a.handoffError(w, r, "loading a handoff", err)
 		return
 	}
 	var wait time.Duration
@@ -195,11 +213,27 @@ func (a *API) getHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	h, err = a.handoffs.Wait(r.Context(), id, wait)
 	if err != nil {
-		if r.Context().Err() != nil {
-			return // the agent gave up waiting
-		}
-		a.internal(w, "waiting on a handoff", err)
+		a.handoffError(w, r, "waiting on a handoff", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, handoffOut(h))
+}
+
+// handoffError answers a handoff call that failed. Nothing when the agent
+// went away; 503 when the browser is still being handed back, a wait ran
+// out or BrowserPier is shutting down (ask again shortly), never an
+// internal error; otherwise 500.
+func (a *API) handoffError(w http.ResponseWriter, r *http.Request, what string, err error) {
+	switch {
+	case errors.Is(err, handoff.ErrClosing), handoff.ShuttingDown(r.Context()):
+		// Shutting down, the agent still there: told so, not left with
+		// an empty answer.
+		writeError(w, http.StatusServiceUnavailable, handoff.ErrClosing.Error())
+	case r.Context().Err() != nil:
+		// the agent gave up waiting
+	case errors.Is(err, handoff.ErrHandingBack), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		writeError(w, http.StatusServiceUnavailable, handoff.ErrHandingBack.Error())
+	default:
+		a.internal(w, what, err)
+	}
 }

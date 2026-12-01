@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -14,7 +16,9 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
+	"github.com/Oni-giri/browser-pier/internal/weburl"
 )
 
 // maxPause caps a wait action.
@@ -27,9 +31,12 @@ type pointJSON struct {
 
 // computerRequest is one Visual-mode action. Coordinates are screen pixels.
 type computerRequest struct {
-	Action string `json:"action"` // click, type, scroll, key, drag, wait or zoom
+	Action string `json:"action"` // click, type, scroll, key, drag, open, wait or zoom
 	X      *int   `json:"x"`
 	Y      *int   `json:"y"`
+	// Ref is a click's element by its Visual-mode ref, from
+	// visual_snapshot, instead of x and y (PROJ-150).
+	Ref    string `json:"ref"`
 	Button string `json:"button"`
 	Double bool   `json:"double"`
 	Text   string `json:"text"`
@@ -39,12 +46,29 @@ type computerRequest struct {
 	Keys json.RawMessage `json:"keys"`
 	From *pointJSON      `json:"from"`
 	To   *pointJSON      `json:"to"`
-	MS   int             `json:"ms"`
-	W    int             `json:"w"`
-	H    int             `json:"h"`
+	// URL is the address open opens (PROJ-164).
+	URL string `json:"url"`
+	MS  int    `json:"ms"`
+	W   int    `json:"w"`
+	H   int    `json:"h"`
 	// Screenshot returns the screen after the action, Width wide if set.
 	Screenshot bool `json:"screenshot"`
 	Width      int  `json:"width"`
+	// Pace is human (the default: the pointer glides, aims and holds, and
+	// keys come at a typist's rhythm) or instant (PROJ-113).
+	Pace string `json:"pace"`
+	// DownloadWaitMS is how long a click or key press waits for a
+	// download it started to finish: 3,000 ms if unset, 0 not to wait,
+	// at most 30,000 (PROJ-116). When set, it is also how long it looks
+	// for one to start (files.Mark.Expect). Other actions ignore it.
+	DownloadWaitMS *int `json:"download_wait_ms"`
+}
+
+// downloads reports whether an action may start a download, so its
+// notice is looked for: a click on a link, a key (Return on one), or an
+// address that is a file.
+func (c computerRequest) downloads() bool {
+	return c.Action == "click" || c.Action == "key" || c.Action == "open"
 }
 
 // inputBody is what the control socket takes for an input action, or an
@@ -56,6 +80,11 @@ func (c computerRequest) inputBody() (path string, body any, err error) {
 		}
 		return nil
 	}
+	switch c.Pace {
+	case "", "human", "instant":
+	default:
+		return "", nil, fmt.Errorf("pace %q: want human or instant", c.Pace)
+	}
 	switch c.Action {
 	case "click":
 		type click struct {
@@ -63,45 +92,59 @@ func (c computerRequest) inputBody() (path string, body any, err error) {
 			Y      int    `json:"y"`
 			Button string `json:"button,omitempty"`
 			Double bool   `json:"double,omitempty"`
+			Pace   string `json:"pace,omitempty"`
 		}
 		if err := at(); err != nil {
 			return "", nil, err
 		}
-		return "/input/click", click{*c.X, *c.Y, c.Button, c.Double}, nil
+		return "/input/click", click{*c.X, *c.Y, c.Button, c.Double, c.Pace}, nil
 	case "type":
 		return "/input/type", struct {
 			Text string `json:"text"`
-		}{c.Text}, nil
+			Pace string `json:"pace,omitempty"`
+		}{c.Text, c.Pace}, nil
 	case "scroll":
 		type scroll struct {
-			X  int `json:"x"`
-			Y  int `json:"y"`
-			DX int `json:"dx"`
-			DY int `json:"dy"`
+			X    int    `json:"x"`
+			Y    int    `json:"y"`
+			DX   int    `json:"dx"`
+			DY   int    `json:"dy"`
+			Pace string `json:"pace,omitempty"`
 		}
 		if err := at(); err != nil {
 			return "", nil, err
 		}
-		return "/input/scroll", scroll{*c.X, *c.Y, c.DX, c.DY}, nil
+		return "/input/scroll", scroll{*c.X, *c.Y, c.DX, c.DY, c.Pace}, nil
 	case "key":
 		if len(c.Keys) == 0 {
 			return "", nil, fmt.Errorf("key: want keys, like \"ctrl+l\" or [\"Tab\", \"Return\"]")
 		}
 		return "/input/key", struct {
 			Keys json.RawMessage `json:"keys"`
-		}{c.Keys}, nil
+			Pace string          `json:"pace,omitempty"`
+		}{c.Keys, c.Pace}, nil
 	case "drag":
 		type drag struct {
 			From   pointJSON `json:"from"`
 			To     pointJSON `json:"to"`
 			Button string    `json:"button,omitempty"`
+			Pace   string    `json:"pace,omitempty"`
 		}
 		if c.From == nil || c.To == nil {
 			return "", nil, fmt.Errorf("drag: want from and to, each {x, y}")
 		}
-		return "/input/drag", drag{*c.From, *c.To, c.Button}, nil
+		return "/input/drag", drag{*c.From, *c.To, c.Button, c.Pace}, nil
+	case "open":
+		u, err := weburl.Check(c.URL)
+		if err != nil {
+			return "", nil, err
+		}
+		return "/input/open", struct {
+			URL  string `json:"url"`
+			Pace string `json:"pace,omitempty"`
+		}{u, c.Pace}, nil
 	}
-	return "", nil, fmt.Errorf("action %q: want click, type, scroll, key, drag, wait or zoom", c.Action)
+	return "", nil, fmt.Errorf("action %q: want click, type, scroll, key, drag, open, wait or zoom", c.Action)
 }
 
 // computer runs one Visual-mode action: input through xdotool, a wait,
@@ -130,19 +173,45 @@ func (a *API) computer(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		d := time.Duration(min(c.MS, int(maxPause/time.Millisecond))) * time.Millisecond
-		a.m.Touch(s.ID)
-		select {
-		case <-time.After(d):
-		case <-r.Context().Done():
+		if !a.tokenStillThere(w, r, tok.ID) {
 			return
 		}
+		d := time.Duration(min(c.MS, int(maxPause/time.Millisecond))) * time.Millisecond
+		if d > 0 {
+			a.m.Touch(s.ID)
+			select {
+			case <-time.After(d):
+			case <-r.Context().Done():
+				return
+			}
+			if a.afterWait != nil {
+				a.afterWait()
+			}
+			if !a.tokenStillThere(w, r, tok.ID) {
+				return
+			}
+		}
 		a.m.Touch(s.ID)
-		a.m.Note(s.ID, tok.Name, "Waited "+strconv.FormatFloat(d.Seconds(), 'f', -1, 64)+" s")
+		a.m.NoteFor(r.Context(), s.ID, tok.Name, "Waited "+strconv.FormatFloat(d.Seconds(), 'f', -1, 64)+" s")
 		a.done(w, r, s, c)
 		return
 	}
-	path, body, err := c.inputBody()
+	var rc *refClick
+	if c.Ref != "" {
+		switch {
+		case c.Action != "click":
+			writeError(w, http.StatusBadRequest, "ref: only click takes a ref; "+c.Action+" takes coordinates")
+			return
+		case c.X != nil || c.Y != nil:
+			writeError(w, http.StatusBadRequest, "click: give a ref or x and y, not both")
+			return
+		}
+	}
+	if _, _, err := c.inputBody(); err != nil && c.Ref == "" {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	wait, err := files.DownloadWait(c.DownloadWaitMS)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -151,22 +220,108 @@ func (a *API) computer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if c.Ref != "" {
+		// A click by a Visual-mode ref (PROJ-150) clicks the element's
+		// centre as it is now.
+		if rc, ok = a.locateRef(w, r, s, c.Ref); !ok {
+			return
+		}
+		c.X, c.Y = &rc.target.X, &rc.target.Y
+	}
+	path, body, err := c.inputBody()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		a.internal(w, "encoding an action", err)
 		return
 	}
-	if a.act(w, r, s, path, raw) {
-		a.done(w, r, s, c)
+	if err := checkInput(path, raw); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	var first func(ctx context.Context)
+	if c.Action == "open" {
+		u, _ := weburl.Check(c.URL) // checked by inputBody
+		// Once the agent has the input: not while a person has the browser.
+		first = func(ctx context.Context) { a.openingDirectly(ctx, s, u) }
+	}
+	var mark *files.Mark
+	if c.downloads() {
+		mark = a.markDownloads(s)
+		if c.DownloadWaitMS != nil {
+			mark.Expect(wait) // the caller expects a download: look as long for it to start
+		}
+	}
+	note := describeInput(path, raw)
+	if rc != nil {
+		note = describeRefClick(rc.ref, raw)
+	}
+	if !a.actNoted(w, r, s, path, raw, note, rc.generation(), first) {
+		return
+	}
+	mark.Ended()
+	if rc != nil && !c.Screenshot {
+		// A click by ref answers with what it clicked.
+		if mark != nil {
+			a.reportDownloads(w, r, s, mark, wait)
+		}
+		a.setChooserNotice(w, r, s)
+		writeJSON(w, http.StatusOK, map[string]string{"text": rc.clickedText()})
+		return
+	}
+	a.doneWith(w, r, s, c, func() {
+		if mark != nil {
+			a.reportDownloads(w, r, s, mark, wait)
+		}
+	})
 }
+
+// maxScreenshot caps the screenshot an action answers with (a variable
+// for tests).
+var maxScreenshot int64 = 64 << 20
 
 // done answers an action that ran: with the screen if asked, else 204.
 // The action ran either way, so a screenshot that fails doesn't fail the
 // call (an agent would retry it, clicking or paying twice): it answers
 // 204 with X-Screenshot-Error.
 func (a *API) done(w http.ResponseWriter, r *http.Request, s sessions.Session, c computerRequest) {
+	a.doneWith(w, r, s, c, func() {})
+}
+
+// doneWith is done, with headers set by before just ahead of the answer:
+// after the screenshot is taken, so that a download notice gets the
+// screenshot's time to see a download start.
+func (a *API) doneWith(w http.ResponseWriter, r *http.Request, s sessions.Session, c computerRequest, before func()) {
+	before = func(set func()) func() {
+		return func() { set(); a.setChooserNotice(w, r, s) }
+	}(before)
 	if !c.Screenshot {
+		before()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if a.afterInput != nil {
+		a.afterInput()
+	}
+	tok, _ := auth.TokenFromContext(r.Context())
+	if err := a.checkToken(r.Context(), tok.ID); err != nil {
+		if errors.Is(err, sessions.ErrRevoked) {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		// The action already ran: never return the screen when we can't
+		// verify the token (or the caller went away), and answer 204
+		// with an error header rather than 500 or an unwritten status so
+		// the receipt records ok, an in-process MCP call doesn't see a
+		// silent 200, and a live caller doesn't retry.
+		msg := "checking the token failed"
+		if cerr := r.Context().Err(); cerr != nil {
+			msg = cerr.Error()
+		}
+		w.Header().Set("X-Screenshot-Error", msg)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -174,18 +329,33 @@ func (a *API) done(w http.ResponseWriter, r *http.Request, s sessions.Session, c
 	if c.Width > 0 {
 		target += "?width=" + strconv.Itoa(c.Width)
 	}
+	var shot []byte
 	resp, err := a.control(r.Context(), s.Profile, http.MethodGet, target, nil)
-	if err == nil && resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("the browser answered %d", resp.StatusCode)
+	if err == nil {
+		if resp.StatusCode != http.StatusOK {
+			err = fmt.Errorf("the browser answered %d", resp.StatusCode)
+		} else {
+			shot, err = io.ReadAll(io.LimitReader(resp.Body, maxScreenshot+1))
+			if err == nil && int64(len(shot)) > maxScreenshot {
+				// Never a cut-off image passed off as the screen.
+				shot, err = nil, fmt.Errorf("the screenshot is over %d MiB", maxScreenshot>>20)
+			}
+		}
 		_ = resp.Body.Close()
 	}
+	before()
 	if err != nil {
 		w.Header().Set("X-Screenshot-Error", strings.ReplaceAll(err.Error(), "\n", " "))
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-	relay(w, resp, "Content-Type", "X-Screen-Width", "X-Screen-Height")
+	for _, h := range []string{"Content-Type", "X-Screen-Width", "X-Screen-Height"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(shot)
 }
 
 // zoom answers with a region of the screen at full resolution. The region
@@ -197,6 +367,10 @@ func (a *API) zoom(w http.ResponseWriter, r *http.Request, c computerRequest) {
 	}
 	s, ok := a.running(w, r, false)
 	if !ok {
+		return
+	}
+	tok, _ := auth.TokenFromContext(r.Context())
+	if !a.tokenStillThere(w, r, tok.ID) {
 		return
 	}
 	a.m.Touch(s.ID)
@@ -234,8 +408,7 @@ func (a *API) zoom(w http.ResponseWriter, r *http.Request, c computerRequest) {
 		a.internal(w, "encoding a screenshot", err)
 		return
 	}
-	tok, _ := auth.TokenFromContext(r.Context())
-	a.m.Note(s.ID, tok.Name, "Zoomed into a region")
+	a.m.NoteFor(r.Context(), s.ID, tok.Name, "Zoomed into a region")
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Screen-Width", strconv.Itoa(screen.Dx()))
 	w.Header().Set("X-Screen-Height", strconv.Itoa(screen.Dy()))
@@ -276,4 +449,16 @@ func describeKeys(raw json.RawMessage) string {
 		shown[i] = strings.Join(parts, "+")
 	}
 	return "Pressed " + strings.Join(shown, ", ")
+}
+
+// openingDirectly lets the host of an address the agent opens through
+// the address bar past the session's ad and tracker list, as navigate
+// does (SPEC §3, Egress): BrowserPier knows the address was asked for.
+func (a *API) openingDirectly(ctx context.Context, s sessions.Session, raw string) {
+	if !s.BlockAds {
+		return
+	}
+	if err := a.m.ExemptURL(ctx, s.ID, raw); err != nil {
+		a.log.Debug("couldn't exempt a host from the ad and tracker list", "session", s.ID, "err", err)
+	}
 }

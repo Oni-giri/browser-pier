@@ -44,20 +44,81 @@
       return;
     }
     if (e.target.closest("[data-close]")) { e.target.closest("dialog").close(); return; }
-    // A click on the backdrop closes a dialog.
-    if (e.target.tagName === "DIALOG" && e.target.open) {
+    // A click on the backdrop closes a dialog, unless it waits for an answer.
+    if (e.target.tagName === "DIALOG" && e.target.open && !e.target.hasAttribute("data-keep")) {
       const r = e.target.getBoundingClientRect();
       if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) e.target.close();
     }
     const copy = e.target.closest("[data-copy]");
     if (copy) {
-      navigator.clipboard.writeText(copy.dataset.copy).then(
+      copyText(copy.dataset.copy, copy).then(
         () => toast(copy.dataset.copied || "Copied"),
         () => toast("Couldn't copy. Select the text and copy it yourself.", true));
       closeMenus();
     }
     // Clicking outside a ⋯ menu closes it.
     $$("details.menu[open]").forEach((d) => { if (!d.contains(e.target)) d.open = false; });
+  });
+  // copyText puts text on the clipboard. navigator.clipboard exists only in
+  // a secure context (HTTPS or localhost); over plain HTTP, as on Umbrel, a
+  // selected off-screen textarea and execCommand("copy") do it instead,
+  // while the click still counts as the user's. It never throws: a failed
+  // copy is a rejected promise.
+  function copyText(text, from) {
+    try {
+      const api = window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText;
+      if (api) return navigator.clipboard.writeText(text).catch(() => copyBySelection(text, from));
+      copyBySelection(text, from); // now, while the click still counts
+      return Promise.resolve();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+  // copyBySelection copies through a temporary textarea, and puts focus,
+  // selection and scroll back as they were. Inside an open modal dialog the
+  // textarea goes in the dialog, as the rest of the page is inert.
+  function copyBySelection(text, from) {
+    const host = (from && from.closest("dialog[open]")) || document.body;
+    const active = document.activeElement;
+    const sel = document.getSelection();
+    const ranges = [];
+    for (let i = 0; sel && i < sel.rangeCount; i++) ranges.push(sel.getRangeAt(i));
+    const x = window.scrollX, y = window.scrollY;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.readOnly = true;
+    ta.tabIndex = -1;
+    ta.setAttribute("aria-hidden", "true");
+    Object.assign(ta.style, { position: "fixed", top: "0", left: "-9999px", width: "1px", height: "1px", opacity: "0", pointerEvents: "none" });
+    host.append(ta);
+    let ok = false;
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand("copy");
+    } finally {
+      ta.remove();
+      if (active && active !== document.body && active.focus) active.focus({ preventScroll: true });
+      if (sel) { sel.removeAllRanges(); ranges.forEach((r) => sel.addRange(r)); }
+      if (window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+    }
+    if (!ok) throw new Error("copy refused");
+  }
+  // A read-only value you can copy is selected whole when it gets the
+  // focus. Focused by a press, it is selected once the click is done, and
+  // only if the press didn't drag over part of it; a click on it when it
+  // has the focus already puts the caret down, so a drag can select part.
+  const copyField = (el) => el.matches && el.matches(".copy-row input[readonly]");
+  let pressed = null;
+  document.addEventListener("pointerdown", (e) => {
+    pressed = copyField(e.target) && document.activeElement !== e.target ? e.target : null;
+  }, true);
+  document.addEventListener("focusin", (e) => { if (copyField(e.target) && e.target !== pressed) e.target.select(); });
+  document.addEventListener("click", (e) => {
+    const f = pressed;
+    pressed = null;
+    if (f && f === e.target && f.selectionStart === f.selectionEnd) f.select();
   });
   function closeMenus() { $$("details.menu[open]").forEach((d) => { d.open = false; }); }
   // A dialog htmx put in #modal goes away when closed.
@@ -104,12 +165,12 @@
     openMarked();
     // The page light follows the header's "needs you" chip.
     if (e.target.id === "chip") document.body.classList.toggle("has-help", !!$(".chip-help", e.target));
-    // The live view reloads when its browser starts or stops.
+    // The live view reloads when its browser starts, stops, or is replaced by a new session.
     const page = $("[data-profile][data-state]");
     const side = $("[data-side-state]", e.target);
     if (page && side) {
       const live = (s) => ["running", "needs_help"].includes(s);
-      if (live(page.dataset.state) !== live(side.dataset.sideState) || (page.dataset.state === "starting") !== (side.dataset.sideState === "starting")) location.reload();
+      if (live(page.dataset.state) !== live(side.dataset.sideState) || (page.dataset.state === "starting") !== (side.dataset.sideState === "starting") || (live(page.dataset.state) && page.dataset.session !== side.dataset.sideSession)) location.reload();
     }
   });
 
@@ -189,6 +250,53 @@
       document.head.append(m);
     }
   }
+
+  // Test proxy: the field's value goes to the server, which tests it from
+  // a short-lived container and answers with the result to show under the
+  // field. Nothing is saved, and the button doesn't submit the form. An
+  // empty field has nothing to test; an edit clears a result, so a stale
+  // one never looks current.
+  const proxyBox = (el) => el.closest && el.closest("[data-proxy]");
+  document.addEventListener("input", (e) => {
+    const box = e.target.name === "proxy" && proxyBox(e.target);
+    if (!box) return;
+    const out = $("[data-proxy-result]", box);
+    out.hidden = true;
+    out.textContent = "";
+    const btn = $("[data-proxy-test]", box);
+    if (!btn.dataset.label) btn.disabled = !e.target.value.trim();
+  });
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-proxy-test]");
+    if (!btn || btn.disabled) return;
+    const box = proxyBox(btn);
+    const input = $("input[name=proxy]", box);
+    const out = $("[data-proxy-result]", box);
+    const sent = input.value;
+    if (!sent.trim()) return;
+    const body = new URLSearchParams({ proxy: sent, form: btn.dataset.proxyTest, profile: btn.dataset.profile || "" });
+    btn.dataset.label = btn.textContent;
+    btn.textContent = "Testing…";
+    btn.disabled = true;
+    out.hidden = false;
+    out.innerHTML = '<span class="hint" style="margin:0">Testing the proxy from this server. This takes a few seconds, longer if the browser image is still to download.</span>';
+    let html = "";
+    try {
+      const r = await fetch("/proxy/test", { method: "POST", body, credentials: "same-origin" });
+      if (r.status === 401) html = '<p class="errors" style="margin:0">You were signed out. Reload the page and sign in again.</p>';
+      else if (r.headers.get("X-BrowserPier-Fragment") === "proxy-result") html = await r.text();
+      if (!html) throw new Error("no answer");
+    } catch (err) {
+      html = '<p class="errors" style="margin:0">Can\'t reach BrowserPier.</p>';
+    }
+    btn.textContent = btn.dataset.label;
+    delete btn.dataset.label;
+    btn.disabled = !input.value.trim();
+    // An answer about a value since edited would look current: drop it.
+    if (input.value !== sent) return;
+    out.innerHTML = html; // BrowserPier's own fragment, every value escaped
+    out.hidden = false;
+  });
 
   // Code tabs.
   $$("[data-tabs]").forEach((box) => {

@@ -10,6 +10,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/pion/stun/v4"
+
+	"github.com/Oni-giri/browser-pier/internal/blocklist"
+	"github.com/Oni-giri/browser-pier/internal/docker"
 )
 
 const (
@@ -33,8 +38,8 @@ type Config struct {
 	// (BROWSERPIER_USERNS_MODE): "keep-id" under rootless Podman.
 	UsernsMode string
 	// BrowserAppArmor names the browser containers' AppArmor profile
-	// (BROWSERPIER_BROWSER_APPARMOR). Empty means none where Docker uses
-	// AppArmor: its docker-default refuses Chromium's sandbox on AppArmor 4.
+	// (BROWSERPIER_BROWSER_APPARMOR). Empty means BrowserPier picks one:
+	// Docker's docker-default may refuse Chromium's sandbox on AppArmor 4.
 	BrowserAppArmor string
 
 	// AdminPassword, when set (BROWSERPIER_ADMIN_PASSWORD), is the admin
@@ -49,6 +54,10 @@ type Config struct {
 	// time_zone) browsers use to find their exit location, through their
 	// proxy (BROWSERPIER_GEOIP_URL; "off" turns it off).
 	GeoIPURL string
+	// BlocklistURLs are the ad and tracker lists browsers block from
+	// (BROWSERPIER_BLOCKLIST_URLS, comma or space separated; "none" for
+	// none). Unset: blocklist.DefaultURLs.
+	BlocklistURLs []string
 	// WebRTCPort is the one UDP port (and TCP port, as a fallback) live
 	// views use (BROWSERPIER_WEBRTC_PORT).
 	WebRTCPort int
@@ -56,6 +65,22 @@ type Config struct {
 	// public IP or the Tailscale IP (BROWSERPIER_WEBRTC_IPS, comma
 	// separated). Empty advertises every local address.
 	WebRTCIPs []string
+	// TURNURLs are the TURN servers live viewers may relay through, on
+	// networks that block UDP or direct connections (BROWSERPIER_TURN_URLS,
+	// comma separated), e.g. turn:pier.example.com:3478?transport=tcp.
+	TURNURLs []string
+	// TURNSecret is the TURN REST API's shared secret
+	// (BROWSERPIER_TURN_SECRET; coturn's static-auth-secret), from which
+	// each viewer gets credentials that expire. Never log it.
+	TURNSecret string
+	// TURNUsername and TURNPassword are one static TURN login that every
+	// viewer gets (BROWSERPIER_TURN_USERNAME, BROWSERPIER_TURN_PASSWORD),
+	// for services without the REST API. Never log the password.
+	TURNUsername, TURNPassword string
+	// TURNPeerIPs are this server's addresses as the TURN server reaches
+	// it, advertised besides WebRTCIPs (BROWSERPIER_TURN_PEER_IPS): the
+	// compose network's address, for the bundled coturn.
+	TURNPeerIPs []string
 	// RAMLimitPercent caps the memory all browsers may use together, as a
 	// share of the host's (BROWSERPIER_RAM_LIMIT_PERCENT, default 70; 0 for
 	// no cap). Past it, the longest-idle unused browser is stopped to make
@@ -110,6 +135,67 @@ func parseProxies(v string) ([]*net.IPNet, error) {
 	return out, nil
 }
 
+func parseIPs(key, v string) ([]string, error) {
+	var out []string
+	for _, ip := range strings.Split(v, ",") {
+		if ip = strings.TrimSpace(ip); ip == "" {
+			continue
+		}
+		if net.ParseIP(ip) == nil {
+			return nil, fmt.Errorf("%s: %q is not an IP address", key, ip)
+		}
+		out = append(out, ip)
+	}
+	return out, nil
+}
+
+// minTURNSecret is the shortest shared secret taken: anyone given
+// credentials can test guesses at it offline, and one found mints more.
+const minTURNSecret = 16
+
+// loadTURN reads the TURN settings. Errors never echo the secret or the
+// password.
+func (c *Config) loadTURN(get func(key, def string) string) error {
+	for _, u := range strings.Split(get("BROWSERPIER_TURN_URLS", ""), ",") {
+		if u = strings.TrimSpace(u); u == "" {
+			continue
+		}
+		uri, err := stun.ParseURI(u)
+		if err != nil || uri.Host == "" {
+			return fmt.Errorf("BROWSERPIER_TURN_URLS: %q isn't a turn:, turns:, stun: or stuns: URL", u)
+		}
+		c.TURNURLs = append(c.TURNURLs, u)
+	}
+	c.TURNSecret = get("BROWSERPIER_TURN_SECRET", "")
+	c.TURNUsername = get("BROWSERPIER_TURN_USERNAME", "")
+	c.TURNPassword = get("BROWSERPIER_TURN_PASSWORD", "")
+	var err error
+	if c.TURNPeerIPs, err = parseIPs("BROWSERPIER_TURN_PEER_IPS", get("BROWSERPIER_TURN_PEER_IPS", "")); err != nil {
+		return err
+	}
+	static := c.TURNUsername != "" || c.TURNPassword != ""
+	switch {
+	case c.TURNSecret != "" && static:
+		return errors.New("BROWSERPIER_TURN_SECRET and BROWSERPIER_TURN_USERNAME/PASSWORD: set one or the other")
+	case static && (c.TURNUsername == "" || c.TURNPassword == ""):
+		return errors.New("BROWSERPIER_TURN_USERNAME and BROWSERPIER_TURN_PASSWORD: set both")
+	case c.TURNSecret != "" && len(c.TURNSecret) < minTURNSecret:
+		return fmt.Errorf("BROWSERPIER_TURN_SECRET: use at least %d characters (openssl rand -hex 32)", minTURNSecret)
+	case (c.TURNSecret != "" || static) && len(c.TURNURLs) == 0:
+		return errors.New("BROWSERPIER_TURN_URLS: set it to the TURN server's URLs, or unset the TURN credentials")
+	}
+	if c.TURNSecret == "" && !static {
+		for _, u := range c.TURNURLs {
+			if strings.HasPrefix(u, "turn:") || strings.HasPrefix(u, "turns:") {
+				// Browsers refuse a TURN URL without credentials, and a
+				// TURN server that asks for none relays for anyone.
+				return errors.New("BROWSERPIER_TURN_URLS: a TURN server needs BROWSERPIER_TURN_SECRET (or BROWSERPIER_TURN_USERNAME and BROWSERPIER_TURN_PASSWORD)")
+			}
+		}
+	}
+	return nil
+}
+
 // Load reads the configuration from the process environment.
 func Load() (Config, error) {
 	return load(os.LookupEnv)
@@ -157,18 +243,22 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	} else if u, err := url.Parse(c.GeoIPURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return Config{}, fmt.Errorf("BROWSERPIER_GEOIP_URL: want an http(s) URL or off, got %q", c.GeoIPURL)
 	}
+	bl, blSet := set("BROWSERPIER_BLOCKLIST_URLS")
+	c.BlocklistURLs = blocklist.ParseURLs(bl, blSet)
+	for _, s := range c.BlocklistURLs {
+		if u, err := url.Parse(s); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return Config{}, fmt.Errorf("BROWSERPIER_BLOCKLIST_URLS: want http(s) URLs or none, got %q", s)
+		}
+	}
 	rtcPort := get("BROWSERPIER_WEBRTC_PORT", "7438")
 	if c.WebRTCPort, err = strconv.Atoi(rtcPort); err != nil || c.WebRTCPort < 1 || c.WebRTCPort > 65535 {
 		return Config{}, fmt.Errorf("BROWSERPIER_WEBRTC_PORT: want a port number, got %q", rtcPort)
 	}
-	for _, ip := range strings.Split(get("BROWSERPIER_WEBRTC_IPS", ""), ",") {
-		if ip = strings.TrimSpace(ip); ip == "" {
-			continue
-		}
-		if net.ParseIP(ip) == nil {
-			return Config{}, fmt.Errorf("BROWSERPIER_WEBRTC_IPS: %q is not an IP address", ip)
-		}
-		c.WebRTCIPs = append(c.WebRTCIPs, ip)
+	if c.WebRTCIPs, err = parseIPs("BROWSERPIER_WEBRTC_IPS", get("BROWSERPIER_WEBRTC_IPS", "")); err != nil {
+		return Config{}, err
+	}
+	if err := c.loadTURN(get); err != nil {
+		return Config{}, err
 	}
 	ram := get("BROWSERPIER_RAM_LIMIT_PERCENT", "70")
 	_, c.RAMLimitFromEnv = set("BROWSERPIER_RAM_LIMIT_PERCENT")
@@ -199,6 +289,12 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if c.AdminPassword != "" && len(c.AdminPassword) < 8 {
 		return Config{}, errors.New("BROWSERPIER_ADMIN_PASSWORD: use at least 8 characters")
+	}
+	// The only user namespace mode browsers may get besides the daemon's
+	// own is Podman's keep-id; "host" and the rest would widen what a
+	// browser container may do, and the create guard refuses them too.
+	if !docker.ValidUsernsMode(c.UsernsMode) {
+		return Config{}, fmt.Errorf("BROWSERPIER_USERNS_MODE: want it unset, keep-id or keep-id:uid=N,gid=N,size=N (rootless Podman), got %q", c.UsernsMode)
 	}
 	if c.HostDataDir != "" && !filepath.IsAbs(c.HostDataDir) {
 		return Config{}, fmt.Errorf("BROWSERPIER_HOST_DATA_DIR: want an absolute path, got %q", c.HostDataDir)

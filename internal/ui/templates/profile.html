@@ -1,14 +1,15 @@
 {{define "content"}}{{with .Data}}
-<div class="page" data-profile="{{.Name}}" data-state="{{.Session.State}}">
+<div class="page" data-profile="{{.Name}}" data-state="{{.Session.State}}" data-session="{{.Session.ID}}"{{if .Preview}} data-chooser="/profiles/{{.Name}}/chooser"{{end}}>
   <div class="page-head" style="align-items:center">
     <div class="crumbs">
       <a href="/profiles">Profiles</a><span class="sep">/</span>{{template "icon" .}}<h1>{{.Name}}</h1>
       <span class="pill {{.Status.Key}}">{{.Status.Label}}{{with .Ask}} · {{.Reason.Label}}{{end}}</span>
+      {{with .RecordingLabel}}<span class="pill rec{{if ne . "Recording"}} paused{{end}}" title="What agents do on screen is kept for you to replay, never while a person has control.">{{.}}</span>{{end}}
     </div>
     <div class="actions">
       {{if .Live}}
         <button class="btn" type="button" data-dialog="stop-dialog" data-name="{{.Name}}" data-agent="{{if .Session.InUseBy}}{{join .Session.InUseBy ", "}}{{end}}">Stop browser</button>
-        {{if .Preview}}<button id="take" class="btn blue" type="button" disabled>Take control</button>{{end}}
+        {{if .Preview}}<button id="take" class="btn blue" type="button" data-take disabled>Take control</button>{{end}}
       {{else}}
         <a class="btn" href="/profiles/{{.Name}}/edit">Edit settings</a>
         <form method="post" action="/profiles/{{.Name}}/start" data-busy="Starting…"{{if .StartNow}} data-autosubmit{{end}}><input type="hidden" name="back" value="/profiles/{{.Name}}"><button class="btn primary" type="submit">{{if eq .Status.Key "failed"}}Retry{{else}}Start browser{{end}}</button></form>
@@ -17,17 +18,26 @@
     </div>
   </div>
   <div class="live">
-    <section class="viewer" aria-label="Browser">
+    <section class="viewer" aria-label="Browser" data-viewer>
       <div class="viewer-bar">
+        {{if .Preview}}<span id="who" class="pill">Connecting…</span>{{end}}
         <span class="addr">{{if and .Ask .Ask.Origin}}{{.Ask.Origin}}{{else}}{{.Name}}{{end}}</span>
         <span class="num">{{.Width}} × {{.Height}}{{if .Preview}} · 30 fps{{end}}</span>
         <button id="type" class="btn small" type="button" hidden>Type</button>
         <button id="fit" class="btn small" type="button" hidden>Fit</button>
+        {{if .Preview}}<button id="clip" class="btn small" type="button" aria-expanded="false" aria-controls="clipbox" hidden>Clipboard</button>
+        <button class="btn small blue full-only" type="button" data-take disabled>Take control</button>
+        <button id="full" class="btn small" type="button">Full screen</button>
+        <div id="clipbox" class="clipbox" role="dialog" aria-labelledby="clip-title" hidden>
+          <div class="clipbox-head"><b id="clip-title">Browser clipboard</b><button class="btn small" type="button" data-clip="refresh">Refresh</button><button class="btn small" type="button" data-clip="close" aria-label="Close">×</button></div>
+          <textarea id="cliptext" class="input" rows="5" spellcheck="false" autocomplete="off" aria-label="Text on the browser's clipboard"></textarea>
+          <p id="clipmsg" class="caption" role="status"></p>
+          <div class="clipbox-actions"><button class="btn small" type="button" data-clip="copy">Copy</button><span class="grow"></span><button class="btn small" type="button" data-clip="send">Send to browser</button><button class="btn small primary" type="button" data-clip="paste">Paste into page</button></div>
+        </div>{{end}}
       </div>
       <div id="stage" style="--ratio:{{.Width}}/{{.Height}}">
         {{if .Preview}}
           <video id="screen" autoplay playsinline muted tabindex="0" aria-label="Live view of {{.Name}}"></video>
-          <span id="who" class="pill">Connecting…</span>
           <div id="note" role="status"></div>
         {{else}}
           <div class="stage-off">
@@ -37,7 +47,7 @@
           </div>
         {{end}}
       </div>
-      {{if .Preview}}<div id="hint">View only. Take control to use the mouse and keyboard.</div>{{end}}
+      {{if .Preview}}<div id="hint" data-rec-note="Nothing is recorded while you have control."{{if .Session.Record}} data-rec{{end}}>View only. Take control to use the mouse and keyboard.{{if .Session.Record}} Nothing is recorded while you have control.{{end}}</div>{{end}}
     </section>
     <aside class="side" id="side" hx-get="/profiles/{{.Name}}/side" hx-trigger="every 4s" hx-swap="innerHTML" data-poll>
       {{template "side" .}}
@@ -45,11 +55,12 @@
   </div>
 </div>
 {{template "confirm-dialogs" (printf "/profiles/%s" .Name)}}
-{{if .Preview}}<script src="/static/live.js" defer></script>{{end}}
+{{if .Preview}}<dialog id="chooser" aria-labelledby="chooser-title" data-keep></dialog>
+<script src="/static/live.js" defer></script>{{end}}
 {{end}}{{end}}
 
 {{define "side"}}
-<div hidden data-side-state="{{.Session.State}}"></div>
+<div hidden data-side-state="{{.Session.State}}" data-side-session="{{.Session.ID}}"></div>
 {{with .Ask}}
 <section class="cell" aria-label="Request for help">
   <div class="who" style="display:flex;gap:10px;align-items:center">
@@ -78,14 +89,33 @@
     <div><dt>Up for</dt><dd class="num">{{.UpFor}}</dd></div>
     <div><dt>In use by</dt><dd>{{.Agent}}</dd></div>
     <div><dt>Handoff</dt><dd>{{.PolicyLabel}}</dd></div>
+    <div><dt>Ads and trackers</dt><dd{{if .BlockedRead}} class="num"{{end}}>{{.AdsLabel}}</dd></div>
   </dl>
 </section>
 <section class="cell" aria-labelledby="log-title">
-  <h2 class="cell-title" id="log-title" style="margin-bottom:12px">Agent log</h2>
+  <div class="cell-head"><h2 class="cell-title" id="log-title">Agent log</h2><a class="cell-link" href="/profiles/{{.Name}}/log">{{if .LogMore}}All entries{{else}}Full log{{end}} →</a></div>
   {{if .Log}}
-  <ol class="log">{{range .Log}}<li{{if .Attention}} class="attention"{{end}}>{{if .Agent}}<b style="font-weight:500">{{.Agent}}</b>: {{end}}{{.What}}<time datetime="{{.At.Format "2006-01-02T15:04:05Z07:00"}}">{{clock .At}}</time></li>{{end}}</ol>
-  {{else}}
-  <p class="small muted" style="margin:0">{{if .Live}}Nothing yet. What agents do in this browser shows up here.{{else}}Starts when the browser does.{{end}}</p>
+  <ol class="log">{{range .Log}}{{template "log-entry" (logLine . ($.LogLink .At))}}{{end}}</ol>
+  {{else if .Live}}
+  <p class="small muted" style="margin:0">Nothing yet. What agents do in this browser shows up here.</p>
+  {{else if .LastRun}}{{with .LastRun}}
+  <p class="small" style="margin:0">Last run ended <time datetime="{{.Ended.Format "2006-01-02T15:04:05Z07:00"}}">{{if ne (dayName .Ended) "Today"}}{{dayName .Ended}} {{end}}{{hhmm .Ended}}</time>. <span class="run-end{{if .End.Failed}} failed{{end}}">{{.EndText}}</span>.</p>
+  <p style="margin:8px 0 0"><a class="cell-link" href="/profiles/{{$.Name}}/log#run-{{.SessionID}}">What happened in it →</a></p>
+  {{end}}{{else}}
+  <p class="small muted" style="margin:0">Starts when the browser does.</p>
   {{end}}
 </section>
+{{if or .Record .Recordings}}
+<section class="cell" aria-labelledby="rec-title">
+  <div class="cell-head"><h2 class="cell-title" id="rec-title">Recordings</h2>{{if .RetentionDays}}<span class="caption">kept {{.RetentionDays}} {{plural .RetentionDays "day" "days"}}</span>{{end}}</div>
+  {{with .RecordingLabel}}<p class="small" style="margin:0 0 12px"><span class="pill rec{{if ne . "Recording"}} paused{{end}}">{{if eq . "Recording"}}Recording now{{else}}Paused{{end}}</span> <span class="muted">{{if eq . "Recording"}}while the agent acts.{{else if $.Losing}}Nothing is kept for now: no room for recordings, or the browser's stream broke. It tries again shortly.{{else}}Resumes when an agent acts, never while a person has control.{{end}}</span></p>{{end}}
+  {{if .Recordings}}
+  <ul class="rows recs">{{range .Recordings}}<li><div class="grow"><b style="font-weight:500">{{day .Start}}</b><div class="caption num">{{length .Recorded}} recorded · {{mb .Bytes}}</div></div><a class="btn small" href="{{.URL}}">Play</a></li>{{end}}</ul>
+  <form class="recs-foot" method="post" action="/profiles/{{.Name}}/recordings/delete" data-busy="Deleting…"><span class="caption grow">Only you can play these. Agents can't read or turn off recordings.</span><button class="btn small danger-text" type="submit">Delete all</button></form>
+  {{else if .Record}}
+  <p class="small muted" style="margin:0">Nothing recorded yet. Agents are recorded while they act, never while a person has control.</p>
+  {{end}}
+  {{if not .Record}}<p class="caption" style="margin:{{if .Recordings}}10px{{else}}0{{end}} 0 0">Off for this profile. Turn on Record sessions in Edit settings to keep what agents do.</p>{{end}}
+</section>
+{{end}}
 {{end}}

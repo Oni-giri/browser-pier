@@ -21,10 +21,20 @@ func (m *Manager) Touch(id string) {
 }
 
 // idleLocked is how long the browser has gone unused. A browser with an
-// agent connected, someone in live view, or one that is starting,
+// agent connected, a page call or an agent input action under way (a long
+// human-paced type), someone in live view, or one that is starting,
 // stopping or with a person during a handoff, is never idle.
+//
+// But one whose person's control is ending (a hand-back) counts as idle
+// from when that began, whoever watches: agents are kept out meanwhile,
+// and a hand-back the browser never answers would otherwise keep it from
+// ever being stopped as idle or for room. Stopping it ends the hand-back
+// (PROJ-196).
 func (l *live) idleLocked(now time.Time) time.Duration {
-	if len(l.conns) > 0 || l.viewers > 0 || l.human || l.sess.State != Running {
+	if l.releasing && (l.sess.State == Running || l.sess.State == NeedsHelp) {
+		return now.Sub(l.releaseStarted)
+	}
+	if len(l.conns) > 0 || len(l.leases) > 0 || len(l.inputs) > 0 || l.viewers > 0 || l.human || l.sess.State != Running {
 		return 0
 	}
 	return now.Sub(l.lastActivity)
@@ -66,7 +76,7 @@ func (m *Manager) stopIdle(ctx context.Context) {
 			continue
 		}
 		limit := p.AutoStop
-		_, err = m.stopIf(ctx, c.id, func(l *live) bool { return l.idleLocked(m.now()) >= limit })
+		_, err = m.stopIf(ctx, c.id, func(l *live) bool { return l.idleLocked(m.now()) >= limit }, stopIdle(limit))
 		if errors.Is(err, errStillInUse) {
 			continue // used again since we looked
 		}
@@ -218,7 +228,7 @@ func (m *Manager) makeRoom(ctx context.Context) error {
 			m.log.Warn("refused a browser: no room", "why", full.Why(), "running", strings.Join(list, "; "))
 			return full
 		}
-		_, err := m.stopIf(ctx, victim, func(l *live) bool { return l.idleLocked(m.now()) > 0 })
+		_, err := m.stopIf(ctx, victim, func(l *live) bool { return l.idleLocked(m.now()) > 0 }, stopRoom)
 		if errors.Is(err, errStillInUse) {
 			continue // someone started using it; look again
 		}

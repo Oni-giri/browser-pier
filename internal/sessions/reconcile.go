@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -13,11 +14,29 @@ import (
 // Reconcile matches the database against the containers Docker has, once,
 // before the manager is used. Browsers that kept running while the
 // orchestrator was down are picked up where they were, unless an older
-// BrowserPier started them (docker.Spec), in which case they are stopped
-// the usual way, logins kept; sessions whose container is gone are failed;
+// BrowserPier started them (docker.Spec) or BrowserPier had typed a secret
+// into their page (Session.HadFills: the values were in memory only, so
+// answers would no longer hide them), in which case they are stopped the
+// usual way, logins kept; sessions whose container is gone are failed;
 // containers with no live session are stopped.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	m.removeTombstones()
+	if m.recStore != nil {
+		// Recordings of profiles that are gone go, with half-written
+		// segments and those past the retention.
+		ps, err := m.profiles.List(ctx)
+		if err != nil {
+			return err
+		}
+		names := make([]string, len(ps))
+		for i, p := range ps {
+			names[i] = p.Name
+		}
+		if err := m.recStore.Reconcile(names); err != nil {
+			m.log.Warn("checking the recordings folder", "err", err)
+		}
+	}
+	m.removeProxyTestDir()
 	containers, err := m.rt.List(ctx)
 	if err != nil {
 		return err
@@ -26,7 +45,6 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	spec := m.rt.Spec()
 	byID := make(map[string]docker.Container, len(containers))
 	for _, c := range containers {
 		byID[c.ID] = c
@@ -35,24 +53,68 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	// Browsers an older BrowserPier started (docker.Spec) are stopped
 	// before anything attaches to them: running ones by session, starting
 	// and already stopping ones by container.
-	var outdated, outdatedStopping []string
+	var outdatedStopping []string
+	type stop struct {
+		id, why string
+		level   slog.Level
+		reason  StopReason
+	}
+	var outdated []stop
 	type starting struct {
 		l   *live
 		cid string
 	}
 	var outdatedStarting []starting
+	// Browsers picked up running: a person may have had control as the
+	// orchestrator went, with text on the clipboard.
+	type pickedUp struct {
+		l           *live
+		id, profile string
+		gen         uint64
+		ctx         context.Context
+	}
+	var running []pickedUp
 	m.mu.Lock()
 	for _, s := range rows {
 		c, ok := byID[s.ContainerID]
 		if ok {
 			delete(byID, c.ID)
 		}
-		l := newLive(s)
+		l := newLive(m.ctx, s)
+		// Takeovers go on from the highest one handed out, saved before
+		// it was (PROJ-196): the browser may have seen any of them.
+		l.generation = s.takeoverGen
+		if s.State == NeedsHelp {
+			if l.sess.helpEpoch == 0 {
+				// Waiting for help since before help epochs were saved:
+				// one of its own, never 0 (HelpEpoch), saved.
+				l.sess.helpEpoch = 1
+				if err := updateSession(ctx, m.db, l.sess); err != nil {
+					m.log.Error("saving session state", "session", s.ID, "err", err)
+				}
+			}
+			// The open handoff names this help, so its end ends it.
+			if _, err := m.db.ExecContext(ctx, `UPDATE handoffs SET help_epoch = ? WHERE session_id = ? AND status = 'pending'`, l.sess.helpEpoch, s.ID); err != nil {
+				m.log.Error("saving the open handoff's help epoch", "session", s.ID, "err", err)
+			}
+		}
+		if p, err := m.profiles.Get(ctx, s.Profile); err == nil {
+			// Recorded again by the same rules: a Needs help session
+			// isn't, and a running one only from the agent's next action.
+			l.record = p.Record
+			// Its last log line and error hide its proxy, as a start
+			// of this BrowserPier's would (PROJ-205): an older image's
+			// can quote it.
+			l.proxyHide = proxyHideFor(p)
+		}
+		// The run's log was in the BrowserPier before (PROJ-158).
+		l.noteLocked(m.now(), KindSession, restartedNote)
 		switch {
 		case !ok:
 			m.mu.Unlock()
-			m.end(l, "", func(s *Session) {
+			m.end(l, "", func(s *Session) StopReason {
 				s.State, s.Error = Failed, "the browser container was gone when BrowserPier restarted"
+				return endLost
 			})
 			m.mu.Lock()
 			continue
@@ -61,11 +123,19 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			m.abort(l, c.ID, "BrowserPier restarted before the browser started")
 			m.mu.Lock()
 			continue
-		case c.Spec != spec && s.State == Starting:
+		case m.rt.Outdated(c.Spec) && s.State == Starting:
 			outdatedStarting = append(outdatedStarting, starting{l, c.ID})
 			continue
-		case c.Spec != spec && (s.State == Running || s.State == NeedsHelp):
-			outdated = append(outdated, s.ID)
+		case m.rt.Outdated(c.Spec) && (s.State == Running || s.State == NeedsHelp):
+			outdated = append(outdated, stop{s.ID, "an older BrowserPier started", slog.LevelInfo, stopOutdated})
+		case s.HadFills && (s.State == Running || s.State == NeedsHelp):
+			outdated = append(outdated, stop{s.ID, "had secrets typed into it, which went with the restart", slog.LevelWarn, stopSecrets})
+		case s.State == Running || s.State == NeedsHelp:
+			// Admitted for this browser alone (sockOpLocked): if it
+			// ended meanwhile, the call can't reach the next one.
+			if ctx, ok := m.sockOpLocked(l); ok {
+				running = append(running, pickedUp{l, s.ID, s.Profile, l.generation, ctx})
+			}
 		}
 		l.lastActivity = m.now() // idle time restarts with the orchestrator
 		m.live[s.Profile] = l
@@ -77,7 +147,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			m.spawn(func() { m.awaitReady(l, cid) })
 		case Stopping:
 			l.markReady()
-			if c.Spec != spec {
+			if m.rt.Outdated(c.Spec) {
 				// Waited for below; the watcher ends the session.
 				outdatedStopping = append(outdatedStopping, c.ID)
 			} else {
@@ -89,18 +159,85 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 
+	// A person's control ended with the restart: whatever key or button
+	// they held is let go, and their clipboard emptied, before agents use
+	// the browser again, as at any hand-back (PROJ-194). Recording
+	// (PROJ-23) waits for an agent's next action, which can't come before
+	// Reconcile has returned.
+	var emptied sync.WaitGroup
+	var unfencedMu sync.Mutex
+	var unfenced []stop
+	for _, p := range running {
+		emptied.Go(func() {
+			defer func() {
+				m.mu.Lock()
+				m.sockOpDoneLocked(p.l)
+				m.mu.Unlock()
+			}()
+			// Every takeover the BrowserPier before this one handed out is
+			// fenced, up to the highest it saved (before handing it out),
+			// whatever it left under way in the browser, still in its
+			// control socket or queued in xdotool; held keys are let go.
+			// This BrowserPier numbers its takeovers above it. A browser
+			// that doesn't fence it within reconcileFenceWait is stopped
+			// below rather than handed to agents unfenced.
+			fctx, cancel := context.WithTimeout(p.ctx, reconcileFenceWait)
+			_, ok := m.fenceTakeover(fctx, p.id, p.profile, p.gen)
+			cancel()
+			if !ok {
+				unfencedMu.Lock()
+				unfenced = append(unfenced, stop{p.id, "didn't answer as BrowserPier restarted, so what a person's control may have left under way in it couldn't be fenced", slog.LevelWarn, stopUnfenced})
+				unfencedMu.Unlock()
+				return
+			}
+			// As ReleaseControl does: a copy pressed just before the
+			// restart lands first, and is emptied too.
+			if settle(p.ctx) {
+				m.emptyClipboard(p.ctx, p.id, p.profile, p.gen)
+			}
+			// A browser left waiting for help whose handoff has ended (the
+			// restart came between the two) is the agents' again, now
+			// that it is fenced.
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			// A person's takeover the restart ended (one was ever taken:
+			// it is fenced above) or help that ended: a file chooser open
+			// passes back to the agent with its whole time limit, as at
+			// any hand-back (PROJ-181).
+			restart := p.gen > 0
+			if p.l.sess.State == NeedsHelp {
+				if open, err := pendingHandoff(context.Background(), m.db, p.id); err == nil && !open {
+					p.l.sess.State = Running
+					p.l.sess.UpdatedAt = m.now()
+					if err := updateSession(context.Background(), m.db, p.l.sess); err != nil {
+						m.log.Error("saving session state", "session", p.id, "err", err)
+					}
+					m.log.Info("a browser left waiting for a handoff that had ended is the agents' again", "session", p.id)
+					restart = true
+				}
+			}
+			if restart {
+				m.restartChoosers(p.profile)
+			}
+		})
+	}
+	emptied.Wait()
+	outdated = append(outdated, unfenced...)
+
 	// They lack what BrowserPier has added since, such as the egress
 	// filter, so they don't run on under this one. If one won't stop,
 	// BrowserPier doesn't start either; the next start tries again.
 	errs := make([]error, len(outdated)+len(outdatedStarting)+len(outdatedStopping))
 	var old sync.WaitGroup
-	for i, id := range outdated {
-		m.log.Info("stopping a browser an older BrowserPier started", "session", id)
+	// A browser with secrets typed into it is stopped for the same reason:
+	// its answers can no longer hide them (PROJ-125).
+	for i, o := range outdated {
+		m.log.Log(m.ctx, o.level, "stopping a browser that "+o.why+"; its logins are kept", "session", o.id)
 		old.Go(func() {
 			ctx, cancel := context.WithTimeout(m.ctx, stopTimeout+30*time.Second)
 			defer cancel()
-			if _, err := m.Stop(ctx, id); err != nil {
-				errs[i] = fmt.Errorf("stopping session %s, which an older BrowserPier started: %w", id, err)
+			if _, err := m.StopFor(ctx, o.id, o.reason); err != nil {
+				errs[i] = fmt.Errorf("stopping session %s, which %s: %w", o.id, o.why, err)
 			}
 		})
 	}
@@ -156,3 +293,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	strays.Wait()
 	return nil
 }
+
+// reconcileFenceWait bounds Reconcile's fencing of each browser it picks
+// up (fenceTakeover). Tests shorten it.
+var reconcileFenceWait = 10 * time.Second
