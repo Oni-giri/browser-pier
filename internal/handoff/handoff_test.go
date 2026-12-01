@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,9 @@ type fixture struct {
 	// the profiles' files, with a 1 MiB cap.
 	choosers *fakeChoosers
 	files    *files.Store
+	// streamTag, when non-zero, serves tagged H.264 frames on GET /stream
+	// so tests can tell which session's video reached a viewer (#269).
+	streamTag *atomic.Uint32
 }
 
 type clipRecord struct {
@@ -108,6 +112,34 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 	})
 	choosers := &fakeChoosers{}
 	choosers.register(mux)
+	streamTag := &atomic.Uint32{}
+	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+		if streamTag.Load() == 0 {
+			http.Error(w, "no stream", http.StatusServiceUnavailable)
+			return
+		}
+		mkNAL := func(typ, fill byte) []byte {
+			return append([]byte{0, 0, 0, 1, typ}, bytes.Repeat([]byte{fill}, 96)...)
+		}
+		for i := 0; r.Context().Err() == nil; i++ {
+			fill := byte(streamTag.Load())
+			var b []byte
+			if i%10 == 0 {
+				b = append(append(append(b, mkNAL(0x67, fill)...), mkNAL(0x68, fill)...), mkNAL(0x65, fill)...)
+			} else {
+				b = mkNAL(0x41, fill)
+			}
+			if _, err := w.Write(b); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	})
 	// No CDP: what the handoff reads of the browser, it reads over HTTP.
 	b := cdptest.New(func(m cdptest.Message) (any, error) {
 		return nil, cdptest.Error{Message: "not in the fake: " + m.Method}
@@ -136,7 +168,7 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 	web := auth.NewWeb(admin, auth.NewTokens(d), log, opts)
 	svc := New(d, m, log)
 	turn := webrtc.TURN{URLs: []string{"turn:pier.example.com:3478"}, Secret: testTURNSecret}
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}, TURN: turn}, m.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}, TURN: turn}, m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +183,7 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 	srv := httptest.NewServer(new(http.CrossOriginProtection).Handler(hmux))
 	t.Cleanup(srv.Close)
 	t.Cleanup(svc.Close)
-	return &fixture{t: t, m: m, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs}
+	return &fixture{t: t, m: m, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs, streamTag: streamTag}
 }
 
 func (f *fixture) running() sessions.Session {
@@ -1757,4 +1789,180 @@ func TestHandoffPageWhileHandingBack(t *testing.T) {
 		// Opening the one-tap link now unlocks nothing: it is handing back.
 		ending(t, f.do(browser(), "GET", "/h/"+token, nil, nil), "the link opened")
 	})
+}
+
+// TestHandoffClosesAndReceivesNoNextSessionVideoWhenBrowserStops (#269):
+// stopping the handoff's browser cancels the handoff at once (without
+// waiting for the sweep), tells the connected handoff viewer the browser
+// stopped, closes its connection, and never sends frames from a new
+// session started on the same profile.
+func TestHandoffClosesAndReceivesNoNextSessionVideoWhenBrowserStops(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	f.streamTag.Store(0xAA)
+	ctx := context.Background()
+	h, token := f.open("")
+
+	phone := browser()
+	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusSeeOther {
+		t.Fatalf("unlock: %d %s", r.code, r.body)
+	}
+
+	pc, err := pionwebrtc.NewPeerConnection(pionwebrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	if _, err := pc.AddTransceiverFromKind(pionwebrtc.RTPCodecTypeVideo, pionwebrtc.RTPTransceiverInit{Direction: pionwebrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	dc, err := pc.CreateDataChannel(webrtc.InputLabel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, closed, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var openOnce, closeOnce, stopOnce sync.Once
+	dc.OnOpen(func() { openOnce.Do(func() { close(opened) }) })
+	dc.OnMessage(func(msg pionwebrtc.DataChannelMessage) {
+		var m struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(msg.Data, &m) == nil && m.Type == "stopped" {
+			stopOnce.Do(func() { close(stopped) })
+		}
+	})
+	pc.OnConnectionStateChange(func(s pionwebrtc.PeerConnectionState) {
+		if s == pionwebrtc.PeerConnectionStateClosed || s == pionwebrtc.PeerConnectionStateFailed || s == pionwebrtc.PeerConnectionStateDisconnected {
+			closeOnce.Do(func() { close(closed) })
+		}
+	})
+	var sawMu sync.Mutex
+	saw := map[byte]int{}
+	pc.OnTrack(func(tr *pionwebrtc.TrackRemote, _ *pionwebrtc.RTPReceiver) {
+		for {
+			pkt, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			for _, tag := range []byte{0xAA, 0xBB} {
+				if bytes.Contains(pkt.Payload, bytes.Repeat([]byte{tag}, 32)) {
+					sawMu.Lock()
+					saw[tag]++
+					sawMu.Unlock()
+				}
+			}
+		}
+	})
+	hasTag := func(tag byte) bool {
+		sawMu.Lock()
+		defer sawMu.Unlock()
+		return saw[tag] > 0
+	}
+
+	off, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := pionwebrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(off); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	offerBody, _ := json.Marshal(map[string]string{"sdp": pc.LocalDescription().SDP})
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", bytes.NewReader(offerBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := phone.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("handoff offer: %d %s", resp.StatusCode, raw)
+	}
+	var ans struct {
+		SDP string `json:"sdp"`
+	}
+	if err := json.Unmarshal(raw, &ans); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetRemoteDescription(pionwebrtc.SessionDescription{Type: pionwebrtc.SDPTypeAnswer, SDP: ans.SDP}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handoff data channel never opened")
+	}
+	for deadline := time.Now().Add(10 * time.Second); !hasTag(0xAA); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("handoff viewer never received session 1's video")
+		}
+	}
+
+	// Start a waiter to prove Wait wakes immediately without calling sweep.
+	waited := make(chan Handoff, 1)
+	go func() {
+		got, _ := f.svc.Wait(ctx, h.ID, time.Minute)
+		waited <- got
+	}()
+	for listening := false; !listening; time.Sleep(10 * time.Millisecond) {
+		f.svc.mu.Lock()
+		listening = len(f.svc.waiters[h.ID]) > 0
+		f.svc.mu.Unlock()
+	}
+
+	// Stop session 1 and immediately start session 2 on the same profile.
+	// Never call f.svc.sweep.
+	if _, err := f.m.Stop(ctx, h.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	f.streamTag.Store(0xBB)
+	s2, _, err := f.m.Start(ctx, "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.ID == h.SessionID {
+		t.Fatal("restarted session reused ID")
+	}
+
+	select {
+	case got := <-waited:
+		if got.Status != Cancelled {
+			t.Fatalf("waiter got %s, want cancelled", got.Status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handoff did not cancel when its session ended (without sweep)")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handoff viewer was not told the browser stopped")
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handoff viewer connection did not close")
+	}
+
+	// Wait past the old 1 s pump retry interval to ensure zero session 2 frames leak.
+	time.Sleep(1200 * time.Millisecond)
+	if hasTag(0xBB) {
+		t.Fatal("handoff viewer received frames from session 2")
+	}
+
+	// Reloading or re-offering on the dead handoff link is refused.
+	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusGone {
+		t.Fatalf("GET cancelled handoff: %d", r.code)
+	}
+	req2, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", bytes.NewReader(offerBody))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := phone.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("offer on cancelled handoff: %d, want 403", resp2.StatusCode)
+	}
 }

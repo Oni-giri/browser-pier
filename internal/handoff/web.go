@@ -473,7 +473,7 @@ func (w *Web) status(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"handoff": h.Status, "state": string(sessions.Stopped), "expires_ms": h.ExpiresAt.UnixMilli()}
-	if s, ok := w.m.Live(h.Profile); ok {
+	if s, ok := w.m.Live(h.Profile); ok && s.ID == h.SessionID {
 		out["state"], out["human_control"] = string(s.State), s.HumanControl
 	}
 	rw.Header().Set("Content-Type", "application/json")

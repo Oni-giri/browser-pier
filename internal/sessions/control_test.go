@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -1860,4 +1861,104 @@ func TestHumanTurnContextEndsWithTheSession(t *testing.T) {
 	}
 	done()
 	<-stopped
+}
+
+// LiveStream is bound to its session: ending the session cancels any open
+// stream so end() doesn't wait on it, refuses further opens for that ID
+// (even after a new session starts on the same profile), and returns
+// ErrStopping while a stop is in flight without permanently failing if
+// the stop fails (#269).
+func TestLiveStreamStopsWithItsSession(t *testing.T) {
+	f := newFixture(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("frame"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	f.rt.Control = mux
+
+	s1 := f.start(f.m)
+	body, err := f.m.LiveStream(context.Background(), s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(body, buf); err != nil || string(buf) != "frame" {
+		t.Fatalf("read first frame: %q, %v", buf, err)
+	}
+
+	// Stopping s1 cancels the open stream immediately; closing body lets
+	// end() release the profile without waiting for sockOpWait.
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := body.Read(make([]byte, 16))
+		_ = body.Close()
+		readDone <- err
+	}()
+	stopStart := time.Now()
+	if _, err := f.m.Stop(context.Background(), s1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(stopStart) > 5*time.Second {
+		t.Fatalf("Stop waited %s on the live stream", time.Since(stopStart))
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("stream read succeeded after session stopped")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("open stream did not unblock when session stopped")
+	}
+
+	// Start a new session on the same profile: s1's ID still gets ErrNotRunning,
+	// while s2's ID opens cleanly.
+	s2 := f.start(f.m)
+	if _, err := f.m.LiveStream(context.Background(), s1.ID); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("LiveStream(old session) = %v, want ErrNotRunning", err)
+	}
+	body2, err := f.m.LiveStream(context.Background(), s2.ID)
+	if err != nil {
+		t.Fatalf("LiveStream(new session) = %v", err)
+	}
+	if _, err := io.ReadFull(body2, buf); err != nil || string(buf) != "frame" {
+		t.Fatalf("read new session frame: %q, %v", buf, err)
+	}
+	_ = body2.Close()
+
+	// While a stop is in flight, LiveStream reports ErrStopping; if the
+	// stop fails, the same session streams again.
+	stopGate := make(chan struct{})
+	stopStarted := make(chan struct{})
+	f.rt.Mu.Lock()
+	f.rt.StopErr = errors.New("refused")
+	f.rt.BeforeStop = func(string) {
+		close(stopStarted)
+		<-stopGate
+	}
+	f.rt.Mu.Unlock()
+	stopRes := make(chan error, 1)
+	go func() {
+		_, err := f.m.Stop(context.Background(), s2.ID)
+		stopRes <- err
+	}()
+	<-stopStarted
+	if _, err := f.m.LiveStream(context.Background(), s2.ID); !errors.Is(err, ErrStopping) {
+		t.Fatalf("LiveStream while stopping = %v, want ErrStopping", err)
+	}
+	close(stopGate)
+	if err := <-stopRes; err == nil {
+		t.Fatal("expected failed stop")
+	}
+	f.rt.Mu.Lock()
+	f.rt.StopErr = nil
+	f.rt.BeforeStop = nil
+	f.rt.Mu.Unlock()
+	body3, err := f.m.LiveStream(context.Background(), s2.ID)
+	if err != nil {
+		t.Fatalf("LiveStream after failed stop = %v", err)
+	}
+	_ = body3.Close()
 }

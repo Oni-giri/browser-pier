@@ -92,7 +92,7 @@ func newOfferRig(t *testing.T, register func(*http.ServeMux), log *slog.Logger) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.Layout().ControlSocket, log)
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}

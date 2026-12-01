@@ -144,8 +144,42 @@ type Service struct {
 
 func New(db *sql.DB, m *sessions.Manager, log *slog.Logger) *Service {
 	base, closeBase := context.WithCancel(context.Background())
-	return &Service{db: db, m: m, log: log, now: time.Now, base: base, closeBase: closeBase, watchPoll: watchEvery, handBackWait: sessions.HandBackWait,
+	s := &Service{db: db, m: m, log: log, now: time.Now, base: base, closeBase: closeBase, watchPoll: watchEvery, handBackWait: sessions.HandBackWait,
 		waiters: map[string][]chan struct{}{}, ending: map[string]*ending{}, viewers: map[string][]*webrtc.Viewer{}, checking: map[string]int{}, watching: map[string]*watch{}}
+	if m != nil {
+		m.OnEnd(s.sessionEnded)
+	}
+	return s
+}
+
+// sessionEnded cancels any pending handoff for sessionID as soon as its
+// browser stops, closing its live views and waking waiters without
+// waiting for the sweep (#269).
+func (s *Service) sessionEnded(sessionID string) {
+	s.mu.Lock()
+	if s.base.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.endWG.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.endWG.Done()
+		rows, err := s.db.QueryContext(s.base, `SELECT `+columns+` FROM handoffs WHERE session_id = ? AND status = 'pending'`, sessionID)
+		if err != nil {
+			return
+		}
+		var open []Handoff
+		for rows.Next() {
+			if h, err := scan(rows); err == nil {
+				open = append(open, h)
+			}
+		}
+		_ = rows.Close()
+		for _, h := range open {
+			_, _, _ = s.startEnd(h, endAs{status: Cancelled, note: "the browser stopped", how: endAny})
+		}
+	}()
 }
 
 // SetNotifier tells n of handoffs asked for, expired or cancelled by
@@ -934,7 +968,7 @@ func (s *Service) track(id string, v *webrtc.Viewer) {
 	s.mu.Lock()
 	var status Status
 	err := s.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, id).Scan(&status)
-	if err != nil || status.Final() {
+	if err != nil || status.Final() || s.ending[id] != nil {
 		s.mu.Unlock()
 		v.Close()
 		return
