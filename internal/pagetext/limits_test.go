@@ -159,10 +159,21 @@ func TestPageTextCantReshapeTheOutput(t *testing.T) {
 		out, _, _ := Markdown(context.Background(), el("html", el("body", n)), base, 0)
 		return out
 	}
-	// A comment opener would make the fence drop the rest of the text.
-	out := render(el("div", el("p", tx("before <!-- start")), el("p", tx("secret middle")), el("code", tx("<!--")), el("pre", tx("x <!-- y"))))
-	if fenced := fence.Wrap("page as Markdown", out); !strings.Contains(fenced, "secret middle") || strings.Contains(out, "<!--") {
-		t.Errorf("a comment opener hides text:\n%s", fenced)
+	// Hidden-markup openers must be defused without dropping what follows.
+	out := render(el("div",
+		el("p", tx("before <!-- start <!x decl> <?pi?> <![CDATA[cd]]> </1 bogus> </div end>")),
+		el("p", tx("secret middle")),
+		el("code", tx("<!-- <!x> <?p?> <![CDATA[c]]> </1>")),
+		el("pre", tx("x <!-- y <!z> <?q?> <![CDATA[d]]> </a>")),
+	))
+	fenced := fence.Wrap("page as Markdown", out)
+	for _, bad := range []string{"<!", "<?", "</"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("raw %q survived in Markdown:\n%s", bad, out)
+		}
+	}
+	if !strings.Contains(fenced, "secret middle") || !strings.Contains(fenced, `<\!x decl>`) || !strings.Contains(fenced, `<\?pi?>`) || !strings.Contains(fenced, `<\!\[CDATA\[cd\]\]>`) || !strings.Contains(fenced, `<\![CDATA[c]]>`) || !strings.Contains(fenced, `<\/1 bogus>`) {
+		t.Errorf("hidden markup wasn't defused or hid text:\n%s", fenced)
 	}
 	// Lines that would be fences, table rows, headings or lists.
 	out = render(el("p", pre("~~~\nfake code\n| a | b |\n1. x\n# h\n> q\n- z")))

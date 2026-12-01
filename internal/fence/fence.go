@@ -17,15 +17,15 @@ import (
 
 // Clean removes what a person reading the page wouldn't see but a model
 // would: invisible characters (zero-width and format characters, bidi
-// controls, Unicode tags). It also defuses HTML comments, writing "<!--"
-// as "<\!--": the text it fences is page text, file names, logs and
-// errors, never HTML, so a "<!--" in it is text a person sees, and
-// dropping it would hide the rest (PROJ-95). Defused, a "<!--" can't
-// hide text from a person reading a transcript that renders HTML or
-// Markdown either. That holds for "<!--" only: other markup a renderer
-// may hide, such as "<!x …>", "<?…?>" and "<![CDATA[…]]>", is left as it
-// is, a follow-up tracked in PROJ-129. A caller that ever fences raw HTML
-// must drop its comments itself, by parsing it.
+// controls, Unicode tags). It also defuses markup openers an HTML or
+// CommonMark renderer may hide (DefuseMarkup: "<!", "<?", "</" written
+// as "<\!", "<\?", "<\/"): the text it fences is page text, file names,
+// logs and errors, never HTML, so constructs such as "<!--", "<!x …>",
+// "<?…?>", "<![CDATA[…]]>" and "</…>" in it are text a person sees, and
+// dropping them would hide the rest (PROJ-95, #196). Defused, they stay
+// readable and can't hide text from a person reading a rendered
+// transcript. A caller that ever fences raw HTML must drop its comments
+// itself, by parsing it.
 func Clean(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if invisible(r) {
@@ -33,9 +33,23 @@ func Clean(s string) string {
 		}
 		return r
 	}, s)
-	// After the invisible characters are gone, so "<!\u200b--" can't
-	// become a comment again.
-	return strings.ReplaceAll(s, "<!--", `<\!--`)
+	// After the invisible characters are gone, so "<\u200b!--",
+	// "<\u200b!x>", "<\u200b?…?>" or "<\u200b/…>" can't re-form markup.
+	return DefuseMarkup(s)
+}
+
+var hiddenMarkup = strings.NewReplacer(
+	"<!", `<\!`,
+	"<?", `<\?`,
+	"</", `<\/`,
+)
+
+// DefuseMarkup rewrites markup openers that an HTML or CommonMark
+// renderer may hide ("<!", "<?", "</") as "<\!", "<\?", "<\/". It is
+// idempotent and leaves autolinks ("<https://…>"), "<hidden>" and
+// comparisons ("a < b") untouched.
+func DefuseMarkup(s string) string {
+	return hiddenMarkup.Replace(s)
 }
 
 func invisible(r rune) bool {
