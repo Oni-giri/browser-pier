@@ -198,3 +198,59 @@ func TestProfilesShowTheirIcon(t *testing.T) {
 	}
 	want(t, r, http.StatusOK, `id="icon-preview"`, `name="site"`)
 }
+
+// TestBrandLogoConsistency keeps the favicon, the Umbrel store icon, and the
+// inline logo SVGs across UI, auth and handoff templates in sync (#119).
+func TestBrandLogoConsistency(t *testing.T) {
+	staticIcon, err := os.ReadFile("static/icon.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	umbrelIcon, err := os.ReadFile("../../umbrel/yakitori-browserpier/icon.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(staticIcon, umbrelIcon) {
+		t.Fatalf("umbrel/yakitori-browserpier/icon.svg differs from internal/ui/static/icon.svg")
+	}
+	iconStr := string(staticIcon)
+	for _, needle := range []string{
+		`viewBox="0 0 28 28"`,
+		`fill="#0F172A"`,
+		`stroke="#FFFFFF"`,
+		`fill="#2F6BFF"`,
+		`stroke="#2F6BFF"`,
+	} {
+		if !strings.Contains(iconStr, needle) {
+			t.Errorf("static/icon.svg missing %q", needle)
+		}
+	}
+	if strings.Contains(iconStr, "#09090B") || strings.Contains(iconStr, "#FF6A3D") {
+		t.Errorf("static/icon.svg uses an off-palette colour: %s", iconStr)
+	}
+
+	const wantInline = `<svg width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="#0F172A"/><path class="logo-mark" d="M5.5 13.8h17M8.5 5.6v13M14 13.8v4.8M19.5 13.8v4.8" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/><polygon points="10.8,5.4 21.5,5.4 19,8.1 21.5,10.8 10.8,10.8" fill="#2F6BFF"/><path d="M5.5 22.2q4.25-1.5 8.5 0t8.5 0" fill="none" stroke="#2F6BFF" stroke-width="2" stroke-linecap="round"/></svg>`
+	for _, path := range []string{
+		"templates/layout.html",
+		"../auth/pages.html",
+		"../handoff/handoff.html",
+	} {
+		b, err := os.ReadFile(path) //nolint:gosec // fixed repo paths in test
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if !strings.Contains(string(b), wantInline) {
+			t.Errorf("%s does not carry the canonical inline navy logo SVG", path)
+		}
+	}
+
+	// Verify /static/icon.svg is served with the expected bytes and MIME type.
+	f := newFixture(t)
+	r := f.get("/static/icon.svg")
+	if r.code != http.StatusOK || r.body != iconStr {
+		t.Fatalf("GET /static/icon.svg: status=%d len=%d want %d", r.code, len(r.body), len(iconStr))
+	}
+	if ct := r.header.Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Errorf("Content-Type = %q, want image/svg+xml", ct)
+	}
+}
