@@ -99,7 +99,8 @@ func TestBundledTURNRelaysARealBrowser(t *testing.T) {
 	key := secret(t)
 	addr := coturn(t, ip, ip, key)
 	m, name := startBrowser(t)
-	relay, err := New(Options{Port: 0, IPs: []string{ip}, TURN: TURN{URLs: []string{"turn:" + addr}, Secret: key}}, m.Layout().ControlSocket, slog.New(slog.DiscardHandler))
+	sess, _ := m.Live(name)
+	relay, err := New(Options{Port: 0, IPs: []string{ip}, TURN: TURN{URLs: []string{"turn:" + addr}, Secret: key}}, m.LiveStream, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ func TestBundledTURNRelaysARealBrowser(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			s := relay.ICEServers(time.Now().Add(time.Minute), "test viewer")[0]
 			ice := []pion.ICEServer{{URLs: []string{"turn:" + addr + "?transport=" + transport}, Username: s.Username, Credential: s.Credential}}
-			n := watch(t, relay, name, pion.Configuration{ICEServers: ice, ICETransportPolicy: pion.ICETransportPolicyRelay})
+			n := watch(t, relay, sess.ID, pion.Configuration{ICEServers: ice, ICETransportPolicy: pion.ICETransportPolicyRelay})
 			if n < 30 {
 				t.Fatalf("only %d RTP packets in 3 s through TURN over %s", n, transport)
 			}

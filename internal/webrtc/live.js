@@ -51,6 +51,7 @@
   let control = false;
   let keyboard = false; // keys go to the browser (released with Esc)
   let full = false; // the viewer fills the screen
+  let stopped = false; // this session ended; a new session needs a fresh offer
   let status = {};
   let zoom = 1, panX = 0, panY = 0;
 
@@ -132,6 +133,7 @@
   }
 
   async function poll() {
+    if (stopped) return;
     try {
       const r = await fetch(statusURL, { cache: "no-store" });
       if (r.redirected || r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
@@ -160,6 +162,17 @@
     dc.onclose = () => { control = false; render(); };
     dc.onmessage = (e) => {
       const m = JSON.parse(e.data);
+      if (m.type === "stopped") {
+        stopped = true;
+        control = false; keyboard = false; closeChooser();
+        status = { state: "stopped" };
+        video.srcObject = null;
+        render();
+        say("The browser stopped.");
+        clearTimeout(say.t);
+        if (root.dataset.offer && !("handingBack" in document.body.dataset)) location.reload();
+        return;
+      }
       if (m.type === "control") {
         control = m.on; keyboard = control && !touch;
         status.human_control = m.on; // until the next poll says otherwise
@@ -172,11 +185,12 @@
     pc.ontrack = (e) => { video.srcObject = e.streams[0] || new MediaStream([e.track]); };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        if (stopped) return;
         who.textContent = "Disconnected"; who.className = "pill";
         poll();
         if (!("handingBack" in document.body.dataset) && !status.ending) {
           setTimeout(() => {
-            if (!("handingBack" in document.body.dataset) && !status.ending) location.reload();
+            if (!stopped && !("handingBack" in document.body.dataset) && !status.ending) location.reload();
           }, 3000);
         }
       }

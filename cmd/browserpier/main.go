@@ -236,7 +236,7 @@ func run(log *slog.Logger) error {
 	agentAPI.SetSettings(prefs)
 	go agentAPI.WatchRevocations(ctx, 10*time.Second)
 	turn := webrtc.TURN{URLs: cfg.TURNURLs, Secret: cfg.TURNSecret, Username: cfg.TURNUsername, Password: cfg.TURNPassword, PeerIPs: cfg.TURNPeerIPs}
-	relay, err := webrtc.New(webrtc.Options{Port: cfg.WebRTCPort, IPs: cfg.WebRTCIPs, TURN: turn}, mgr.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: cfg.WebRTCPort, IPs: cfg.WebRTCIPs, TURN: turn}, mgr.LiveStream, log)
 	if err != nil {
 		return err
 	}

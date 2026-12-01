@@ -101,7 +101,7 @@ func TestChooserModal(t *testing.T) {
 	secret := hex.EncodeToString(key[:])
 	addr := browsertest.Coturn(t, ip, ip, secret)
 	turn := webrtc.TURN{URLs: []string{"turn:" + addr + "?transport=udp", "turn:" + addr + "?transport=tcp"}, Secret: secret}
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{ip}, TURN: turn}, f.m.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{ip}, TURN: turn}, f.m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -37,6 +37,9 @@ type Handler struct {
 }
 
 func NewHandler(relay *Relay, m *sessions.Manager, web *auth.Web, log *slog.Logger) *Handler {
+	if m != nil && relay != nil {
+		m.OnEnd(relay.End)
+	}
 	return &Handler{relay: relay, m: m, web: web, log: log}
 }
 
@@ -221,7 +224,7 @@ func (h *Handler) Offer(w http.ResponseWriter, r *http.Request, profile string, 
 	// The page's input channel closing ends its control, as the page
 	// itself takes it (live.js): the video may stay connected, but no
 	// message can come to drive or hand back the browser.
-	v, answer, err := h.relay.Connect(ctx, profile, in.SDP, Input{
+	v, answer, err := h.relay.Connect(ctx, s.ID, in.SDP, Input{
 		Message: vw.message,
 		Opened:  func() { openOnce.Do(func() { close(opened) }) },
 		Closed:  vw.handBack,
@@ -236,6 +239,10 @@ func (h *Handler) Offer(w http.ResponseWriter, r *http.Request, profile string, 
 			rcancel()
 		}
 		unwatch()
+		if errors.Is(err, sessions.ErrNotRunning) {
+			http.Error(w, "the browser isn't running", http.StatusConflict)
+			return
+		}
 		http.Error(w, "couldn't connect: "+err.Error(), http.StatusBadRequest)
 		return
 	}

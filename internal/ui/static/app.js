@@ -165,12 +165,12 @@
     openMarked();
     // The page light follows the header's "needs you" chip.
     if (e.target.id === "chip") document.body.classList.toggle("has-help", !!$(".chip-help", e.target));
-    // The live view reloads when its browser starts or stops.
+    // The live view reloads when its browser starts, stops, or is replaced by a new session.
     const page = $("[data-profile][data-state]");
     const side = $("[data-side-state]", e.target);
     if (page && side) {
       const live = (s) => ["running", "needs_help"].includes(s);
-      if (live(page.dataset.state) !== live(side.dataset.sideState) || (page.dataset.state === "starting") !== (side.dataset.sideState === "starting")) location.reload();
+      if (live(page.dataset.state) !== live(side.dataset.sideState) || (page.dataset.state === "starting") !== (side.dataset.sideState === "starting") || (live(page.dataset.state) && page.dataset.session !== side.dataset.sideSession)) location.reload();
     }
   });
 
