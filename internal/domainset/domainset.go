@@ -249,18 +249,38 @@ func allDigits(s string) bool {
 }
 
 // allow are names that are never blocked, nor their subdomains, whatever
-// a list says: challenge and CAPTCHA providers, whose absence makes a
-// site's check fail or look harder at the browser. It is built in: neither
+// a list says: challenge, CAPTCHA, anti-bot sensor, and login/checkout
+// fraud-check providers whose absence makes a site's check, sign-in or
+// checkout fail or look harder at the browser. It is built in: neither
 // an agent nor a list can change it.
 var allow = []string{
+	// Challenge and CAPTCHA providers.
 	"challenges.cloudflare.com", // Turnstile and Cloudflare's challenge pages
-	"hcaptcha.com",
+	"hcaptcha.com",              // hCaptcha (a.hcaptcha.com is in EasyPrivacy)
 	"recaptcha.net",
 	"www.gstatic.com",      // reCAPTCHA's scripts
 	"www.google.com",       // reCAPTCHA's frames (www.google.com/recaptcha)
 	"captcha-delivery.com", // DataDome's challenge
+	"datadome.co",          // DataDome's sensor script and challenge API
 	"arkoselabs.com",       // Arkose Labs (FunCaptcha)
 	"funcaptcha.com",       // Arkose Labs' older name
+	"awswaf.com",           // AWS WAF CAPTCHA and JS challenge
+	"geetest.com",          // GeeTest CAPTCHA
+	"friendlycaptcha.com",  // Friendly Captcha v1
+	"friendlycaptcha.eu",   // Friendly Captcha v1 EU endpoint
+	"frcapi.com",           // Friendly Captcha v2
+
+	// Anti-bot sensor and challenge hosts (matched in EasyPrivacy).
+	"perimeterx.net", // PerimeterX / HUMAN (client.perimeterx.net, fst-ec.perimeterx.net in EasyPrivacy)
+	"px-cdn.net",     // PerimeterX / HUMAN challenge and sensor CDN
+	"px-cloud.net",   // PerimeterX / HUMAN sensor collector
+	"pxchk.net",      // PerimeterX / HUMAN challenge check endpoint
+
+	// Login and checkout fraud/device checks (matched in Peter Lowe / EasyPrivacy).
+	"fpt.microsoft.com",    // Microsoft Dynamics 365 Fraud Protection (account.microsoft.com sign-in; in EasyPrivacy)
+	"telemetry.stytch.com", // Stytch Auth device fingerprinting (in EasyPrivacy)
+	"online-metrix.net",    // LexisNexis ThreatMetrix login/checkout profiler (in Peter Lowe)
+	"iesnare.com",          // TransUnion TruValidate / iovation login/checkout device check (in Peter Lowe)
 }
 
 // Allowed reports whether host is on the built-in allowlist, or a
