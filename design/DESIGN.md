@@ -165,7 +165,7 @@ Header: `rgba(17,26,46,.72)` with the same blur. Scrims: `rgba(2,6,15,.6)`. Dark
 - **Dashed "New profile" tile:** border `rgba(148,163,184,.35)`, background `rgba(255,255,255,.02)`.
 - **Agent avatars:** navy `#26344F`, slate `#3B4863` or blue, always white initials. Never near-white circles.
 - **Profile icons:** fallback tiles use `color-mix(in srgb, var(--hue) 20%, var(--surface))` as the tint and a lightened hue for the glyph. **Favicons sit on a light tile (`#F1F5F9`)**, because many favicons are dark glyphs on transparency and would vanish on navy.
-- **Logo:** the tile inverts (light tile, dark mark, blue dot unchanged).
+- **Logo:** the tile inverts (light tile, dark pier and mast, blue signal flag and waterline unchanged).
 - **Charts:** series colours unchanged; axis labels `ink-3`.
 
 ### Real pages keep their colours
