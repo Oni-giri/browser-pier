@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
+
+	"golang.org/x/net/idna"
 
 	"github.com/Oni-giri/browser-pier/internal/domainset"
 )
@@ -64,11 +67,26 @@ func (m *Manager) writeBlockFile(profile string, on bool) (bool, error) {
 func (m *Manager) allowAds(ctx context.Context, l *live) Session {
 	s := m.snapshot(l)
 	if err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/blocking/off", nil, nil); err != nil {
-		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "err", err)
+		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "failure", controlFailure(err))
 		return s
 	}
 	_ = m.update(l, func(s *Session) { s.BlockAds = false })
 	return m.snapshot(l)
+}
+
+// ExemptURL is ExemptHost for the host of an address the agent is opening
+// (navigate, a new tab, Visual mode's open), in its ASCII form. It does
+// nothing for a session that doesn't block, or an address with no host.
+func (m *Manager) ExemptURL(ctx context.Context, id, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	host := u.Hostname()
+	if h, err := idna.Lookup.ToASCII(host); err == nil {
+		host = h
+	}
+	return m.ExemptHost(ctx, id, host)
 }
 
 // ExemptHost lets a session's browser reach host, and its subdomains,
@@ -96,18 +114,21 @@ func (m *Manager) ExemptHost(ctx context.Context, id, host string) error {
 	err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/exempt", map[string]string{"host": h}, nil)
 	var ce *controlError
 	if errors.As(err, &ce) && ce.status == http.StatusConflict && !l.exemptFull.Swap(true) {
-		m.log.Warn("the browser exempts no more hosts from the ad and tracker list: a listed page the agent opens stays blocked", "session", s.ID, "err", err)
+		m.log.Warn("the browser exempts no more hosts from the ad and tracker list: a listed page the agent opens stays blocked", "session", s.ID, "failure", controlFailure(err))
 	}
 	return err
 }
 
-// controlError is a browser's refusal on its control socket.
+// controlError is a browser's refusal on its control socket: numeric
+// status only, never the container's status text or response body, so
+// untrusted container output can't reach orchestrator logs (#270).
 type controlError struct {
 	status int
-	msg    string
 }
 
-func (e *controlError) Error() string { return e.msg }
+func (e *controlError) Error() string {
+	return fmt.Sprintf("the browser answered status %d", e.status)
+}
 
 // Blocked is how many connections the profile's running browser refused
 // for the ad and tracker list. ok is false when it can't be read.
@@ -126,6 +147,12 @@ func (m *Manager) Blocked(ctx context.Context, profile string) (n int64, ok bool
 // control calls the profile's browser on its control socket, with in as
 // a JSON body and the answer decoded into out, each when not nil.
 func (m *Manager) control(ctx context.Context, profile, method, path string, in, out any) error {
+	return m.controlWith(ctx, profile, method, path, nil, in, out)
+}
+
+// controlWith is control, with header's fields on the request. An answer
+// with no content (204) leaves out as it was.
+func (m *Manager) controlWith(ctx context.Context, profile, method, path string, header map[string]string, in, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var body io.Reader
@@ -140,16 +167,18 @@ func (m *Manager) control(ctx context.Context, profile, method, path string, in,
 	if err != nil {
 		return err
 	}
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
 	resp, err := controlClient(m.layout.ControlSocket(profile)).Do(req) //nolint:gosec // our own control socket
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return &controlError{resp.StatusCode, fmt.Sprintf("the browser answered %s: %s", resp.Status, bytes.TrimSpace(msg))}
+		return &controlError{status: resp.StatusCode}
 	}
-	if out != nil {
+	if out != nil && resp.StatusCode != http.StatusNoContent {
 		return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(out)
 	}
 	return nil

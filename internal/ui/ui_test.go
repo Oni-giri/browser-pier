@@ -3,25 +3,32 @@ package ui
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/db"
+	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/notify"
+	"github.com/Oni-giri/browser-pier/internal/picker"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
 	"github.com/Oni-giri/browser-pier/internal/settings"
@@ -33,13 +40,27 @@ type fixture struct {
 	handoffs *handoff.Service
 	web      *auth.Web
 	tokens   *auth.Tokens
-	settings *settings.Store
-	srv      *httptest.Server
-	client   *http.Client
-	ram      int
-	free     int64 // what the host has available, for HostFree
+	// recordings is the store of session recordings (PROJ-23).
+	recordings *recording.Store
+	settings   *settings.Store
+	srv        *httptest.Server
+	client     *http.Client
+	files      *files.Store
+	picker     *picker.Picker
+	// choosers is the browser's file chooser portal (chooser_test.go).
+	choosers *fakeChooser
+	// holder is the signed-in client's holder of control (PROJ-184).
+	holder string
+	admin  *auth.Admin
+	ram    int
+	free   int64 // what the host has available, for HostFree
 	// emptied counts the browser's clipboard emptyings (PROJ-194).
 	emptied atomic.Int32
+	notify  *notify.Notifier
+	rt      *sessionstest.FakeRuntime
+	app     *UI
+	cookie  string // the signed-in admin session's
+	db      *sql.DB
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -74,6 +95,8 @@ func newFixture(t *testing.T) *fixture {
 		emptied.Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	})
+	choosers := &fakeChooser{open: `[]`}
+	choosers.register(ctl)
 	rt.Control = ctl
 	m, err := sessions.NewManager(d, rt, sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
 	if err != nil {
@@ -89,9 +112,22 @@ func newFixture(t *testing.T) *fixture {
 	}
 	tokens := auth.NewTokens(d)
 	web := auth.NewWeb(admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
-	f := &fixture{t: t, m: m, handoffs: handoff.New(d, m, log), web: web, tokens: tokens, settings: settings.New(d)}
+	fs := files.New(m.Layout().FilesDir, 1<<20, os.Getuid(), os.Getgid()) // a 1 MiB cap
+	f := &fixture{t: t, m: m, handoffs: handoff.New(d, m, log), web: web, tokens: tokens, settings: settings.New(d), files: fs, choosers: choosers, rt: rt,
+		picker: picker.New(m, fs, log)}
 	emptied = &f.emptied
-	app := New(m, web, f.handoffs, f.settings, log, Options{HostMemory: 16 << 30, HostFree: func() int64 { return f.free }, SetRAMLimit: func(p int) { f.ram = p }})
+	f.db = d
+	f.recordings = recording.NewStore(filepath.Join(dir, "recordings"), log)
+	// Names resolve to a public address; addresses are themselves.
+	f.notify, err = notify.New(ctx, d, log, notify.Options{Lookup: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := New(m, web, f.handoffs, f.settings, log, Options{HostMemory: 16 << 30, HostFree: func() int64 { return f.free }, SetRAMLimit: func(p int) { f.ram = p },
+		Recordings: f.recordings, Picker: f.picker, Notify: f.notify})
+	f.app = app
 	mux := http.NewServeMux()
 	web.Register(mux)
 	app.Register(mux)
@@ -102,9 +138,11 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.holder, f.admin = sessions.AdminHolder, admin
 	jar, _ := cookiejar.New(nil)
 	u, _ := url.Parse(f.srv.URL)
 	jar.SetCookies(u, []*http.Cookie{{Name: auth.CookieName, Value: cookie, Path: "/"}})
+	f.cookie = cookie
 	f.client = &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return f
 }
@@ -280,7 +318,7 @@ func TestEveryPageRenders(t *testing.T) {
 func TestSignedOutIsSentToLogin(t *testing.T) {
 	f := newFixture(t)
 	f.client.Jar, _ = cookiejar.New(nil)
-	for _, p := range []string{"/", "/profiles", "/agents", "/settings", "/profiles/x/preview.png"} {
+	for _, p := range []string{"/", "/profiles", "/agents", "/settings", "/profiles/x/preview.png", "/profiles/x/log"} {
 		if r := f.get(p); r.code != http.StatusSeeOther || !strings.HasPrefix(r.location, "/login") {
 			t.Fatalf("%s signed out: %d %s", p, r.code, r.location)
 		}
@@ -428,6 +466,8 @@ func TestSetupGuide(t *testing.T) {
 		"codex mcp add browserpier --url " + f.srv.URL + "/mcp --bearer-token-env-var PIER_TOKEN",
 		"curl -s -X POST " + f.srv.URL + "/api/sessions",
 		`"screenshot": true}' -o screen.png`, // a PNG, not JSON, for the terminal
+		`-H "Idempotency-Key: pay-order-1"`,  // PROJ-156
+		"send the same call again with the same `call_id`",
 	} {
 		if !strings.Contains(body, s) {
 			t.Errorf("the guide is missing %q", s)
@@ -487,7 +527,7 @@ func TestHandBackFormEmptiesTheClipboard(t *testing.T) {
 	ctx := context.Background()
 	f.profile("google")
 	s, _, _ := f.m.Start(ctx, "google", "")
-	if err := f.m.TakeControl(s.ID); err != nil {
+	if err := f.m.TakeControl(s.ID, f.holder); err != nil {
 		t.Fatal(err)
 	}
 	if r := f.post("/profiles/google/handback", url.Values{}); r.code != http.StatusSeeOther {
@@ -499,11 +539,20 @@ func TestHandBackFormEmptiesTheClipboard(t *testing.T) {
 	if _, _, err := f.handoffs.Create(ctx, s.ID, "research-bot", handoff.SensitiveInput, "Enter the 2FA code", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.m.TakeControl(s.ID); err != nil {
+	if err := f.m.TakeControl(s.ID, f.holder); err != nil {
 		t.Fatal(err)
 	}
 	if r := f.post("/profiles/google/handback", url.Values{"status": {"done"}}); r.code != http.StatusSeeOther {
 		t.Fatalf("hand back: %d", r.code)
+	}
+	// Ending the handoff hands back by itself: wait for it.
+	for deadline := time.Now().Add(5 * time.Second); f.emptied.Load() < 2 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if s, _ := f.m.Live("google"); !s.HumanControl {
+			break
+		}
 	}
 	if n := f.emptied.Load(); n != 2 {
 		t.Fatalf("emptied %d times", n)
@@ -587,8 +636,20 @@ func TestFormatting(t *testing.T) {
 			t.Errorf("formatBytes(%d) = %q, want %q", n, got, s)
 		}
 	}
-	if got := maskProxy("socks5://u:p@h:1"); got != "socks5://u:••••@h:1" {
-		t.Errorf("maskProxy = %q", got)
+	for in, out := range map[string]string{
+		"socks5://u:p@h:1":                 "socks5://u:••••@h:1",
+		"http://user-{sticky}:pw@h:8080":   "http://user-{sticky}:••••@h:8080",
+		"socks5://u:pw-{sticky}@h:1080":    "socks5://u:••••@h:1080",
+		"http://{sticky}-{sticky}@h:8080":  "http://{sticky}-{sticky}@h:8080",
+		"http://user-%7Bsticky%7D:pw@h:80": "http://user-%7Bsticky%7D:••••@h:80", // a literal stays one
+		"http://a%7B{sticky}%7D:pw@h:80":   "http://a%7B{sticky}%7D:••••@h:80",
+		"socks5://team%3A{sticky}:pw@h:1":  "socks5://team%3A{sticky}:••••@h:1", // the colon stays in the user name
+		"socks5://a%40b:pw@h:1":            "socks5://a%40b:••••@h:1",
+		"http://u:p@[::1":                  "(hidden)",
+	} {
+		if got := maskProxy(in); got != out {
+			t.Errorf("maskProxy(%q) = %q, want %q", in, got, out)
+		}
 	}
 }
 
@@ -598,9 +659,13 @@ func TestExportAndImport(t *testing.T) {
 	p := profiles.New("google")
 	p.DefaultMode, p.Width, p.Height = profiles.ModeAPI, 1280, 800
 	p.Site, p.IconGlyph, p.IconColor = "mail.google.com", "envelope", "sky"
-	if _, err := f.m.Profiles().Create(ctx, p); err != nil {
+	p.Record = true
+	p.Proxy = "http://pier-{sticky}:pw@proxy.example:8080"
+	created, err := f.m.Profiles().Create(ctx, p)
+	if err != nil {
 		t.Fatal(err)
 	}
+	f.recorded() // recordings stay where they are: not in the archive
 	cookies := filepath.Join(f.m.Layout().ProfileDir("google"), "chrome", "Default", "Cookies")
 	if err := os.MkdirAll(filepath.Dir(cookies), 0o700); err != nil {
 		t.Fatal(err)
@@ -659,6 +724,25 @@ func TestExportAndImport(t *testing.T) {
 	if err != nil || copied.DefaultMode != profiles.ModeAPI || copied.Width != 1280 ||
 		copied.Site != "mail.google.com" || copied.IconGlyph != "envelope" || copied.IconColor != "sky" {
 		t.Fatalf("imported profile %+v, %v", copied, err)
+	}
+	if copied.Record {
+		t.Fatal("an imported profile records sessions")
+	}
+	if got := f.recordings.Sessions("google-copy"); len(got) != 0 {
+		t.Fatal("recordings came with the import")
+	}
+	if err := filepath.WalkDir(f.m.Layout().ProfileDir("google-copy"), func(path string, _ os.DirEntry, err error) error {
+		if strings.HasSuffix(path, ".mp4") || strings.Contains(path, "recordings") {
+			t.Errorf("%s came with the import", path)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The proxy template and its token travel together: the copy keeps
+	// the original's exit.
+	if copied.Proxy != p.Proxy || copied.StickyToken == "" || copied.StickyToken != created.StickyToken {
+		t.Fatalf("imported proxy %q, token %q; want %q, %q", copied.Proxy, copied.StickyToken, p.Proxy, created.StickyToken)
 	}
 	if f.get("/profiles/google-copy/icon").code != http.StatusOK {
 		t.Fatal("the icon didn't come with the import")
@@ -785,3 +869,135 @@ func between(s, from, to string) string {
 	}
 	return s[i : i+j]
 }
+
+// The profile page's Hand back, with a help request open, redirects once
+// the browser is handed back (within a bound), so the page it lands on
+// doesn't show the person still in control (PROJ-196).
+func TestHandBackFormRedirectsOnceHandedBack(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.profile("google")
+	s, _, _ := f.m.Start(ctx, "google", "")
+	if _, _, err := f.handoffs.Create(ctx, s.ID, "research-bot", handoff.SensitiveInput, "Enter the 2FA code", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.TakeControl(s.ID, "person"); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.post("/profiles/google/handback", url.Values{"status": {"done"}}); r.code != http.StatusSeeOther {
+		t.Fatalf("hand back: %d", r.code)
+	}
+	if got, _ := f.m.Live("google"); got.HumanControl || got.State != sessions.Running {
+		t.Errorf("redirected with the browser %s, person in control %v", got.State, got.HumanControl)
+	}
+}
+
+// A handoff past its time whose browser doesn't answer its hand-back
+// (PROJ-196): the pages that list handoffs only start its end, never
+// wait on that browser, so they all render, another profile's included,
+// and Stop on the wedged profile works from its page, which ends the
+// hand-back.
+func TestWedgedHandoffHangsNoPage(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.profile("google")
+	f.profile("github")
+	// Every browser's lift fails: no hand-back ever ends by itself.
+	f.choosers.wedged.Store(true)
+	s, _, err := f.m.Start(ctx, "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.m.Start(ctx, "github", ""); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := f.handoffs.Create(ctx, s.ID, "research-bot", handoff.SensitiveInput, "Enter the 2FA code", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.TakeControl(s.ID, f.holder); err != nil { // someone in the live view
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE handoffs SET expires_at = ? WHERE id = ?`, time.Now().Add(-time.Second).UnixMilli(), h.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.client.Timeout = 10 * time.Second // a hang fails, rather than holds, the test
+	for _, path := range []string{"/", "/profiles", "/profiles/google", "/profiles/google/side", "/profiles/google/log", "/profiles/github"} {
+		start := time.Now()
+		if r := f.get(path); r.code != http.StatusOK {
+			t.Fatalf("%s: %d", path, r.code)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Fatalf("%s took %s", path, d)
+		}
+	}
+	short, cancel := context.WithTimeout(ctx, 3*time.Second)
+	open, err := f.handoffs.Pending(short)
+	cancel()
+	if err != nil || len(open) != 1 || open[0].ID != h.ID {
+		t.Fatalf("Pending: %+v, %v; want the wedged one, still pending", open, err)
+	}
+	r := f.post("/profiles/google/stop", url.Values{})
+	if r.code != http.StatusSeeOther {
+		t.Fatalf("stop: %d %.300s", r.code, r.body)
+	}
+	if live, ok := f.m.Live("google"); ok {
+		t.Fatalf("still %s after Stop", live.State)
+	}
+	got, err := f.handoffs.Wait(ctx, h.ID, 5*time.Second)
+	if err != nil || !got.Status.Final() {
+		t.Fatalf("the handoff after Stop: %s, %v", got.Status, err)
+	}
+}
+
+// A hand-back from the profile page whose browser doesn't answer in time
+// is expected, not an error: the page says it couldn't hand back yet,
+// and nothing is logged as an error.
+func TestHandBackNotYetIsNoError(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	var mu sync.Mutex
+	var logged strings.Builder
+	f.app.log = slog.New(slog.NewTextHandler(writerFunc(func(b []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logged.Write(b)
+	}), &slog.HandlerOptions{Level: slog.LevelError}))
+	f.handoffs.SetHandBackWait(200 * time.Millisecond)
+	f.profile("google")
+	s, _, err := f.m.Start(ctx, "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.handoffs.Create(ctx, s.ID, "research-bot", handoff.SensitiveInput, "Enter the 2FA code", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.TakeControl(s.ID, f.holder); err != nil {
+		t.Fatal(err)
+	}
+	f.choosers.wedged.Store(true)
+	r := f.post("/profiles/google/handback", url.Values{"status": {"done"}})
+	if r.code != http.StatusSeeOther {
+		t.Fatalf("hand back: %d", r.code)
+	}
+	var flash string
+	for _, c := range r.header.Values("Set-Cookie") {
+		if v, ok := strings.CutPrefix(c, flashCookie+"="); ok {
+			flash, _ = url.QueryUnescape(strings.SplitN(v, ";", 2)[0])
+		}
+	}
+	if !strings.HasPrefix(flash, "err:Couldn't hand back yet") {
+		t.Fatalf("the page says %q", flash)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if logged.Len() > 0 {
+		t.Fatalf("logged as an error: %s", logged.String())
+	}
+	_, _ = f.m.Stop(ctx, s.ID) // which ends the hand-back
+}
+
+// writerFunc is an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (w writerFunc) Write(b []byte) (int, error) { return w(b) }

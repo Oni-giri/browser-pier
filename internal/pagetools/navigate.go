@@ -9,11 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/net/idna"
-
 	"github.com/Oni-giri/browser-pier/internal/cdp"
 	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
+	"github.com/Oni-giri/browser-pier/internal/weburl"
 )
 
 // navigateTimeout is how long navigate waits for the page to load,
@@ -42,23 +41,15 @@ type NavigateIn struct {
 	Action string `json:"action,omitempty"`
 }
 
-// checkURL refuses what pages must not be sent to: any scheme but http
-// and https, and URLs carrying a user name or password.
+// checkURL refuses what pages must not be sent to (weburl.Check: any
+// scheme but http and https, and URLs carrying a user name or password),
+// as a 400.
 func checkURL(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	switch {
-	case err != nil:
-		return "", &Error{Status: 400, Msg: "url: not a URL"}
-	case u.Scheme != "http" && u.Scheme != "https":
-		return "", &Error{Status: 400, Msg: "url: only http and https URLs can be opened"}
-	case u.User != nil:
-		return "", &Error{Status: 400, Msg: "url: URLs with a user name or password (user:pass@) aren't opened; sign in on the page"}
-	case u.Host == "":
-		return "", &Error{Status: 400, Msg: "url: no host"}
-	case len(raw) > 8192:
-		return "", &Error{Status: 400, Msg: "url: too long"}
+	u, err := weburl.Check(raw)
+	if err != nil {
+		return "", &Error{Status: 400, Msg: err.Error()}
 	}
-	return u.String(), nil
+	return u, nil
 }
 
 // Navigate opens a URL in the active tab, or goes back, forward or
@@ -91,18 +82,41 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 		var what string
 		switch {
 		case target != "":
-			var r struct {
-				LoaderID  string `json:"loaderId"`
-				ErrorText string `json:"errorText"`
-			}
 			t.openingDirectly(ctx, s, target)
-			if err := c.renderer(ctx, c.t.slow, "Page.navigate", map[string]any{"url": target}, &r); err != nil {
-				return "", err
+			beforeIdx := -1
+			if beforeURL != "" && beforeURL != "about:blank" && !sameAddress(beforeURL, target) {
+				if idx, err := c.historyIndex(ctx); err == nil {
+					beforeIdx = idx
+				}
 			}
-			if r.ErrorText != "" {
-				return "", c.openFailed(ctx, before, target, r.ErrorText)
+			for try := 0; ; try++ {
+				var r struct {
+					LoaderID  string `json:"loaderId"`
+					ErrorText string `json:"errorText"`
+				}
+				if err := c.renderer(ctx, c.t.slow, "Page.navigate", map[string]any{"url": target}, &r); err != nil {
+					return "", err
+				}
+				if r.ErrorText != "" {
+					return "", c.openFailed(ctx, before, target, r.ErrorText)
+				}
+				want = r.LoaderID
+				if want == "" || beforeIdx < 0 || try >= 3 {
+					break
+				}
+				// A departing page whose timer calls location.replace while
+				// Page.navigate is still fetching target cancels target's
+				// uncommitted NavigationRequest (with no errorText) and
+				// commits its own replacement at the same history index.
+				f, err := c.topFrame(ctx, c.tgt)
+				if err != nil || f.LoaderID == before || f.LoaderID == want {
+					break
+				}
+				if idx, err := c.historyIndex(ctx); err != nil || idx != beforeIdx {
+					break
+				}
+				before = f.LoaderID
 			}
-			want = r.LoaderID
 			what = "Opened " + origin(target)
 		case in.Action == "reload":
 			if err := c.renderer(ctx, c.t.slow, "Page.reload", nil, nil); err != nil {
@@ -170,6 +184,7 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 			pi.URL = c.url // a document still on its way
 		}
 		body := header(&page{url: pi.URL, title: pi.Title})
+		c.noteTitle(pi.Title)
 		c.noteChallenge(pi.CF)
 		if loaded && target != "" && !sameAddress(target, pi.URL) {
 			// Inside the fence: the address is the agent's own, but the
@@ -190,15 +205,7 @@ func (t *Tools) openingDirectly(ctx context.Context, s sessions.Session, raw str
 	if !s.BlockAds {
 		return
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return
-	}
-	host := u.Hostname()
-	if a, err := idna.Lookup.ToASCII(host); err == nil {
-		host = a
-	}
-	if err := t.m.ExemptHost(ctx, s.ID, host); err != nil {
+	if err := t.m.ExemptURL(ctx, s.ID, raw); err != nil {
 		t.log.Debug("couldn't exempt a host from the ad and tracker list", "session", s.ID, "err", err)
 	}
 }
@@ -459,4 +466,14 @@ func failedAt(target, failed, errorText string) *Error {
 		lines = append(lines, "the browser couldn't load the page")
 	}
 	return &Error{Status: 502, Msg: msg + fence.Wrap("browser error", strings.Join(lines, "\n"))}
+}
+
+func (c *call) historyIndex(ctx context.Context) (int, error) {
+	var h struct {
+		CurrentIndex int `json:"currentIndex"`
+	}
+	hctx, cancel := context.WithTimeout(ctx, c.t.quick)
+	defer cancel()
+	err := c.tgt.Call(hctx, "Page.getNavigationHistory", nil, &h)
+	return h.CurrentIndex, err
 }

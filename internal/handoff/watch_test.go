@@ -277,6 +277,12 @@ func TestUntilURLEndsTheHandoff(t *testing.T) {
 	if !strings.Contains(all, "Handed back when the page reached the expected address") || strings.Contains(all, "site.example") || strings.Contains(all, "s3cr3t") {
 		t.Fatalf("activity: %q", notes)
 	}
+	// Nor the request's words, an address or the link (PROJ-158).
+	for _, a := range f.m.Activity(h.SessionID) {
+		if strings.Contains(a.What+a.Title, h.Detail) || strings.Contains(a.What+a.Title, h.UntilURL) || strings.Contains(a.What+a.Title, token) {
+			t.Fatalf("activity: %+v", a)
+		}
+	}
 	// The phone's page says it was handed back by itself.
 	p := f.do(b, "GET", "/h/"+token, nil, nil)
 	if p.code != http.StatusGone || !strings.Contains(p.body, "Done: handed back automatically") || strings.Contains(p.body, "s3cr3t") {
@@ -322,7 +328,7 @@ func TestAMatchAfterTheEndDoesNothing(t *testing.T) {
 		h, _ := f.openUntil("/account")
 		skew.Store(int64(Lifetime + time.Second))
 		f.svc.reached(ctx, h)
-		if got, _ := f.svc.Get(ctx, h.ID); got.Status != Expired || got.Auto || got.Note != "" {
+		if got, _ := f.settled(h.ID); got.Status != Expired || got.Auto || got.Note != "" {
 			t.Fatalf("a match after expiry: %+v", got)
 		}
 	})
@@ -334,7 +340,7 @@ func TestAMatchAfterTheEndDoesNothing(t *testing.T) {
 		f.svc.watchPoll = time.Hour
 		h, _ := f.openUntil("/account")
 		skew.Store(int64(Lifetime + time.Second))
-		if _, err := f.svc.end(ctx, h, Done, AutoNote, endAuto); !errors.Is(err, ErrInUse) {
+		if _, err := f.svc.endWith(ctx, h, Done, AutoNote, endAuto, "", ""); !errors.Is(err, ErrInUse) {
 			t.Fatalf("end after expiry = %v", err)
 		}
 	})
@@ -438,7 +444,7 @@ func TestTheWatchEndsWithTheHandoff(t *testing.T) {
 		w := f.watched(h.ID)
 		skew.Store(int64(Lifetime + time.Second))
 		f.watchEnds(h.ID, w)
-		if got, _ := f.svc.Get(ctx, h.ID); got.Status != Expired {
+		if got, _ := f.settled(h.ID); got.Status != Expired {
 			t.Fatalf("after its time: %s", got.Status)
 		}
 	})
@@ -450,6 +456,7 @@ func TestTheWatchEndsWithTheHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.watchEnds(h.ID, w)
+		_, _ = f.settled(h.ID) // the end the watch started
 		var status Status
 		if err := f.svc.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, h.ID).Scan(&status); err != nil || status != Cancelled {
 			t.Fatalf("after the browser stopped: %s, %v", status, err)
@@ -502,13 +509,12 @@ func TestSweepWatchesAgainAfterARestart(t *testing.T) {
 	f.svc.Close()
 	again := New(f.svc.db, f.m, f.svc.log)
 	t.Cleanup(again.Close)
-	again.sweep(ctx)
-	again.mu.Lock()
-	w := again.watching[h.ID]
-	again.mu.Unlock()
-	if w == nil {
-		t.Fatal("the sweep didn't watch the open handoff again")
-	}
+	again.sweep(ctx) // each handoff on its own
+	eventually(t, "the sweep watching the open handoff again", func() bool {
+		again.mu.Lock()
+		defer again.mu.Unlock()
+		return again.watching[h.ID] != nil
+	})
 	n := f.tabs.count()
 	eventually(t, "a look", func() bool { return f.tabs.count() > n })
 	f.tabs.set(tab{ID: "T1", Typ: "page", URL: "https://site.example/account"})

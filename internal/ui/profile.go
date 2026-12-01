@@ -2,18 +2,29 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
+// sideLog is how many of the current run's entries the side column
+// shows; the log page shows them all.
+const sideLog = 50
+
 type profilePageData struct {
 	profileView
-	Log []sessions.Activity
+	// Log is the current run's newest entries (sideLog), LogMore set when
+	// it has more; LastRun the last kept run, while the browser is stopped.
+	Log     []sessions.Activity
+	LogMore bool
+	LastRun *sessions.Run
 	// StartNow: the page was opened right after creating the profile, to
 	// log in; it starts the browser itself.
 	StartNow bool
@@ -22,6 +33,47 @@ type profilePageData struct {
 	// the ad and tracker list; BlockedRead whether it could be read.
 	Blocked     int64
 	BlockedRead bool
+	// Recordings are the profile's session recordings, newest first;
+	// RetentionDays how long they are kept.
+	Recordings    []recordingRow
+	RetentionDays int
+	// liveRec is the live session's recording so far, for LogLink.
+	liveRec *recording.Index
+	// Losing: the session may be recorded, but nothing is kept for now.
+	Losing bool
+}
+
+// LogLink is the player at the moment of an agent log entry, while the
+// live session's recording covers it; "" otherwise. A kept run (PROJ-158)
+// has none: after a stop the player stands alone.
+func (d profilePageData) LogLink(at time.Time) string { return recordingAt(d.Name, d.liveRec, at) }
+
+// recordingAt is the player of profile's recording ix at the moment at,
+// while one of ix's segments covers it (from a second before it starts,
+// as an entry can be written just before); "" otherwise, in a gap
+// between segments too (a person had control, say).
+func recordingAt(profile string, ix *recording.Index, at time.Time) string {
+	if ix == nil {
+		return ""
+	}
+	for _, seg := range ix.Segments {
+		if !at.Before(seg.Start.Add(-time.Second)) && !at.After(seg.End) {
+			return "/profiles/" + url.PathEscape(profile) + "/recordings/" + ix.Session + "?t=" + strconv.FormatInt(at.UnixMilli(), 10)
+		}
+	}
+	return ""
+}
+
+// RecordingLabel says whether the live session is being recorded, for a
+// profile that records: "" when it doesn't.
+func (d profilePageData) RecordingLabel() string {
+	switch {
+	case !d.Live() || !d.Session.Record:
+		return ""
+	case d.Session.Recording && !d.Losing:
+		return "Recording"
+	}
+	return "Recording paused"
 }
 
 // AdsLabel says what the ad and tracker blocking is doing: the live
@@ -74,11 +126,25 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 			mem[b.Profile] = b.Bytes
 		}
 	}
-	d := profilePageData{profileView: u.view(r, p, last, asks, mem)}
+	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name)}
+	if u.o.Recordings != nil {
+		d.RetentionDays = int(u.o.Recordings.Limits().Retention / (24 * time.Hour))
+		if d.Live() {
+			d.Losing = u.o.Recorder != nil && d.Session.Recording && u.o.Recorder.Losing(d.Session.ID)
+			if ix, err := u.o.Recordings.Get(name, d.Session.ID); err == nil {
+				d.liveRec = &ix
+			}
+		}
+	}
 	if d.Live() {
-		d.Log = u.m.Activity(d.Session.ID)
+		d.Log, d.LogMore = u.m.RecentActivity(d.Session.ID, sideLog)
 		if d.Session.BlockAds {
 			d.Blocked, d.BlockedRead = u.m.Blocked(ctx, name)
+		}
+	}
+	if !d.Live() {
+		if run, ok := u.m.LastRun(name); ok {
+			d.LastRun = &run
 		}
 	}
 	return d, true
@@ -130,7 +196,14 @@ func (u *UI) handBack(w http.ResponseWriter, r *http.Request) {
 		if h.SessionID != s.ID {
 			continue
 		}
-		if _, err := u.handoffs.Finish(r.Context(), h, status, r.PostFormValue("note")); err != nil {
+		_, err := u.handoffs.Finish(r.Context(), h, status, r.PostFormValue("note"))
+		if errors.Is(err, handoff.ErrHandingBack) || errors.Is(err, handoff.ErrClosing) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// Expected with a browser slow to answer: the hand-back goes
+			// on by itself, as below.
+			done(w, r, back, "Couldn't hand back yet: "+err.Error(), true)
+			return
+		}
+		if err != nil {
 			u.log.Error("finishing a handoff from the UI", "handoff", h.ID, "err", err)
 			done(w, r, back, "Couldn't hand back: "+err.Error(), true)
 			return
@@ -139,7 +212,28 @@ func (u *UI) handBack(w http.ResponseWriter, r *http.Request) {
 		done(w, r, back, "Handed back to "+h.Agent, false)
 		return
 	}
-	// No request open: just let go of the controls.
-	u.m.ReleaseControl(s.ID)
+	// No request open: just let go of the controls, waiting for that as
+	// long as this request lasts, and sessions.HandBackWait at most. If
+	// that ends first, the hand-back goes on by itself.
+	hctx, cancel := context.WithTimeout(r.Context(), sessions.HandBackWait)
+	defer cancel()
+	if err := u.m.HandBack(hctx, s.ID); err != nil {
+		done(w, r, back, "Couldn't hand back yet: "+err.Error(), true)
+		return
+	}
 	done(w, r, back, "Handed back", false)
+}
+
+// chooser serves the live view's file chooser routes (PROJ-181) for the
+// profile's running browser; the picker checks that the admin's live
+// view has control of it, not a handoff link (PROJ-184).
+func (u *UI) chooser(serve func(http.ResponseWriter, *http.Request, sessions.Session, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s, ok := u.m.Live(r.PathValue("name"))
+		if !ok || (s.State != sessions.Running && s.State != sessions.NeedsHelp) {
+			http.Error(w, "The browser isn't running.", http.StatusConflict)
+			return
+		}
+		serve(w, r, s, sessions.AdminHolder)
+	}
 }

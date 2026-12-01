@@ -222,3 +222,38 @@ func TestNavigateFromAnErrorPage(t *testing.T) {
 		t.Errorf("activity: %q", acts[0].What)
 	}
 }
+
+func TestNavigateRetriesWhenDepartingPageSupersedes(t *testing.T) {
+	f := newFixture(t)
+	f.fb.addTab("https://example.com/loop?n=1", loginPage(), true)
+	hijacks := 0
+	f.fb.mu.Lock()
+	f.fb.intercept = func(tb *ftab, m cdptest.Message) (any, bool, error) {
+		if m.Method != "Page.navigate" {
+			return nil, false, nil
+		}
+		var p struct {
+			URL string `json:"url"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		if p.URL == "https://example.com/landed" && hijacks < 2 {
+			hijacks++
+			// Simulate the departing /loop page calling location.replace
+			// right before /landed commits: tb moves to /loop?n=... at the
+			// same history index, while Page.navigate returns an uncommitted
+			// loaderId with no errorText.
+			f.fb.go_(tb, fmt.Sprintf("https://example.com/loop?n=%d", hijacks+1))
+			return map[string]any{"frameId": "F-" + tb.id, "loaderId": fmt.Sprintf("L-uncommitted-%d", hijacks)}, true, nil
+		}
+		return nil, false, nil
+	}
+	f.fb.mu.Unlock()
+	out, err := f.tools.Navigate(context.Background(), f.session(), f.who, NavigateIn{URL: "https://example.com/landed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hijacks != 2 || !strings.Contains(out, "URL: https://example.com/landed\n") || strings.Contains(out, "Redirected") {
+		t.Errorf("hijacks=%d, out:\n%s", hijacks, out)
+	}
+	f.closedAfter()
+}
