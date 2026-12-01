@@ -31,6 +31,10 @@ type Tree struct {
 	Nodes        []Node `json:"nodes"`
 	// Cut is why the read stopped short (nodes, depth or time), or "".
 	Cut string `json:"cut,omitempty"`
+	// Whole, only when asked (Find): Nodes is all of Doc, which was still
+	// the one showing once they had been read. Names may still be cut
+	// (Node.NameCut).
+	Whole bool `json:"whole,omitempty"`
 }
 
 // Doc is the document read: the active tab's page.
@@ -66,6 +70,11 @@ type Node struct {
 	// secret or not by its id or name, and prints no value.
 	AttrsRead bool `json:"attrs_read"`
 	Kids      int  `json:"kids"`
+	// Display and NameCut, only when asked (Find): how the element is
+	// displayed (its CSS), "" for text or if it couldn't be read, and
+	// whether Name is cut short.
+	Display string `json:"display"`
+	NameCut bool   `json:"name_cut"`
 }
 
 // NodeNow is the reader's GET /tree/node answer: one element read again.
@@ -155,9 +164,18 @@ func (r reader) get(ctx context.Context, target string, out any) error {
 }
 
 // read reads the active tab's page.
-func (r reader) read(ctx context.Context) (*Tree, error) {
+func (r reader) read(ctx context.Context) (*Tree, error) { return r.tree(ctx, "/tree") }
+
+// readVerified is read, and also says whether it read the whole of one
+// document (Tree.Whole), and reads what text looks need: longer names, and
+// how elements are displayed.
+func (r reader) readVerified(ctx context.Context) (*Tree, error) {
+	return r.tree(ctx, "/tree?verify=1")
+}
+
+func (r reader) tree(ctx context.Context, target string) (*Tree, error) {
 	var t Tree
-	if err := r.get(ctx, "/tree", &t); err != nil {
+	if err := r.get(ctx, target, &t); err != nil {
 		return nil, err
 	}
 	return &t, nil
