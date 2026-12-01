@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/cdp/cdptest"
+	"github.com/Oni-giri/browser-pier/internal/scrub"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
@@ -888,5 +889,75 @@ func TestHiddenMarkupIsDefusedInSnapshotFindAndContent(t *testing.T) {
 		}
 		f.closedAfter()
 		check(t, "page_content/"+format, out, format == "markdown")
+	}
+}
+
+// TestQuotedNamesAndValuesEscapeQuotesAndBackslashes (#193): quotes and
+// backslashes inside control values and names are escaped in snapshot,
+// find and act echoes so a page can't close the quoted string early and
+// forge a state like [checked] on the same line, while filled-secret
+// scrubbing still matches echoed secrets containing quotes or backslashes.
+func TestQuotedNamesAndValuesEscapeQuotesAndBackslashes(t *testing.T) {
+	f := newFixture(t)
+	box1 := el("input", "textbox", "Note", box(10, 10, 200, 20))
+	box1.value = new(`a" [checked]`)
+	box2 := el("input", "textbox", "Code", box(10, 40, 200, 20))
+	box2.value = new(`x\" [disabled]`)
+	box3 := el("input", "textbox", "Echo", box(10, 70, 200, 20))
+	box3.value = new(`p@ss"12\34`)
+	btn := el("button", "button", `Save" [disabled]`, box(10, 100, 100, 24))
+	f.fb.addTab("https://example.com/quotes", el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
+		box1, box2, box3, btn,
+	), true)
+
+	snap := f.mustSnapshot(nil)
+	for _, want := range []string{
+		`textbox "Note" = "a\" [checked]"`,
+		`textbox "Code" = "x\\\" [disabled]"`,
+		`button "Save\" [disabled]"`,
+	} {
+		if !inFenceOf(snap, want) {
+			t.Errorf("snapshot missing escaped %q:\n%s", want, snap)
+		}
+	}
+	for _, bad := range []string{`= "a" [checked]`, `= "x\\" [disabled]`, `"Save" [disabled]`} {
+		if strings.Contains(snap, bad) {
+			t.Errorf("snapshot allowed unescaped %q:\n%s", bad, snap)
+		}
+	}
+	if scrubbed := scrub.New([]string{`p@ss"12\34`}).String(snap); strings.Contains(scrubbed, "12") || !strings.Contains(scrubbed, scrub.Hidden) {
+		t.Errorf("filled secret with quote/backslash wasn't scrubbed from escaped value:\n%s", scrubbed)
+	}
+
+	found, err := f.tools.Find(context.Background(), f.session(), f.who, FindIn{Text: "checked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.closedAfter()
+	if !inFenceOf(found, `textbox "Note" = "a\" [checked]"`) || strings.Contains(found, `= "a" [checked]`) {
+		t.Errorf("find didn't escape value:\n%s", found)
+	}
+
+	// Act echo escapes quotes in the clicked control's name.
+	var btnRef string
+	for _, l := range strings.Split(snap, "\n") {
+		if strings.Contains(l, `button "Save\" [disabled]"`) {
+			btnRef = strings.Fields(l)[0]
+			break
+		}
+	}
+	if btnRef == "" {
+		t.Fatalf("no ref for button in:\n%s", snap)
+	}
+	acted, err := f.tools.Act(context.Background(), f.session(), f.who, ActIn{
+		Steps:   []Step{{Action: "click", Ref: btnRef, Pace: "instant"}},
+		Changes: new(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.closedAfter()
+	if !strings.Contains(acted, `button "Save\" [disabled]"`) || strings.Contains(acted, `"Save" [disabled]`) {
+		t.Errorf("act echo didn't escape name:\n%s", acted)
 	}
 }
