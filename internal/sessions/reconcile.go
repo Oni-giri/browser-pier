@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/docker"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 )
 
 // Reconcile matches the database against the containers Docker has, once,
@@ -291,6 +292,28 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}(c)
 	}
 	strays.Wait()
+
+	// Clean up any offline cookie imports interrupted by a restart (#127).
+	// Their containers had no sessions row, so the stray sweep above has
+	// already stopped and removed them.
+	if ps, err := m.profiles.List(ctx); err != nil {
+		m.log.Warn("checking interrupted imports", "err", err)
+	} else {
+		for _, p := range ps {
+			switch p.ImportState {
+			case profiles.ImportNew:
+				m.log.Warn("removing a profile whose cookie import was interrupted by a restart", "profile", p.Name)
+				if err := m.DeleteProfile(ctx, p.Name); err != nil {
+					m.log.Warn("removing interrupted import profile", "profile", p.Name, "err", err)
+				}
+			case profiles.ImportExisting:
+				m.log.Warn("marking a profile whose cookie import was interrupted by a restart", "profile", p.Name)
+				if err := m.profiles.SetImportState(ctx, p.Name, profiles.ImportInterrupted); err != nil {
+					m.log.Warn("marking interrupted import profile", "profile", p.Name, "err", err)
+				}
+			}
+		}
+	}
 	return nil
 }
 

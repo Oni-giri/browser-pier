@@ -18,7 +18,7 @@ func (m *Manager) Hold(profile string) (release func(), err error) {
 	if _, ok := m.live[profile]; ok {
 		return nil, ErrProfileBusy
 	}
-	if m.held[profile] {
+	if m.held[profile] || m.importing[profile] != nil {
 		return nil, ErrProfileHeld
 	}
 	m.held[profile] = true

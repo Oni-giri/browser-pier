@@ -19,6 +19,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
 	"github.com/Oni-giri/browser-pier/internal/settings"
@@ -310,5 +311,64 @@ func TestAgentsUnaffectedByTwoStep(t *testing.T) {
 		if code := call(c.method, c.path, c.body, append(mcpHeaders, "Cookie", auth.CookieName+"="+cookie)...); code != http.StatusUnauthorized {
 			t.Errorf("%s with the admin cookie: %d, want 401", c.path, code)
 		}
+	}
+}
+
+func TestShutdownStopsImportBrowsers(t *testing.T) {
+	for _, stopAll := range []bool{false, true} {
+		name := "stopImports"
+		if stopAll {
+			name = "stopBrowsers"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			d, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+			dir, err := os.MkdirTemp("", "bp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			log := slog.New(slog.DiscardHandler)
+			mgr, err := sessions.NewManager(d, sessionstest.New(dir), sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(mgr.Close)
+
+			inImport := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				p := profiles.New("seeded")
+				done <- mgr.RunImport(ctx, p.Name, &p, func(ictx context.Context, _ string) error {
+					close(inImport)
+					<-ictx.Done()
+					return ictx.Err()
+				})
+			}()
+			<-inImport
+			if len(mgr.List()) != 0 || mgr.ImportingCount() != 1 {
+				t.Fatalf("List=%d, ImportingCount=%d; want 0, 1", len(mgr.List()), mgr.ImportingCount())
+			}
+			if stopAll {
+				stopBrowsers(mgr, log)
+			} else {
+				stopImports(mgr, log)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("expected canceled import error")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("import did not stop on shutdown")
+			}
+			if mgr.ImportingCount() != 0 {
+				t.Fatalf("ImportingCount = %d after shutdown, want 0", mgr.ImportingCount())
+			}
+		})
 	}
 }
