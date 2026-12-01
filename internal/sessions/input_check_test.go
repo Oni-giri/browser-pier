@@ -181,3 +181,41 @@ func TestAPanickingTokenCheckLetsItsInputGo(t *testing.T) {
 	}
 	done()
 }
+
+// A token check that panics during PageLease or ReadLease must still
+// release the lease and its turn, so later calls and handoffs aren't
+// wedged (PROJ-221).
+func TestAPanickingTokenCheckLetsItsPageLeaseGo(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		name := "PageLease"
+		if read {
+			name = "ReadLease"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			s := f.start(f.m)
+			takeLease := func(ctx context.Context) (*Lease, error) {
+				if read {
+					return f.m.ReadLease(ctx, s.ID, "tok")
+				}
+				return f.m.PageLease(ctx, s.ID, "tok")
+			}
+			f.m.SetTokenCheck(func(context.Context, string) error { panic("boom") })
+			func() {
+				defer func() { _ = recover() }()
+				_, _ = takeLease(context.Background())
+			}()
+			if got := f.m.ConnectedTokens(); len(got) != 0 {
+				t.Fatalf("lease still held after panic: %v", got)
+			}
+			f.m.SetTokenCheck(nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			ls, err := takeLease(ctx)
+			if err != nil {
+				t.Fatalf("the next %s after panic = %v", name, err)
+			}
+			ls.Release()
+		})
+	}
+}
