@@ -1,8 +1,7 @@
 name: PR checks
 
 # The checks a pull request needs, on GitHub's standard runners. This workflow
-# publishes nothing. ci.yml also runs on pull requests when it's turned on, so
-# don't have both on for them.
+# publishes nothing; ci.yml handles pushes to main and v* release tags.
 on:
   pull_request:
 

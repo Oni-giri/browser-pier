@@ -39,7 +39,7 @@
   --seg-on-bg:light-dark(#FFFFFF,#1E2A40);--seg-on-ring:light-dark(#E2E8F0,rgba(148,163,184,.28));--seg-on-shadow:light-dark(rgba(15,23,42,.06),rgba(0,0,0,.2));
   --radio-on-bg:light-dark(#FAFBFF,#14224A);
   --emph-shine:light-dark(rgba(255,255,255,.8),rgba(255,255,255,.06));
-  /* Logo: the tile inverts in dark, the blue dot stays. */
+  /* Logo: the tile inverts in dark, the blue signal flag and waterline stay. */
   --logo-tile:light-dark(#0F172A,#E8EDF5);--logo-mark:light-dark(#FFFFFF,#111A2E);
   /* Favicons sit on a light tile in both themes: many are dark glyphs. */
   --fav-tile:light-dark(#FFFFFF,#F1F5F9);--fav-hue:#64748B;
@@ -96,7 +96,7 @@ code,kbd,.mono{font-family:var(--mono)}
 .top{position:sticky;top:0;z-index:10;background:var(--header-bg);-webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);box-shadow:0 1px 0 var(--header-line)}
 .top-in{max-width:1376px;margin:0 auto;padding:0 28px;min-height:56px;display:flex;align-items:center;gap:8px 24px}
 .logo{flex:none;display:flex;align-items:center;gap:9px;font-size:15px;font-weight:600;letter-spacing:-.3px;text-decoration:none}
-.logo rect{fill:var(--logo-tile)}.logo path{stroke:var(--logo-mark)}
+.logo rect{fill:var(--logo-tile)}.logo .logo-mark{stroke:var(--logo-mark)}
 .nav{flex:none;display:flex;gap:2px}
 .nav a{min-height:32px;display:flex;align-items:center;padding:0 10px;border-radius:6px;color:var(--ink-2);text-decoration:none}
 .nav a:hover{color:var(--ink)}
