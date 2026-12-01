@@ -355,47 +355,108 @@ func TestDownloadsLookForALateStart(t *testing.T) {
 	}
 }
 
+// fakeClock drives a Mark's clock and waits deterministically: each
+// pause advances virtual time by d and runs any scheduled callbacks
+// whose time has come, with no real timers or wall-clock thresholds.
+type fakeClock struct {
+	now    time.Time
+	slept  time.Duration
+	events []clockEvent
+}
+
+type clockEvent struct {
+	at time.Time
+	fn func()
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) attach(m *Mark) {
+	m.now = func() time.Time { return c.now }
+	m.sleep = func(ctx context.Context, d time.Duration) {
+		if ctx.Err() != nil {
+			return
+		}
+		c.advance(d)
+	}
+}
+
+func (c *fakeClock) at(after time.Duration, fn func()) {
+	c.events = append(c.events, clockEvent{at: c.now.Add(after), fn: fn})
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.now = c.now.Add(d)
+	c.slept += d
+	events := c.events
+	c.events = nil
+	for _, ev := range events {
+		if !ev.at.After(c.now) {
+			ev.fn()
+		} else {
+			c.events = append(c.events, ev)
+		}
+	}
+}
+
 // A caller that set download_wait_ms expects a download: the notice looks
 // that long for one to start, as a remote server's answer comes later
 // than StartGrace; without it, a late start waits for the next action.
 func TestDownloadsExpectedLooksLongerForAStart(t *testing.T) {
 	s, dir := setup(t, 0)
 	dl := filepath.Join(dir, Downloads)
+	c := newFakeClock()
 	m := s.Mark("google", "")
+	c.attach(m)
 	m.Ended()
-	later(t, 200*time.Millisecond, func() { write(t, filepath.Join(dl, "slow.csv"), "slow", 0) })
+	c.at(200*time.Millisecond, func() { write(t, filepath.Join(dl, "slow.csv"), "slow", 0) })
 	if got := m.Downloads(context.Background(), 3*time.Second); len(got) != 0 {
 		t.Fatalf("without Expect, Downloads = %+v, want nothing yet", got)
 	}
-	time.Sleep(300 * time.Millisecond) // slow.csv is there before the next mark
+	if c.slept != StartGrace {
+		t.Errorf("without Expect, looked for %v, want %v", c.slept, StartGrace)
+	}
+	// Advance past 200 ms so slow.csv is on disk before the next mark.
+	c.advance(200 * time.Millisecond)
+
+	c = newFakeClock()
 	m = s.Mark("google", "")
+	c.attach(m)
 	m.Expect(time.Second)
 	m.Ended()
-	later(t, 200*time.Millisecond, func() { write(t, filepath.Join(dl, "slower.csv"), "slower", 0) })
-	start := time.Now()
+	c.at(200*time.Millisecond, func() { write(t, filepath.Join(dl, "slower.csv"), "slower", 0) })
 	got := m.Downloads(context.Background(), time.Second)
 	if want := []Download{{Name: "slower.csv", Size: 6, State: Downloaded}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("with Expect, Downloads = %+v, want %+v", got, want)
 	}
-	if d := time.Since(start); d > 700*time.Millisecond {
-		t.Errorf("it kept looking for %v after the download came", d)
+	if c.slept != 200*time.Millisecond {
+		t.Errorf("with Expect, looked for %v, want it to stop at 200 ms when the download arrived", c.slept)
 	}
+
 	// Nothing comes: it looks for the whole wait, no longer.
+	c = newFakeClock()
 	m = s.Mark("google", "")
+	c.attach(m)
 	m.Expect(300 * time.Millisecond)
 	m.Ended()
-	start = time.Now()
 	if got := m.Downloads(context.Background(), 300*time.Millisecond); len(got) != 0 {
 		t.Fatalf("Downloads = %+v", got)
 	}
-	if d := time.Since(start); d < 250*time.Millisecond || d > 600*time.Millisecond {
-		t.Errorf("it looked for %v, want about 300 ms", d)
+	if c.slept != 300*time.Millisecond {
+		t.Errorf("it looked for %v, want %v", c.slept, 300*time.Millisecond)
 	}
-	// 0 (don't wait) keeps StartGrace.
+
+	// 0 (don't wait) keeps StartGrace, and values above MaxDownloadWait cap.
 	m = s.Mark("google", "")
 	m.Expect(0)
-	if m.grace != StartGrace {
-		t.Errorf("Expect(0): grace %v", m.grace)
+	if m.grace != StartGrace || m.gracePoll != gracePoll {
+		t.Errorf("Expect(0): grace %v, poll %v", m.grace, m.gracePoll)
+	}
+	m.Expect(MaxDownloadWait + time.Second)
+	if m.grace != MaxDownloadWait || m.gracePoll != expectPoll {
+		t.Errorf("Expect(>max): grace %v, poll %v", m.grace, m.gracePoll)
 	}
 }
 

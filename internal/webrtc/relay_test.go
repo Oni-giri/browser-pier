@@ -65,7 +65,7 @@ func newFakeBrowser(t *testing.T) *fakeBrowser {
 
 func TestRelayStreamsVideoAndCarriesInput(t *testing.T) {
 	fb := newFakeBrowser(t)
-	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, func(string) string { return fb.sock }, slog.New(slog.DiscardHandler))
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, socketStream(func(string) string { return fb.sock }), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +103,11 @@ func TestRelayStreamsVideoAndCarriesInput(t *testing.T) {
 	var inputs []string
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	v, answer, err := relay.Connect(ctx, "google", viewer.LocalDescription().SDP, func(b []byte, _ func(string)) {
+	v, answer, err := relay.Connect(ctx, "google", viewer.LocalDescription().SDP, Input{Message: func(b []byte, _ func(string)) {
 		mu.Lock()
 		inputs = append(inputs, string(b))
 		mu.Unlock()
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

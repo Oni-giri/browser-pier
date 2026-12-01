@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +27,8 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/cdp/cdptest"
 	"github.com/Oni-giri/browser-pier/internal/db"
+	"github.com/Oni-giri/browser-pier/internal/files"
+	"github.com/Oni-giri/browser-pier/internal/picker"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
@@ -44,6 +49,16 @@ type fixture struct {
 	// emptied counts the browser's clipboard emptyings, with whether a
 	// person still had control as each happened (PROJ-194).
 	emptied *clipRecord
+	// onLift, if set, runs as the browser is asked to let go of held
+	// keys and buttons (a hand-back).
+	onLift *atomic.Pointer[func()]
+	// choosers is the browsers' file choosers (chooser_test.go), files
+	// the profiles' files, with a 1 MiB cap.
+	choosers *fakeChoosers
+	files    *files.Store
+	// streamTag, when non-zero, serves tagged H.264 frames on GET /stream
+	// so tests can tell which session's video reached a viewer (#269).
+	streamTag *atomic.Uint32
 }
 
 type clipRecord struct {
@@ -88,6 +103,43 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 		emptied.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
+	onLift := &atomic.Pointer[func()]{}
+	mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
+		if f := onLift.Load(); f != nil {
+			(*f)()
+		}
+		sessionstest.AnswerLift(w, r)
+	})
+	choosers := &fakeChoosers{}
+	choosers.register(mux)
+	streamTag := &atomic.Uint32{}
+	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+		if streamTag.Load() == 0 {
+			http.Error(w, "no stream", http.StatusServiceUnavailable)
+			return
+		}
+		mkNAL := func(typ, fill byte) []byte {
+			return append([]byte{0, 0, 0, 1, typ}, bytes.Repeat([]byte{fill}, 96)...)
+		}
+		for i := 0; r.Context().Err() == nil; i++ {
+			fill := byte(streamTag.Load())
+			var b []byte
+			if i%10 == 0 {
+				b = append(append(append(b, mkNAL(0x67, fill)...), mkNAL(0x68, fill)...), mkNAL(0x65, fill)...)
+			} else {
+				b = mkNAL(0x41, fill)
+			}
+			if _, err := w.Write(b); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	})
 	// No CDP: what the handoff reads of the browser, it reads over HTTP.
 	b := cdptest.New(func(m cdptest.Message) (any, error) {
 		return nil, cdptest.Error{Message: "not in the fake: " + m.Method}
@@ -116,19 +168,22 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 	web := auth.NewWeb(admin, auth.NewTokens(d), log, opts)
 	svc := New(d, m, log)
 	turn := webrtc.TURN{URLs: []string{"turn:pier.example.com:3478"}, Secret: testTURNSecret}
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}, TURN: turn}, m.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}, TURN: turn}, m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = relay.Close() })
 	hmux := http.NewServeMux()
 	web.Register(hmux)
-	NewWeb(svc, web, webrtc.NewHandler(relay, m, web, log), m, log).Register(hmux)
+	fs := files.New(m.Layout().FilesDir, 1<<20, os.Getuid(), os.Getgid())
+	hw := NewWeb(svc, web, webrtc.NewHandler(relay, m, web, log), m, log)
+	hw.SetPicker(picker.New(m, fs, log))
+	hw.Register(hmux)
 	// As in production, form posts from other origins are refused.
 	srv := httptest.NewServer(new(http.CrossOriginProtection).Handler(hmux))
 	t.Cleanup(srv.Close)
 	t.Cleanup(svc.Close)
-	return &fixture{t: t, m: m, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied}
+	return &fixture{t: t, m: m, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs, streamTag: streamTag}
 }
 
 func (f *fixture) running() sessions.Session {
@@ -331,7 +386,7 @@ func TestFiveWrongPINsCancel(t *testing.T) {
 	if last.code != http.StatusGone || !strings.Contains(last.body, "cancelled") {
 		t.Fatalf("fifth wrong PIN: %d %s", last.code, last.body)
 	}
-	got, _ := f.svc.Get(context.Background(), h.ID)
+	got, _ := f.settled(h.ID)
 	if got.Status != Cancelled || !strings.Contains(got.Note, "wrong PIN") {
 		t.Fatalf("handoff %+v", got)
 	}
@@ -362,6 +417,34 @@ func TestLinkOnlyAndSignIn(t *testing.T) {
 	_, token = g.open("")
 	if p := g.do(browser(), "GET", "/h/"+token, nil, nil); p.code != http.StatusSeeOther || p.location != "/login?next=%2Fh%2F"+token {
 		t.Fatalf("full sign-in without a session: %d to %q", p.code, p.location)
+	}
+
+	// With two-step sign-in on (PROJ-162), the password alone doesn't
+	// open a Full sign-in link; the code does, and the browser lands on it.
+	secret := auth.NewTOTPSecret()
+	if _, _, err := g.admin.EnableTwoStep(context.Background(), secret, auth.TOTPCode(secret, time.Now()), ""); err != nil {
+		t.Fatal(err)
+	}
+	phone = browser()
+	if p := g.do(phone, "GET", "/h/"+token, nil, nil); p.code != http.StatusSeeOther || p.location != "/login?next=%2Fh%2F"+token {
+		t.Fatalf("full sign-in, two-step on, fresh browser: %d to %q", p.code, p.location)
+	}
+	if p := g.do(phone, "POST", "/login", url.Values{"password": {"the-admin-password"}, "next": {"/h/" + token}}, nil); p.code != http.StatusSeeOther || p.location != "/login/code" {
+		t.Fatalf("password step: %d to %q", p.code, p.location)
+	}
+	if p := g.do(phone, "GET", "/h/"+token, nil, nil); p.code != http.StatusSeeOther || p.location != "/login?next=%2Fh%2F"+token {
+		t.Fatalf("the password alone opened a Full sign-in link: %d to %q", p.code, p.location)
+	}
+	code := auth.TOTPCode(secret, time.Now().Add(30*time.Second)) // the confirming code's step is used
+	if p := g.do(phone, "POST", "/login/code", url.Values{"code": {code}}, nil); p.code != http.StatusSeeOther || p.location != "/h/"+token {
+		t.Fatalf("code step: %d to %q", p.code, p.location)
+	}
+	p := g.do(phone, "GET", "/h/"+token, nil, nil)
+	for i := 0; p.code == http.StatusSeeOther && p.location == "/h/"+token && i < 3; i++ {
+		p = g.do(phone, "GET", "/h/"+token, nil, nil)
+	}
+	if p.code != http.StatusOK || !strings.Contains(p.body, "Done, hand back") {
+		t.Fatalf("after the code, the link: %d to %q", p.code, p.location)
 	}
 }
 
@@ -434,7 +517,7 @@ func TestExpiry(t *testing.T) {
 	h, token := f.open("")
 	later := time.Now().Add(Lifetime + time.Second)
 	f.svc.now = func() time.Time { return later }
-	got, err := f.svc.Get(context.Background(), h.ID)
+	got, err := f.settled(h.ID)
 	if err != nil || got.Status != Expired {
 		t.Fatalf("after 15 minutes: %+v, %v", got, err)
 	}
@@ -477,7 +560,7 @@ func TestParallelWrongPINsStopAtFive(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	got, _ := f.svc.Get(context.Background(), h.ID)
+	got, _ := f.settled(h.ID)
 	if got.PINFailures != MaxPINFailures || got.Status != Cancelled {
 		t.Fatalf("after 25 parallel guesses: %d failures, %s", got.PINFailures, got.Status)
 	}
@@ -512,10 +595,16 @@ func TestSweepCancelsAHandoffWhoseBrowserStopped(t *testing.T) {
 	if _, err := f.m.Stop(ctx, h.SessionID); err != nil {
 		t.Fatal(err)
 	}
-	f.svc.sweep(ctx)
+	f.svc.sweep(ctx) // each handoff's end on its own
 	var status Status
-	if err := f.svc.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, h.ID).Scan(&status); err != nil || status != Cancelled {
-		t.Fatalf("after a sweep: %s, %v", status, err)
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		err := f.svc.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, h.ID).Scan(&status)
+		if err == nil && status == Cancelled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after a sweep: %s, %v", status, err)
+		}
 	}
 	select {
 	case got := <-waited:
@@ -621,23 +710,26 @@ func TestWrongPINsAcrossLinksAndProfilesAreCapped(t *testing.T) {
 		return f.do(browser(), "POST", "/h/"+token+"/pin", url.Values{"pin": {pin}},
 			http.Header{"X-Forwarded-For": {"203.0.113." + strconv.Itoa(ip)}, "X-Forwarded-Proto": {"https"}})
 	}
-	link := func(profile string) string {
+	link := func(profile string) (Handoff, string) {
 		s, _, err := f.m.Start(ctx, profile, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, token, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
+		h, token, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return token
+		return h, token
 	}
 	burn := func(profile string) { // five wrong PINs, which cancel the link
-		token := link(profile)
+		h, token := link(profile)
 		for range MaxPINFailures {
 			if r := guess(token, "0000"); r.code != http.StatusUnauthorized && r.code != http.StatusGone {
 				t.Fatalf("%s: wrong PIN answered %d", profile, r.code)
 			}
+		}
+		if _, err := f.settled(h.ID); err != nil {
+			t.Fatal(err)
 		}
 	}
 
@@ -646,7 +738,8 @@ func TestWrongPINsAcrossLinksAndProfilesAreCapped(t *testing.T) {
 	for range 3 {
 		burn("google")
 	}
-	if r := guess(link("google"), "4821"); r.code != http.StatusTooManyRequests {
+	_, tokGoogle := link("google")
+	if r := guess(tokGoogle, "4821"); r.code != http.StatusTooManyRequests {
 		t.Fatalf("16th try for one profile: %d", r.code)
 	}
 
@@ -655,11 +748,13 @@ func TestWrongPINsAcrossLinksAndProfilesAreCapped(t *testing.T) {
 	for range 2 {
 		burn("github")
 	}
-	if r := guess(link("bank"), "4821"); r.code != http.StatusSeeOther {
+	_, tokBank := link("bank")
+	if r := guess(tokBank, "4821"); r.code != http.StatusSeeOther {
 		t.Fatalf("right PIN on another profile at 25 wrong overall: %d", r.code)
 	}
 	burn("mail")
-	if r := guess(link("github"), "4821"); r.code != http.StatusTooManyRequests {
+	_, tokGithub := link("github")
+	if r := guess(tokGithub, "4821"); r.code != http.StatusTooManyRequests {
 		t.Fatalf("a try after 30 wrong overall: %d", r.code)
 	}
 }
@@ -684,6 +779,12 @@ func TestPendingAndStats(t *testing.T) {
 	f.svc.now = time.Now
 	h2, _ := f.open("")
 	f.svc.now = func() time.Time { return h2.ExpiresAt.Add(time.Second) }
+	// Pending starts its end, listing it as it stands meanwhile; once
+	// the end is over it is gone.
+	_, _ = f.svc.Pending(ctx)
+	if got, _ := f.settled(h2.ID); got.Status != Expired {
+		t.Fatalf("an expired link: %s", got.Status)
+	}
 	if open, _ := f.svc.Pending(ctx); len(open) != 0 {
 		t.Fatalf("an expired link is still pending: %+v", open)
 	}
@@ -910,7 +1011,7 @@ func TestHandoffEndEmptiesTheClipboard(t *testing.T) {
 		"expiry": func(f *fixture, h Handoff) {
 			later := time.Now().Add(Lifetime + time.Second)
 			f.svc.now = func() time.Time { return later }
-			if got, err := f.svc.Get(context.Background(), h.ID); err != nil || got.Status != Expired {
+			if got, err := f.settled(h.ID); err != nil || got.Status != Expired {
 				t.Fatalf("after 15 minutes: %+v, %v", got, err)
 			}
 		},
@@ -918,10 +1019,16 @@ func TestHandoffEndEmptiesTheClipboard(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
 			h, _ := f.open("")
-			if err := f.m.TakeControl(h.SessionID); err != nil {
+			if err := f.m.TakeControl(h.SessionID, sessions.HandoffHolder(h.ID)); err != nil {
 				t.Fatal(err)
 			}
 			end(f, h)
+			// The hand-back goes on by itself: wait for it.
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if s, _ := f.m.Live("google"); !s.HumanControl {
+					break
+				}
+			}
 			if got := f.emptied.took(); len(got) != 1 || !got[0] {
 				t.Fatalf("emptied %d times, with control %v; want once, while the person had it", len(got), got)
 			}
@@ -929,5 +1036,1057 @@ func TestHandoffEndEmptiesTheClipboard(t *testing.T) {
 				t.Errorf("after the handoff: %+v", s)
 			}
 		})
+	}
+}
+
+// A handoff's offer that a stop and restart overtake (after the link was
+// checked, before the live view connects) never takes control of the
+// profile's new session: the link is for the session it was opened in,
+// and the new one's agent keeps its browser (PROJ-196).
+func TestHandoffOfferNeverTakesTheNextSession(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	h, token := f.open("")
+	phone := browser()
+	if p := f.do(phone, "POST", "/h/"+token+"/pin", url.Values{"pin": {"4821"}}, nil); p.code != http.StatusSeeOther {
+		t.Fatalf("right PIN: %d %s", p.code, p.body)
+	}
+	offer := func() reply {
+		req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", strings.NewReader(pionOffer(t)))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := phone.Do(req)
+		if err != nil {
+			t.Error(err)
+			return reply{}
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return reply{code: resp.StatusCode, body: string(b)}
+	}
+	if r := offer(); r.code != http.StatusOK || !strings.Contains(r.body, `"control":true`) {
+		t.Fatalf("offer: %d %s", r.code, r.body)
+	}
+	// The page reloads: its new offer passes the link's checks, then
+	// waits for the old view's hand-back, held up here.
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	hold := func() { once.Do(func() { close(entered); <-gate }) }
+	f.onLift.Store(&hold)
+	defer close(gate)
+	second := make(chan reply, 1)
+	go func() { second <- offer() }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reloaded page's offer never got to the old view's hand-back")
+	}
+	// Meanwhile the browser stops, and the profile starts again.
+	if _, err := f.m.Stop(context.Background(), h.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	next := f.running()
+	r := <-second
+	if r.code == http.StatusOK {
+		t.Errorf("the offer for the stopped session connected (%d)", r.code)
+	}
+	if s, _ := f.m.Live("google"); s.ID != next.ID || s.HumanControl {
+		t.Fatalf("the new session: %s, person in control %v", s.ID, s.HumanControl)
+	}
+	if _, done, err := f.m.AgentInput(context.Background(), next.ID, "tok"); err != nil {
+		t.Fatalf("the new session's agent = %v", err)
+	} else {
+		done()
+	}
+}
+
+// A handoff that ends while its live view's offer is under way (after
+// the link was checked, before control is taken) takes nothing: the
+// browser is the agent's again, not the stale page's (PROJ-196).
+func TestHandoffOfferAfterItsHandoffEndedTakesNothing(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	h, token := f.open("")
+	phone := browser()
+	if p := f.do(phone, "POST", "/h/"+token+"/pin", url.Values{"pin": {"4821"}}, nil); p.code != http.StatusSeeOther {
+		t.Fatalf("right PIN: %d %s", p.code, p.body)
+	}
+	offer := func() reply {
+		req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", strings.NewReader(pionOffer(t)))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := phone.Do(req)
+		if err != nil {
+			t.Error(err)
+			return reply{}
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return reply{code: resp.StatusCode, body: string(b)}
+	}
+	if r := offer(); r.code != http.StatusOK || !strings.Contains(r.body, `"control":true`) {
+		t.Fatalf("offer: %d %s", r.code, r.body)
+	}
+	// The page reloads: its new offer passes the link's checks, then
+	// waits for the old view's hand-back, held up here.
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once, opened sync.Once
+	letGo := func() { opened.Do(func() { close(gate) }) }
+	defer letGo()
+	hold := func() { once.Do(func() { close(entered); <-gate }) }
+	f.onLift.Store(&hold)
+	second := make(chan reply, 1)
+	go func() { second <- offer() }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reloaded page's offer never got to the old view's hand-back")
+	}
+	// Meanwhile the handoff ends (Done, on another device).
+	finished := make(chan error, 1)
+	go func() {
+		_, err := f.svc.Finish(context.Background(), h, Done, "")
+		finished <- err
+	}()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if s, _ := f.m.Live("google"); s.State == sessions.Running {
+			break
+		}
+	}
+	letGo()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	if r := <-second; r.code == http.StatusOK {
+		t.Errorf("the offer for the ended handoff connected (%d)", r.code)
+	}
+	if s, _ := f.m.Live("google"); s.State != sessions.Running || s.HumanControl {
+		t.Fatalf("after the handoff: %s, person in control %v", s.State, s.HumanControl)
+	}
+	if _, done, err := f.m.AgentInput(context.Background(), h.SessionID, "tok"); err != nil {
+		t.Fatalf("the agent = %v", err)
+	} else {
+		done()
+	}
+}
+
+// Ending a handoff no one opened is one step in the manager: an admin
+// who takes control the moment the browser stops waiting for help keeps
+// it; the handoff's end never reaches their takeover (PROJ-196).
+func TestHandoffEndLeavesALaterTakeoverAlone(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	s := f.running()
+	ctx := context.Background()
+	for i := range 20 {
+		h, _, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An admin on the profile page takes control as soon as the
+		// browser runs again (Running, so this take is theirs, not the
+		// handoff's helper's).
+		took := make(chan bool, 1)
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					took <- false
+					return
+				default:
+				}
+				if sess, _ := f.m.Live("google"); sess.State == sessions.Running {
+					if f.m.TakeControl(s.ID, "person") == nil {
+						took <- true
+						return
+					}
+				}
+			}
+		}()
+		if _, err := f.svc.Finish(ctx, h, Done, ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		close(stop)
+		if <-took {
+			if sess, _ := f.m.Live("google"); !sess.HumanControl {
+				t.Fatalf("round %d: the admin's takeover, taken after the handoff's Needs help, was ended by the handoff", i)
+			}
+			f.m.ReleaseControl(s.ID)
+		}
+	}
+}
+
+// A browser that never answers its hand-back holds up no one else: the
+// sweep that expires its handoff goes on to the next profile's at once,
+// and that one's agent has its browser back (PROJ-196).
+func TestWedgedBrowserDoesntHoldTheSweep(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	wedged, _ := f.open("")
+	if err := f.m.TakeControl(wedged.SessionID, "person"); err != nil { // a person helps
+		t.Fatal(err)
+	}
+	if _, err := f.m.Profiles().Create(ctx, profiles.New("github")); err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := f.m.Start(ctx, "github", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting, _, err := f.svc.Create(ctx, other.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first browser never answers its lift.
+	stuck := make(chan struct{})
+	defer close(stuck)
+	hold := func() { <-stuck }
+	f.onLift.Store(&hold)
+
+	later := time.Now().Add(Lifetime + time.Second)
+	f.svc.now = func() time.Time { return later }
+	swept := make(chan struct{})
+	go func() { f.svc.sweep(ctx); close(swept) }()
+	select {
+	case <-swept:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the sweep is held by a browser that doesn't answer")
+	}
+	// Listing the open handoffs neither waits for the wedged browser nor
+	// fails for it: the wedged one is listed as it stands.
+	start := time.Now()
+	open, err := f.svc.Pending(ctx)
+	if err != nil || !slices.ContainsFunc(open, func(h Handoff) bool { return h.ID == wedged.ID }) || time.Since(start) > 2*time.Second {
+		t.Fatalf("Pending: %+v, %v after %s", open, err, time.Since(start))
+	}
+	// The other profile's handoff ends, on its own.
+	if got, err := f.settled(waiting.ID); err != nil || got.Status != Expired {
+		t.Fatalf("the other profile's handoff after the sweep: %s, %v", got.Status, err)
+	}
+	// The wedged one isn't told as ended while its browser isn't handed
+	// back: a read answers at once that it is still pending, and a wait
+	// answers that within its time.
+	start = time.Now()
+	got, err := f.svc.Get(ctx, wedged.ID)
+	if got.Status != Pending || err != nil {
+		t.Errorf("the wedged handoff: %s, %v; want it still pending", got.Status, err)
+	}
+	got, err = f.svc.Wait(ctx, wedged.ID, time.Second)
+	if got.Status != Pending || err != nil {
+		t.Errorf("waiting on the wedged handoff: %s, %v; want it still pending", got.Status, err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("reading the wedged handoff took %s", d)
+	}
+	if s, _ := f.m.Live("github"); s.State != sessions.Running {
+		t.Errorf("the other profile's browser: %s", s.State)
+	}
+	if _, done, err := f.m.AgentInput(ctx, other.ID, "tok"); err != nil {
+		t.Errorf("the other profile's agent = %v", err)
+	} else {
+		done()
+	}
+}
+
+// holdLifts makes the browser's lift wait until the returned function is
+// called (or the test ends): the hand-back is under way meanwhile.
+func holdLifts(t *testing.T, f *fixture) (letGo func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	var once sync.Once
+	letGo = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(letGo)
+	hold := func() { <-gate }
+	f.onLift.Store(&hold)
+	return letGo
+}
+
+// Nothing tells anyone a handoff has ended before its browser is handed
+// back: the end that asked waits for it (or, its request over, says it
+// is still handing back), and anyone else looking meanwhile sees it
+// pending, or, if their look would end it, also hears it is still
+// handing back; once handed back, it is final and agents can act
+// (PROJ-196).
+func TestHandoffIsFinalOnlyOnceHandedBack(t *testing.T) {
+	for _, how := range []string{"done", "expiry"} {
+		t.Run(how, func(t *testing.T) {
+			f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+			ctx := context.Background()
+			h, _ := f.open("")
+			if err := f.m.TakeControl(h.SessionID, "person"); err != nil { // a person helps
+				t.Fatal(err)
+			}
+			letGo := holdLifts(t, f)
+			want := Done
+			ended := make(chan error, 1)
+			if how == "done" {
+				go func() {
+					_, err := f.svc.Finish(ctx, h, Done, "")
+					ended <- err
+				}()
+			} else {
+				want = Expired
+				later := time.Now().Add(Lifetime + time.Second)
+				f.svc.now = func() time.Time { return later }
+				go func() {
+					// A read starts its end; the wait sees it over.
+					got, err := f.svc.Wait(ctx, h.ID, time.Minute)
+					if err == nil && !got.Status.Final() {
+						err = errors.New("still " + string(got.Status))
+					}
+					ended <- err
+				}()
+			}
+			for !f.svc.isEnding(h.ID) {
+				time.Sleep(time.Millisecond)
+			}
+			// A request that gives up: told it is still handing back.
+			short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			got, err := f.svc.Wait(short, h.ID, 0)
+			cancel()
+			if got.Status.Final() {
+				t.Errorf("told %s mid-hand-back", got.Status)
+			}
+			if err != nil {
+				t.Errorf("a look mid-hand-back = %v, want the handoff as it stands", err)
+			}
+			// An agent withdrawing it meanwhile joins the end under way, and
+			// its request, given up, hears that it is still handing back.
+			short, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+			got, err = f.svc.Withdraw(short, h, "")
+			cancel()
+			if got.Status.Final() || !errors.Is(err, ErrHandingBack) {
+				t.Errorf("a withdrawal mid-hand-back: %s, %v; want ErrHandingBack", got.Status, err)
+			}
+			if _, done, err := f.m.AgentInput(ctx, h.SessionID, "tok"); !errors.Is(err, sessions.ErrHumanDriving) {
+				if err == nil {
+					done()
+				}
+				t.Fatalf("agent input mid-hand-back = %v", err)
+			}
+			select {
+			case err := <-ended:
+				t.Fatalf("the end returned (%v) before the hand-back", err)
+			default:
+			}
+			letGo()
+			if err := <-ended; err != nil {
+				t.Fatal(err)
+			}
+			got, err = f.svc.Wait(ctx, h.ID, 0)
+			if err != nil || got.Status != want {
+				t.Fatalf("after the hand-back: %s, %v; want %s", got.Status, err, want)
+			}
+			if _, done, err := f.m.AgentInput(ctx, h.SessionID, "tok"); err != nil {
+				t.Fatalf("agent input once told %s = %v", got.Status, err)
+			} else {
+				done()
+			}
+		})
+	}
+}
+
+// A handoff page closed, then reloaded, gets control back, even while the
+// closed page's takeover is still being handed back (PROJ-196).
+func TestClosedThenReloadedHandoffPageGetsControlBack(t *testing.T) {
+	reloadDuringHandBack(t, 500*time.Millisecond)
+}
+
+// A hand-back that answers can take a few seconds (the lift's drain, the
+// settle, emptying both selections): a reload during a 4 s one still gets
+// control back, once it is over.
+func TestReloadDuringASlowHandBackGetsControlBack(t *testing.T) {
+	reloadDuringHandBack(t, 4*time.Second)
+}
+
+// reloadDuringHandBack closes a handoff's connected page, whose
+// hand-back's lift takes slowFor, and reloads it meanwhile.
+func reloadDuringHandBack(t *testing.T, slowFor time.Duration) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	_, token := f.open("")
+	phone := browser()
+	if p := f.do(phone, "POST", "/h/"+token+"/pin", url.Values{"pin": {"4821"}}, nil); p.code != http.StatusSeeOther {
+		t.Fatalf("right PIN: %d %s", p.code, p.body)
+	}
+	offer := func(sdp string) reply {
+		req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", strings.NewReader(sdp))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := phone.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return reply{code: resp.StatusCode, body: string(b)}
+	}
+	// The first page connects for real.
+	pc, err := pionwebrtc.NewPeerConnection(pionwebrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	if _, err := pc.AddTransceiverFromKind(pionwebrtc.RTPCodecTypeVideo, pionwebrtc.RTPTransceiverInit{Direction: pionwebrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.CreateDataChannel("input", nil); err != nil {
+		t.Fatal(err)
+	}
+	connected := make(chan struct{})
+	var once sync.Once
+	pc.OnConnectionStateChange(func(s pionwebrtc.PeerConnectionState) {
+		if s == pionwebrtc.PeerConnectionStateConnected {
+			once.Do(func() { close(connected) })
+		}
+	})
+	o, _ := pc.CreateOffer(nil)
+	gathered := pionwebrtc.GatheringCompletePromise(pc)
+	_ = pc.SetLocalDescription(o)
+	<-gathered
+	body, _ := json.Marshal(map[string]string{"sdp": pc.LocalDescription().SDP})
+	r := offer(string(body))
+	var answer struct{ SDP string }
+	if r.code != http.StatusOK || json.Unmarshal([]byte(r.body), &answer) != nil {
+		t.Fatalf("first offer: %d %s", r.code, r.body)
+	}
+	if err := pc.SetRemoteDescription(pionwebrtc.SessionDescription{Type: pionwebrtc.SDPTypeAnswer, SDP: answer.SDP}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-connected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first page never connected")
+	}
+	// Its hand-back will be slow; the page closes, and the browser sees
+	// it go.
+	release := make(chan struct{})
+	var lifted sync.Once
+	slow := func() {
+		lifted.Do(func() { close(release) })
+		time.Sleep(slowFor)
+	}
+	f.onLift.Store(&slow)
+	_ = pc.Close()
+	select {
+	case <-release:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the closed page's takeover was never handed back")
+	}
+	// The reloaded page, while that hand-back is under way.
+	if r := offer(pionOffer(t)); r.code != http.StatusOK || !strings.Contains(r.body, `"control":true`) {
+		t.Fatalf("the reloaded page's offer: %d %s", r.code, r.body)
+	}
+}
+
+// A handoff is never stored open without the help epoch it opened: not
+// even while the browser is still going to Needs help (waiting for the
+// agent's call under way), so a restart then always finds it (PROJ-196).
+func TestOpenHandoffAlwaysHasItsEpoch(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	s := f.running()
+	lease, err := f.m.PageLease(ctx, s.ID, "tok") // an agent's call under way
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan Handoff, 1)
+	go func() {
+		h, _, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "Enter the 2FA code", "")
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- h
+	}()
+	time.Sleep(100 * time.Millisecond) // it waits for the call to end
+	var zero int
+	if err := f.svc.db.QueryRow(`SELECT count(*) FROM handoffs WHERE status = 'pending' AND help_epoch = 0`).Scan(&zero); err != nil {
+		t.Fatal(err)
+	}
+	if zero != 0 {
+		t.Errorf("%d open handoff stored without its help epoch", zero)
+	}
+	lease.Release()
+	h := <-opened
+	epoch, _ := f.m.HelpEpoch(s.ID)
+	var stored uint64
+	if err := f.svc.db.QueryRow(`SELECT help_epoch FROM handoffs WHERE id = ?`, h.ID).Scan(&stored); err != nil || stored == 0 || stored != epoch {
+		t.Fatalf("stored help epoch %d, %v; the browser's %d", stored, err, epoch)
+	}
+}
+
+// A handoff whose stored help epoch isn't its browser's (stored by an
+// older BrowserPier) still ends the help its browser waits for, logged,
+// rather than leave its agent paused for good (PROJ-196).
+func TestHandoffEndRepairsAMismatchedEpoch(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	h, _ := f.open("")
+	if _, err := f.svc.db.Exec(`UPDATE handoffs SET help_epoch = 99 WHERE id = ?`, h.ID); err != nil {
+		t.Fatal(err)
+	}
+	h, err := f.svc.Get(ctx, h.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Finish(ctx, h, Done, ""); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := f.m.Live("google"); s.State != sessions.Running {
+		t.Fatalf("after the handoff: %s", s.State)
+	}
+}
+
+// Two ends of one handoff at once (the person's Done, the agent's
+// withdrawal) run one hand-back: the second joins the first and gets its
+// outcome, neither returns before the browser is handed back, and the
+// loser never undoes the winner's end (PROJ-196).
+func TestConcurrentEndsOfOneHandoff(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	h, _ := f.open("")
+	if err := f.m.TakeControl(h.SessionID, "person"); err != nil {
+		t.Fatal(err)
+	}
+	var lifts atomic.Int32
+	gate := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(letGo)
+	hold := func() { lifts.Add(1); <-gate }
+	f.onLift.Store(&hold)
+	type outcome struct {
+		h   Handoff
+		err error
+	}
+	results := make(chan outcome, 2)
+	go func() {
+		got, err := f.svc.Finish(ctx, h, Done, "")
+		results <- outcome{got, err}
+	}()
+	go func() {
+		got, err := f.svc.Withdraw(ctx, h, "")
+		results <- outcome{got, err}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case r := <-results:
+		t.Fatalf("an end returned (%s, %v) before the hand-back", r.h.Status, r.err)
+	default:
+	}
+	if n := lifts.Load(); n != 1 {
+		t.Errorf("%d hand-backs began, want 1", n)
+	}
+	letGo()
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil || a.h.Status != b.h.Status || !a.h.Status.Final() {
+		t.Fatalf("the two ends: %s, %v and %s, %v; want one final status", a.h.Status, a.err, b.h.Status, b.err)
+	}
+	got, err := f.svc.Get(ctx, h.ID)
+	if err != nil || got.Status != a.h.Status {
+		t.Fatalf("stored: %s, %v; told %s", got.Status, err, a.h.Status)
+	}
+	if s, _ := f.m.Live("google"); s.State != sessions.Running || s.HumanControl {
+		t.Errorf("after: %s, person in control %v", s.State, s.HumanControl)
+	}
+}
+
+// A handoff's end whose help has already ended never ends a newer help:
+// a later handoff's, opened meanwhile, before that one's row was stored
+// (PROJ-196).
+func TestOldHandoffEndLeavesANewerHelp(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	old, _ := f.open("")
+	// Its help ends (as by an end cut short), and a later handoff opens
+	// help, its row not stored yet.
+	if _, err := f.m.EndHandoff(old.SessionID, old.helpEpoch); err != nil {
+		t.Fatal(err)
+	}
+	newer, err := f.m.OpenHelp(old.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Finish(ctx, old, Done, ""); err != nil {
+		t.Fatal(err)
+	}
+	if epoch, waiting := f.m.HelpEpoch(old.SessionID); !waiting || epoch != newer {
+		t.Fatalf("the newer help: waiting %v, epoch %d; want %d", waiting, epoch, newer)
+	}
+}
+
+// settled reads handoff id as an agent waiting on it would: once an end
+// a read started, or one under way, is over (a few seconds at most with
+// a browser that answers).
+func (f *fixture) settled(id string) (Handoff, error) {
+	return f.svc.Wait(context.Background(), id, 5*time.Second)
+}
+
+// Close waits for the ends under way, the sweep and the waits, even an
+// end whose browser doesn't answer its hand-back: it stops waiting and
+// leaves the handoff pending, a wait under way answers ErrClosing, and
+// nothing of the service touches the database once Close has returned
+// (the database closes right after, at shutdown).
+func TestCloseWaitsForEndsAndTheSweep(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	var mu sync.Mutex
+	var logged strings.Builder
+	f.svc.log = slog.New(slog.NewTextHandler(writerFunc(func(b []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logged.Write(b)
+	}), nil))
+	h, _ := f.open("")
+	if err := f.m.TakeControl(h.SessionID, sessions.AdminHolder); err != nil { // someone in the live view
+		t.Fatal(err)
+	}
+	stuck := make(chan struct{})
+	hold := func() { <-stuck }
+	f.onLift.Store(&hold)
+	later := time.Now().Add(Lifetime + time.Second)
+	f.svc.now = func() time.Time { return later }
+	swept := make(chan struct{})
+	go func() { f.svc.Sweep(context.Background(), 10*time.Millisecond); close(swept) }()
+	for deadline := time.Now().Add(5 * time.Second); !f.svc.isEnding(h.ID); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sweep never started the end")
+		}
+	}
+	// An agent long-polls it meanwhile.
+	waited := make(chan error, 1)
+	go func() {
+		_, err := f.svc.Wait(context.Background(), h.ID, time.Minute)
+		waited <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() { f.svc.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close is held by a browser that doesn't answer")
+	}
+	select {
+	case <-swept:
+	default:
+		t.Fatal("the sweep outlived Close")
+	}
+	select {
+	case err := <-waited:
+		if !errors.Is(err, ErrClosing) {
+			t.Fatalf("the wait under way = %v, want ErrClosing", err)
+		}
+	default:
+		t.Fatal("the wait outlived Close")
+	}
+	// Its browser wasn't handed back in this process: nothing is saved,
+	// so no agent hears it is over; the next start ends it.
+	var status Status
+	if err := f.svc.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, h.ID).Scan(&status); err != nil || status != Pending {
+		t.Fatalf("after Close: %s, %v; want it left pending", status, err)
+	}
+	if _, err := f.svc.Wait(context.Background(), h.ID, time.Second); !errors.Is(err, ErrClosing) {
+		t.Fatalf("a wait after Close = %v, want ErrClosing", err)
+	}
+	// Shutdown goes on: the database closes, then the browser answers.
+	_ = f.svc.db.Close()
+	close(stuck)
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Contains(logged.String(), "closed") {
+		t.Fatalf("the service used the database after Close: %s", logged.String())
+	}
+}
+
+// writerFunc is an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (w writerFunc) Write(b []byte) (int, error) { return w(b) }
+
+// While a handoff's browser is being handed back (its end under way, or
+// its time up), its page says "Handing back…" and offers nothing: no live
+// view, no Done, no PIN form, no timer that reloads it, and a PIN sent
+// then isn't counted. It asks the status, which answers anyone that it is
+// ending, until the end is over (handoff.js).
+func TestHandoffPageWhileHandingBack(t *testing.T) {
+	ending := func(t *testing.T, p reply, what string) {
+		t.Helper()
+		for _, want := range []string{"Handing back…", `data-ending="/h/`} {
+			if !strings.Contains(p.body, want) {
+				t.Fatalf("%s: no %q in %.300s", what, want, p.body)
+			}
+		}
+		for _, not := range []string{"data-expires", "data-offer", `name="pin"`, "Done, hand back", `id="timer"`, "live.js"} {
+			if strings.Contains(p.body, not) {
+				t.Fatalf("%s offers %q while handing back", what, not)
+			}
+		}
+	}
+	status := func(t *testing.T, f *fixture, c *http.Client, token string) {
+		t.Helper()
+		p := f.do(c, "GET", "/h/"+token+"/status", nil, nil)
+		if p.code != http.StatusOK || !strings.Contains(p.body, `"ending":true`) || !strings.Contains(p.body, `"handoff":"pending"`) {
+			t.Fatalf("status while handing back: %d %s", p.code, p.body)
+		}
+	}
+	wedge := func(f *fixture) {
+		stuck := make(chan struct{})
+		hold := func() { <-stuck }
+		f.onLift.Store(&hold)
+		f.t.Cleanup(func() { close(stuck) })
+	}
+
+	t.Run("done on a browser that doesn't answer", func(t *testing.T) {
+		f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+		f.svc.SetHandBackWait(300 * time.Millisecond)
+		h, token := f.open("")
+		phone := browser()
+		f.openLink(phone, token)
+		if err := f.m.TakeControl(h.SessionID, sessions.HandoffHolder(h.ID)); err != nil {
+			t.Fatal(err)
+		}
+		wedge(f)
+		p := f.do(phone, "POST", "/h/"+token+"/finish", url.Values{"status": {"done"}}, nil)
+		if p.code != http.StatusServiceUnavailable {
+			t.Fatalf("Done on a wedged browser: %d", p.code)
+		}
+		ending(t, p, "Done's answer")
+		ending(t, f.do(phone, "GET", "/h/"+token, nil, nil), "the reloaded page")
+		status(t, f, phone, token)
+		status(t, f, browser(), token) // another browser, waiting for the end too
+	})
+
+	t.Run("expired, unopened, with a PIN", func(t *testing.T) {
+		f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+		h, token := f.open("")
+		if err := f.m.TakeControl(h.SessionID, sessions.AdminHolder); err != nil { // someone in the live view
+			t.Fatal(err)
+		}
+		wedge(f)
+		later := time.Now().Add(Lifetime + time.Second)
+		f.svc.now = func() time.Time { return later }
+		phone := browser()
+		p := f.do(phone, "GET", "/h/"+token, nil, nil)
+		if p.code != http.StatusOK {
+			t.Fatalf("the page: %d", p.code)
+		}
+		ending(t, p, "the page")
+		ending(t, f.do(phone, "POST", "/h/"+token+"/pin", url.Values{"pin": {"0000"}}, nil), "a PIN sent")
+		var failures int
+		if err := f.svc.db.QueryRow(`SELECT pin_failures FROM handoffs WHERE id = ?`, h.ID).Scan(&failures); err != nil || failures != 0 {
+			t.Fatalf("a PIN sent while handing back counted: %d, %v", failures, err)
+		}
+		status(t, f, phone, token)
+	})
+
+	t.Run("a withdrawal under way, unopened", func(t *testing.T) {
+		f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+		f.svc.SetHandBackWait(200 * time.Millisecond)
+		h, token := f.open("")
+		if err := f.m.TakeControl(h.SessionID, sessions.AdminHolder); err != nil {
+			t.Fatal(err)
+		}
+		wedge(f)
+		if _, err := f.svc.Withdraw(context.Background(), h, ""); !errors.Is(err, ErrHandingBack) {
+			t.Fatalf("withdrawing: %v", err)
+		}
+		// Opening the one-tap link now unlocks nothing: it is handing back.
+		ending(t, f.do(browser(), "GET", "/h/"+token, nil, nil), "the link opened")
+	})
+}
+
+// TestHandoffClosesAndReceivesNoNextSessionVideoWhenBrowserStops (#269):
+// stopping the handoff's browser cancels the handoff at once (without
+// waiting for the sweep), tells the connected handoff viewer the browser
+// stopped, closes its connection, and never sends frames from a new
+// session started on the same profile.
+func TestHandoffClosesAndReceivesNoNextSessionVideoWhenBrowserStops(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	f.streamTag.Store(0xAA)
+	ctx := context.Background()
+	h, token := f.open("")
+
+	phone := browser()
+	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusSeeOther {
+		t.Fatalf("unlock: %d %s", r.code, r.body)
+	}
+
+	pc, err := pionwebrtc.NewPeerConnection(pionwebrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	if _, err := pc.AddTransceiverFromKind(pionwebrtc.RTPCodecTypeVideo, pionwebrtc.RTPTransceiverInit{Direction: pionwebrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	dc, err := pc.CreateDataChannel(webrtc.InputLabel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, closed, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var openOnce, closeOnce, stopOnce sync.Once
+	dc.OnOpen(func() { openOnce.Do(func() { close(opened) }) })
+	dc.OnMessage(func(msg pionwebrtc.DataChannelMessage) {
+		var m struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(msg.Data, &m) == nil && m.Type == "stopped" {
+			stopOnce.Do(func() { close(stopped) })
+		}
+	})
+	pc.OnConnectionStateChange(func(s pionwebrtc.PeerConnectionState) {
+		if s == pionwebrtc.PeerConnectionStateClosed || s == pionwebrtc.PeerConnectionStateFailed || s == pionwebrtc.PeerConnectionStateDisconnected {
+			closeOnce.Do(func() { close(closed) })
+		}
+	})
+	var sawMu sync.Mutex
+	saw := map[byte]int{}
+	pc.OnTrack(func(tr *pionwebrtc.TrackRemote, _ *pionwebrtc.RTPReceiver) {
+		for {
+			pkt, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			for _, tag := range []byte{0xAA, 0xBB} {
+				if bytes.Contains(pkt.Payload, bytes.Repeat([]byte{tag}, 32)) {
+					sawMu.Lock()
+					saw[tag]++
+					sawMu.Unlock()
+				}
+			}
+		}
+	})
+	hasTag := func(tag byte) bool {
+		sawMu.Lock()
+		defer sawMu.Unlock()
+		return saw[tag] > 0
+	}
+
+	off, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := pionwebrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(off); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	offerBody, _ := json.Marshal(map[string]string{"sdp": pc.LocalDescription().SDP})
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", bytes.NewReader(offerBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := phone.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("handoff offer: %d %s", resp.StatusCode, raw)
+	}
+	var ans struct {
+		SDP string `json:"sdp"`
+	}
+	if err := json.Unmarshal(raw, &ans); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetRemoteDescription(pionwebrtc.SessionDescription{Type: pionwebrtc.SDPTypeAnswer, SDP: ans.SDP}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handoff data channel never opened")
+	}
+	for deadline := time.Now().Add(10 * time.Second); !hasTag(0xAA); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("handoff viewer never received session 1's video")
+		}
+	}
+
+	// Start a waiter to prove Wait wakes immediately without calling sweep.
+	waited := make(chan Handoff, 1)
+	go func() {
+		got, _ := f.svc.Wait(ctx, h.ID, time.Minute)
+		waited <- got
+	}()
+	for listening := false; !listening; time.Sleep(10 * time.Millisecond) {
+		f.svc.mu.Lock()
+		listening = len(f.svc.waiters[h.ID]) > 0
+		f.svc.mu.Unlock()
+	}
+
+	// Stop session 1 and immediately start session 2 on the same profile.
+	// Never call f.svc.sweep.
+	if _, err := f.m.Stop(ctx, h.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	f.streamTag.Store(0xBB)
+	s2, _, err := f.m.Start(ctx, "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.ID == h.SessionID {
+		t.Fatal("restarted session reused ID")
+	}
+
+	select {
+	case got := <-waited:
+		if got.Status != Cancelled {
+			t.Fatalf("waiter got %s, want cancelled", got.Status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handoff did not cancel when its session ended (without sweep)")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handoff viewer was not told the browser stopped")
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handoff viewer connection did not close")
+	}
+
+	// Wait past the old 1 s pump retry interval to ensure zero session 2 frames leak.
+	time.Sleep(1200 * time.Millisecond)
+	if hasTag(0xBB) {
+		t.Fatal("handoff viewer received frames from session 2")
+	}
+
+	// Reloading, re-offering, or polling status on the dead handoff link
+	// never leaks the restarted session's state or control.
+	if err := f.m.TakeControl(s2.ID, sessions.AdminHolder); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(phone, "GET", "/h/"+token+"/status", nil, nil); r.code != http.StatusOK {
+		t.Fatalf("GET cancelled handoff status: %d %s", r.code, r.body)
+	} else {
+		var st struct {
+			Handoff      Status `json:"handoff"`
+			State        string `json:"state"`
+			HumanControl bool   `json:"human_control"`
+		}
+		if err := json.Unmarshal([]byte(r.body), &st); err != nil {
+			t.Fatalf("decode status: %v (%s)", err, r.body)
+		}
+		if st.Handoff != Cancelled || st.State != string(sessions.Stopped) || st.HumanControl {
+			t.Fatalf("cancelled handoff status leaked session 2: %+v", st)
+		}
+	}
+	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusGone {
+		t.Fatalf("GET cancelled handoff: %d", r.code)
+	}
+	req2, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", bytes.NewReader(offerBody))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := phone.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("offer on cancelled handoff: %d, want 403", resp2.StatusCode)
+	}
+}
+
+// TestHandoffWebReturns503WhenHolderCheckHitsShutdown (#278): when a
+// request context is cancelled with ErrClosing during shutdown, handoff
+// web endpoints answer 503 instead of 403 ("open on another device") or
+// 500.
+func TestHandoffWebReturns503WhenHolderCheckHitsShutdown(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	h, token := f.open("")
+	phone := browser()
+	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusSeeOther {
+		t.Fatalf("unlock: %d %s", r.code, r.body)
+	}
+	u, _ := url.Parse(f.srv.URL + "/h/" + token)
+	var cookie *http.Cookie
+	for _, c := range phone.Jar.Cookies(u) {
+		if c.Name == browserCookie {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("missing browser cookie")
+	}
+
+	// Build a Web handler directly so we can pass a request whose context
+	// is already cancelled with ErrClosing.
+	log := slog.New(slog.DiscardHandler)
+	web := auth.NewWeb(f.admin, nil, log, auth.WebOptions{CookieSecure: "auto"})
+	hw := NewWeb(f.svc, web, nil, f.m, log)
+	mux := http.NewServeMux()
+	hw.Register(mux)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrClosing)
+
+	// checkHolder itself returns 503 instead of false/403.
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/h/"+token, nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	isHolder, ok := hw.checkHolder(rec, req, h)
+	if isHolder || ok || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("checkHolder at shutdown = (%v, %v) code=%d, want (false, false) 503", isHolder, ok, rec.Code)
+	}
+
+	// Every handoff route answers 503, never 403 or 500.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/h/" + token},
+		{http.MethodPost, "/h/" + token + "/pin"},
+		{http.MethodPost, "/h/" + token + "/finish"},
+		{http.MethodGet, "/h/" + token + "/status"},
+		{http.MethodGet, "/h/" + token + "/ice"},
+		{http.MethodPost, "/h/" + token + "/offer"},
+		{http.MethodGet, "/h/" + token + "/chooser"},
+	} {
+		r := httptest.NewRequestWithContext(ctx, tc.method, tc.path, nil)
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s at shutdown = %d %s, want 503", tc.method, tc.path, w.Code, w.Body)
+		}
+	}
+
+	// PolicySignIn: an unopened sign-in link at shutdown returns 503 rather
+	// than redirecting to /login when SignedIn sees the cancelled context.
+	fSignIn := newFixture(t, profiles.PolicySignIn, auth.WebOptions{})
+	_, signInToken := fSignIn.open("")
+	webSignIn := auth.NewWeb(fSignIn.admin, nil, log, auth.WebOptions{CookieSecure: "auto"})
+	hwSignIn := NewWeb(fSignIn.svc, webSignIn, nil, fSignIn.m, log)
+	muxSignIn := http.NewServeMux()
+	hwSignIn.Register(muxSignIn)
+	// Bypass load's DB check by passing a fresh context for load vs shutdown
+	// is covered by load itself returning 503; also verify SignedIn's guard
+	// directly with a live service and cancelled request context.
+	rSignIn := httptest.NewRequestWithContext(ctx, http.MethodGet, "/h/"+signInToken, nil)
+	rSignIn.RemoteAddr = "127.0.0.1:1234"
+	wSignIn := httptest.NewRecorder()
+	muxSignIn.ServeHTTP(wSignIn, rSignIn)
+	if wSignIn.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET /h/%s (PolicySignIn) at shutdown = %d %s, want 503", signInToken, wSignIn.Code, wSignIn.Body)
+	}
+
+	// enterPIN: on the 5th wrong PIN when the service is closing, PINWrong
+	// returns ErrClosing and enterPIN answers 503 instead of 500.
+	fPIN := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	hPIN, pinToken := fPIN.open("")
+	for range MaxPINFailures - 1 {
+		if _, err := fPIN.svc.PINWrong(context.Background(), hPIN); err != nil {
+			t.Fatalf("seed wrong PIN: %v", err)
+		}
+	}
+	fPIN.svc.Close()
+	webPIN := auth.NewWeb(fPIN.admin, nil, log, auth.WebOptions{CookieSecure: "auto"})
+	hwPIN := NewWeb(fPIN.svc, webPIN, nil, fPIN.m, log)
+	muxPIN := http.NewServeMux()
+	hwPIN.Register(muxPIN)
+	form := url.Values{"pin": {"000000"}}.Encode()
+	rPIN := httptest.NewRequest(http.MethodPost, "/h/"+pinToken+"/pin", strings.NewReader(form))
+	rPIN.RemoteAddr = "127.0.0.1:1234"
+	rPIN.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wPIN := httptest.NewRecorder()
+	muxPIN.ServeHTTP(wPIN, rPIN)
+	if wPIN.Code != http.StatusServiceUnavailable {
+		t.Errorf("POST /h/%s/pin (5th wrong PIN while closing) = %d %s, want 503", pinToken, wPIN.Code, wPIN.Body)
 	}
 }

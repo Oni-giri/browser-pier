@@ -292,7 +292,7 @@ func TestClipboardPaste(t *testing.T) {
 	if rec := serveVisual(failing, http.MethodPost, "/input/paste", `{"text":"x"}`); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("a failing Ctrl+V: %d", rec.Code)
 	}
-	if len(*fcalls) != 2 || strings.Join((*fcalls)[1].args, " ") != "keyup ctrl+v" {
+	if len(*fcalls) != 3 || strings.Join((*fcalls)[1].args, " ") != "keyup ctrl+v" || strings.Join((*fcalls)[2].args, " ") != "keyup ctrl+v" {
 		t.Errorf("after a failing Ctrl+V ran %v", *fcalls)
 	}
 	if rec := serveVisual(v, http.MethodPost, "/input/paste", `{"text":"`+strings.Repeat("a", maxClipboardSet+1)+`"}`); rec.Code != http.StatusBadRequest {

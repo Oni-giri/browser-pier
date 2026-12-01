@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/docker"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
@@ -26,17 +28,53 @@ import (
 // arrive at a WebRTC viewer as H.264.
 func TestRealBrowserReachesAViewer(t *testing.T) {
 	m, name := startBrowser(t)
-	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.Layout().ControlSocket, slog.New(slog.DiscardHandler))
+	s, _ := m.Live(name)
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.LiveStream, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = relay.Close() }()
-	n := watch(t, relay, name, pion.Configuration{})
+	n := watch(t, relay, s.ID, pion.Configuration{})
 	// 30 fps for 3 s is far more than this, even for a static page.
 	if n < 30 {
 		t.Fatalf("only %d RTP packets in 3 s", n)
 	}
 	t.Logf("%d RTP packets in 3 s", n)
+}
+
+// TestWatchingWhileRecording: the live view gets its frames as before
+// while the same browser is recorded, two pipelines at once (PROJ-23).
+func TestWatchingWhileRecording(t *testing.T) {
+	m, name := startBrowserWith(t, true)
+	s, _ := m.Live(name)
+	_, release, err := m.Attach(context.Background(), s.ID, "tok", "claude") // an agent at work: recording
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !m.Recording(s.ID) {
+		t.Fatal("not recording while the agent is connected")
+	}
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.LiveStream, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relay.Close() }()
+	if n := watch(t, relay, s.ID, pion.Configuration{}); n < 30 {
+		t.Fatalf("only %d RTP packets in 3 s while recording", n)
+	} else {
+		t.Logf("%d RTP packets in 3 s while recording", n)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if out, _ := exec.Command("docker", "exec", "browserpier-"+name, "sh", "-c", "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '").Output(); strings.Contains(string(out), "mp4mux") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no recording pipeline ran beside the live one")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // startBrowser starts a real browser for a new profile, stopped when the
@@ -46,8 +84,16 @@ func startBrowser(t *testing.T) (*sessions.Manager, string) {
 	return startBrowserIn(t, "", nil)
 }
 
+// startBrowserWith is startBrowser, with the profile's Record sessions
+// setting and a real recorder when record is set.
+func startBrowserWith(t *testing.T, record bool) (*sessions.Manager, string) {
+	t.Helper()
+	return startBrowserIn(t, "", func(p *profiles.Profile) { p.Record = record })
+}
+
 // startBrowserIn is startBrowser in mode ("" for the profile's default),
-// with the profile changed by change first, if set.
+// with the profile changed by change first, if set, and a real recorder
+// if the change turns its Record sessions setting on (PROJ-23).
 func startBrowserIn(t *testing.T, mode profiles.Mode, change func(*profiles.Profile)) (*sessions.Manager, string) {
 	t.Helper()
 	image := os.Getenv("BROWSERPIER_TEST_IMAGE")
@@ -55,7 +101,7 @@ func startBrowserIn(t *testing.T, mode profiles.Mode, change func(*profiles.Prof
 		t.Skip("BROWSERPIER_TEST_IMAGE not set; run `make test-docker`")
 	}
 	ctx := context.Background()
-	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
+	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), User: docker.User(os.Getuid(), os.Getgid()), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +128,12 @@ func startBrowserIn(t *testing.T, mode profiles.Mode, change func(*profiles.Prof
 	p.Width, p.Height = 1280, 800
 	if change != nil {
 		change(&p)
+	}
+	if p.Record {
+		store := recording.NewStore(filepath.Join(dir, "recordings"), slog.New(slog.DiscardHandler))
+		rec := recording.NewRecorder(store, m.RecordStream, slog.New(slog.DiscardHandler))
+		t.Cleanup(rec.Close)
+		m.SetRecorder(rec, store)
 	}
 	if _, err := m.Profiles().Create(ctx, p); err != nil {
 		t.Fatal(err)
@@ -134,7 +186,7 @@ func watch(t *testing.T, relay *Relay, name string, cfg pion.Configuration) int 
 	}
 	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	v, answer, err := relay.Connect(cctx, name, viewer.LocalDescription().SDP, func([]byte, func(string)) {})
+	v, answer, err := relay.Connect(cctx, name, viewer.LocalDescription().SDP, Input{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,25 +17,46 @@ import (
 
 // Clean removes what a person reading the page wouldn't see but a model
 // would: invisible characters (zero-width and format characters, bidi
-// controls, Unicode tags). It also defuses HTML comments, writing "<!--"
-// as "<\!--": the text it fences is page text, file names, logs and
-// errors, never HTML, so a "<!--" in it is text a person sees, and
-// dropping it would hide the rest (PROJ-95). Defused, a "<!--" can't
-// hide text from a person reading a transcript that renders HTML or
-// Markdown either. That holds for "<!--" only: other markup a renderer
-// may hide, such as "<!x …>", "<?…?>" and "<![CDATA[…]]>", is left as it
-// is, a follow-up tracked in PROJ-129. A caller that ever fences raw HTML
-// must drop its comments itself, by parsing it.
+// controls, Unicode tags). It also defuses markup openers an HTML or
+// CommonMark renderer may hide (DefuseMarkup: "<!", "<?", "</" written
+// as "<\!", "<\?", "<\/"): the text it fences is page text, file names,
+// logs and errors, never HTML, so constructs such as "<!--", "<!x …>",
+// "<?…?>", "<![CDATA[…]]>" and "</…>" in it are text a person sees, and
+// dropping them would hide the rest (PROJ-95, #196). Defused, they stay
+// readable and can't hide text from a person reading a rendered
+// transcript. A caller that ever fences raw HTML must drop its comments
+// itself, by parsing it.
 func Clean(s string) string {
-	s = strings.Map(func(r rune) rune {
+	// Defuse after invisible characters are gone, so "<\u200b!--",
+	// "<\u200b!x>", "<\u200b?…?>" or "<\u200b/…>" can't re-form markup.
+	return DefuseMarkup(StripInvisible(s))
+}
+
+// StripInvisible removes invisible Unicode (zero-width and format
+// characters, bidi controls, Unicode tags) while keeping '\n' and '\t'.
+// Callers that quote text before passing it to Wrap use this so markup
+// defusing happens once, after quoting, instead of being double-escaped.
+func StripInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
 		if invisible(r) {
 			return -1
 		}
 		return r
 	}, s)
-	// After the invisible characters are gone, so "<!\u200b--" can't
-	// become a comment again.
-	return strings.ReplaceAll(s, "<!--", `<\!--`)
+}
+
+var hiddenMarkup = strings.NewReplacer(
+	"<!", `<\!`,
+	"<?", `<\?`,
+	"</", `<\/`,
+)
+
+// DefuseMarkup rewrites markup openers that an HTML or CommonMark
+// renderer may hide ("<!", "<?", "</") as "<\!", "<\?", "<\/". It is
+// idempotent and leaves autolinks ("<https://…>"), "<hidden>" and
+// comparisons ("a < b") untouched.
+func DefuseMarkup(s string) string {
+	return hiddenMarkup.Replace(s)
 }
 
 func invisible(r rune) bool {
@@ -183,3 +204,23 @@ func words(s string) string {
 var secretName = regexp.MustCompile(`password|passwd|passphrase|passcode|` +
 	` (pass|pwd|pw|pin|otp|totp|mfa|2 fa|cvv|cvc|csc|secret|token) |` + // as words() splits them
 	`one ?time|verification ?code|security ?code|sms ?code|auth(entication)? ?code|confirmation ?code`)
+
+// lineLike matches the start of a line BrowserPier writes in a snapshot
+// (a ref and a role, a container, a tier heading, the URL and title, the
+// marker of what was left out), so page text can't pass for one.
+var lineLike = regexp.MustCompile(`^(v[a-z][a-z0-9]n[0-9]|[a-z][a-z0-9]e[0-9]|\[|-- |URL:|Title:|…\(|text: )`)
+
+// TextLine is a line of page text in a snapshot, cleaned (Clean), and
+// prefixed with "text: " when it starts like a line BrowserPier writes
+// itself: a page whose text reads `vk3n7 button "Cancel" @10,10` can't
+// make it look like a control. It judges the text as Wrap will print it,
+// so an invisible character in front can't hide a look-alike from it, and
+// spaces in front don't either. Callers that cut the line to fit cut what
+// it returns, so the prefix stays.
+func TextLine(s string) string {
+	s = Clean(s)
+	if lineLike.MatchString(strings.TrimLeftFunc(s, unicode.IsSpace)) {
+		return "text: " + s
+	}
+	return s
+}

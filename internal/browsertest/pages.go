@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +27,10 @@ type PageSite struct {
 	events  []string
 	logins  []string // user:password of each login posted
 	uploads []Upload // each file posted to /upload
+
+	stopLoop    atomic.Bool
+	loopStopped chan struct{} // closed once a stopped /loop page reports it loaded
+	stopOnce    sync.Once
 }
 
 // Upload is a file a page's form posted to /upload (PROJ-117).
@@ -66,8 +71,31 @@ func (s *PageSite) Logins() []string {
 	return append([]string(nil), s.logins...)
 }
 
-// report is a script that tells the site about an event.
-const report = `<script>function report(e) { fetch('/event?e=' + encodeURIComponent(e)); }</script>`
+// StopLoop turns /loop into a static page and waits for the browser's
+// active /loop page to commit that replacement and fire its load event,
+// so no scheduled location.replace remains to race a subsequent navigation.
+func (s *PageSite) StopLoop(t *testing.T) {
+	t.Helper()
+	if err := s.stopLoopWait(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s *PageSite) stopLoopWait(timeout time.Duration) error {
+	s.stopLoop.Store(true)
+	select {
+	case <-s.loopStopped:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("timed out waiting for /loop to stop")
+	}
+}
+
+// report is a script that tells the site about an event. Each report
+// waits for the one before it, so the site records events in the order the
+// page saw them (input then change, say), not in whichever order separate
+// requests happen to arrive.
+const report = `<script>let reported = Promise.resolve(); function report(e) { reported = reported.then(() => fetch('/event?e=' + encodeURIComponent(e))).then(() => {}, () => {}); }</script>`
 
 var pageSitePages = map[string]string{ //nolint:gosec // test pages, not credentials
 	// A login form with no <form>-level tricks: email, password, a button.
@@ -79,6 +107,12 @@ var pageSitePages = map[string]string{ //nolint:gosec // test pages, not credent
 <label><input type="checkbox" name="remember"> Remember me</label>
 <button>Sign in</button>
 </form></main>`,
+	// A button that fills the window and counts its clicks (PROJ-156: a
+	// repeated call clicks once), in either mode: an agent finds it by
+	// its name, or clicks anywhere on the screen.
+	"/counter": `<!doctype html><title>Counter</title>` + report + `
+<body style="margin:0"><button onclick="n++; this.textContent = 'Add one (' + n + ')'; report('counted')" style="position:fixed;inset:0;width:100%;height:100%;font-size:40px">Add one</button>
+<script>let n = 0; report('counter loaded')</script></body>`,
 	// A long form: its last fields are far below the fold.
 	"/long-form": `<!doctype html><title>Long form</title><main><h1>Application</h1><form>` + longForm() + `<button type="button" onclick="this.textContent='Sent'">Send application</button></form></main>`,
 	// A nav of 200 links and a cookie banner before a small form.
@@ -163,6 +197,9 @@ var pageSitePages = map[string]string{ //nolint:gosec // test pages, not credent
 <span id="lbl" style="display:none">LABELLEDBY-HIDDEN-NAME</span>
 <button aria-labelledby="lbl">x</button>
 <button aria-label="ARIA-LABEL-NAME">y</button>`,
+	// PROJ-158: a page whose title is what is typed into it.
+	"/title-echo": `<!doctype html><title>Title echo</title>
+<label for="t">Title</label> <input id="t" autofocus oninput="document.title = this.value || 'Title echo'">`,
 	// A password field the page filled in itself.
 	// PROJ-125: a sign-in that sends its password in the URL (a GET
 	// form), to /echo, which shows it in the title and the page.
@@ -254,7 +291,6 @@ document.getElementById('video').src = '/consent-frame';</script>`,
 	"/hop1":     `<!doctype html><title>Checking your session</title><p>One moment.</p><script>setTimeout(() => location.replace('/hop2'), 200)</script>`,
 	"/hop2":     `<!doctype html><title>Signing you in</title><p>Almost there.</p><script>setTimeout(() => location.replace('/landed'), 200)</script>`,
 	"/landed":   `<!doctype html><title>Landed</title><h1>Welcome back</h1><p>LANDED-PAGE</p>`,
-	"/loop":     `<!doctype html><title>Loop</title><p>Redirecting.</p><script>setTimeout(() => location.replace('/loop?n=' + (Number(new URLSearchParams(location.search).get('n')) + 1)), 100)</script>`,
 	"/hop-fail": `<!doctype html><title>Checking your session</title><script>setTimeout(() => location.replace('http://169.254.169.254/sso'), 200)</script>`,
 	"/sections": `<!doctype html><title>Sections</title><h1>Contents</h1><a href="#section">To the section</a><div style="height:3000px"></div><h2 id="section">The section</h2><p>SECTION-TEXT</p>`,
 	// A form that posts files (PROJ-117): a plain file input, a multiple
@@ -276,6 +312,32 @@ document.getElementById('video').src = '/consent-frame';</script>`,
 <p><input id="hidden-pick" name="script" type="file" style="display:none"><button type="button" onclick="document.getElementById('hidden-pick').click()">Choose a file</button></p>
 <button>Send</button>
 </form></main>`,
+	// A page's file choosers, for the portal (PROJ-152), laid out in
+	// bands for Visual-mode clicks: a plain file input, a button that
+	// opens a hidden one with a script, a multiple one that accepts PDFs
+	// and images, Send (to /upload, which echoes each file), and a Ping
+	// that says the page still answers. Each input reports its input,
+	// change and cancel events, and the window its focus and blur.
+	"/chooser": `<!doctype html><title>Chooser</title>` + report + `
+<body style="margin:0">
+<form method="post" action="/upload" enctype="multipart/form-data">
+<input id="a" name="a" type="file" style="position:fixed;left:0;top:0;width:100%;height:18vh;display:block;background:#cde">
+<input id="b" name="b" type="file" style="display:none">
+<button type="button" id="bb" style="position:fixed;left:0;top:20vh;width:100%;height:18vh;background:#dce">Choose a file</button>
+<input id="c" name="c" type="file" multiple accept=".pdf,image/*" style="position:fixed;left:0;top:40vh;width:100%;height:18vh;display:block;background:#ecd">
+<button id="send" style="position:fixed;left:0;top:60vh;width:100%;height:15vh">Send</button>
+<button type="button" style="position:fixed;left:0;top:80vh;width:100%;height:15vh" onclick="report('ping')">Ping</button>
+</form>
+<script>
+for (const id of ['a', 'b', 'c']) {
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => report(id + ' input'));
+  el.addEventListener('change', () => report(id + ' change ' + el.files.length));
+  el.addEventListener('cancel', () => report(id + ' cancel'));
+}
+document.getElementById('bb').onclick = () => document.getElementById('b').click();
+for (const ev of ['focus', 'blur']) window.addEventListener(ev, e => { if (e.target === window) report('window ' + ev); });
+</script></body>`,
 	// An article among a site's furniture, for the content endpoints
 	// (PROJ-20): a nav, a cookie banner, a sidebar, hidden and transparent
 	// text, a page-filled password, a closed shadow root and an iframe.
@@ -498,11 +560,19 @@ const SlowFetch = 400 * time.Millisecond
 // browser container reaches this machine.
 func NewPageSite(t *testing.T, host string) *PageSite {
 	t.Helper()
-	s := &PageSite{}
+	s := &PageSite{loopStopped: make(chan struct{})}
 	mux := http.NewServeMux()
 	for path, body := range pageSitePages {
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })
 	}
+	mux.HandleFunc("GET /loop", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if s.stopLoop.Load() {
+			_, _ = io.WriteString(w, `<!doctype html><title>Loop</title>`+report+`<p>Stopped.</p><script>window.addEventListener('load', () => report('loop-stopped'))</script>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<!doctype html><title>Loop</title><p>Redirecting.</p><script>setTimeout(() => location.replace('/loop?n=' + (Number(new URLSearchParams(location.search).get('n')) + 1)), 100)</script>`)
+	})
 	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.logins = append(s.logins, r.FormValue("email")+":"+r.FormValue("password"))
@@ -590,9 +660,13 @@ func NewPageSite(t *testing.T, host string) *PageSite {
 	})
 	mux.HandleFunc("GET /hang", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	mux.HandleFunc("GET /event", func(w http.ResponseWriter, r *http.Request) {
+		ev := r.URL.Query().Get("e")
 		s.mu.Lock()
-		s.events = append(s.events, r.URL.Query().Get("e"))
+		s.events = append(s.events, ev)
 		s.mu.Unlock()
+		if ev == "loop-stopped" {
+			s.stopOnce.Do(func() { close(s.loopStopped) })
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	ln, err := net.Listen("tcp", ":0") //nolint:gosec // the browser container reaches it over the bridge

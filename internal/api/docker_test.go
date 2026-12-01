@@ -7,6 +7,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image/png"
@@ -19,9 +20,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
@@ -30,7 +34,9 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/domainset"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/picker"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
@@ -44,6 +50,8 @@ type agent struct {
 	token string
 	m     *sessions.Manager
 	ho    *handoff.Service
+	web   *auth.Web
+	db    *sql.DB
 }
 
 func (a agent) do(method, path, body string, out any) int {
@@ -68,16 +76,89 @@ func (a agent) header() http.Header { return http.Header{"Authorization": {"Bear
 
 func newRealAPI(t *testing.T) agent {
 	t.Helper()
+	return newRealAPIEnv(t)
+}
+
+// imageWithEnv builds, for this test only, an image that is image with
+// env (NAME=value each) set in it, and returns its name. The browsers'
+// environment can't carry a test-only setting: the create guard lets
+// through only the variables the orchestrator sets (PROJ-159), and a
+// test's must not widen that (PROJ-208). An image's own ENV never
+// appears in a create body, so the guard sees the same body as ever.
+// Each value is taken literally: one with a $, a quote, a backslash or a
+// control character is refused rather than expanded or escaped.
+func imageWithEnv(t *testing.T, image string, env []string) string {
+	t.Helper()
+	var df strings.Builder
+	fmt.Fprintf(&df, "FROM %s\nENV", image)
+	for _, e := range env {
+		name, value, ok := strings.Cut(e, "=")
+		if !ok || !envNameRE.MatchString(name) || strings.ContainsAny(value, "\"\\$") || strings.ContainsFunc(value, unicode.IsControl) {
+			t.Fatalf("imageWithEnv: %q isn't a literal NAME=value", e)
+		}
+		fmt.Fprintf(&df, " %s=%q", name, value)
+	}
+	df.WriteByte('\n')
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tag := fmt.Sprintf("localhost/bp-test-env-%d-%d:test", time.Now().UnixNano(), testImageSeq.Add(1))
+	// Registered before anything that starts a container from tag, so it
+	// runs after their cleanups: see newRealAPIEnv.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, "docker", "rmi", "-f", tag).CombinedOutput(); err != nil {
+			t.Logf("removing the test image %s: %v\n%s", tag, err, out)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "docker", "build", "-t", tag, dir).CombinedOutput(); err != nil {
+		t.Fatalf("building the test image: %v\n%s", err, out)
+	}
+	return tag
+}
+
+var (
+	envNameRE    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	testImageSeq atomic.Uint64
+)
+
+// newRealAPIEnv is newRealAPI with env set in the browsers' image (a
+// shorter time limit, say): see imageWithEnv.
+func newRealAPIEnv(t *testing.T, env ...string) agent {
+	t.Helper()
 	image := os.Getenv("BROWSERPIER_TEST_IMAGE")
 	if image == "" {
 		t.Skip("BROWSERPIER_TEST_IMAGE not set; run `make test-docker`")
 	}
+	if len(env) > 0 {
+		image = imageWithEnv(t, image, env)
+	}
 	ctx := context.Background()
-	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
+	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), User: docker.User(os.Getuid(), os.Getgid()), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = rt.Close() })
+	// After the manager's cleanup (registered later, so run first): any
+	// container of this client's instance still there, a start that
+	// failed or a stop that timed out, goes, so imageWithEnv's image can.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cs, err := rt.List(ctx)
+		if err != nil {
+			t.Logf("listing leftover browser containers: %v", err)
+		}
+		for _, c := range cs {
+			if out, err := exec.CommandContext(ctx, "docker", "rm", "-f", c.ID).CombinedOutput(); err != nil {
+				t.Logf("removing leftover container %s: %v\n%s", c.Name, err, out)
+			}
+		}
+		_ = rt.Close()
+	})
 	dir, err := os.MkdirTemp("", "bp")
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +182,18 @@ func newRealAPI(t *testing.T) agent {
 	var list bytes.Buffer
 	_, _ = domainset.Build(testBlocklist).WriteTo(&list)
 	m.SetBlocklist(list.Bytes)
+	if recordAll() {
+		// The same tests with every session recorded (PROJ-23): recording
+		// must change nothing a page or an agent sees.
+		store := recording.NewStore(filepath.Join(dir, "recordings"), log)
+		rec := recording.NewRecorder(store, m.RecordStream, log)
+		t.Cleanup(func() {
+			total, _ := store.Usage()
+			t.Logf("recorded %d bytes", total)
+		})
+		t.Cleanup(rec.Close)
+		m.SetRecorder(rec, store)
+	}
 	t.Cleanup(func() {
 		for _, s := range m.List() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -120,14 +213,20 @@ func newRealAPI(t *testing.T) agent {
 	}
 	web := auth.NewWeb(admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
 	mux := http.NewServeMux()
-	a := New(m, web, files.New(m.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, "")
+	fs := files.New(m.Layout().FilesDir, 0, os.Getuid(), os.Getgid())
+	a := New(m, web, fs, log, "")
 	handoffs := handoff.New(d, m, log)
 	t.Cleanup(handoffs.Close)
 	a.SetHandoffs(handoffs)
 	a.Register(mux)
+	// The handoff page's routes, for the person's side of a file chooser
+	// (PROJ-181); its live view isn't needed here.
+	hw := handoff.NewWeb(handoffs, web, nil, m, log)
+	hw.SetPicker(picker.New(m, fs, log))
+	hw.Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return agent{t: t, base: srv.URL, token: secret, m: m, ho: handoffs}
+	return agent{t: t, base: srv.URL, token: secret, m: m, ho: handoffs, web: web, db: d}
 }
 
 // allowLocalNetwork lets the profile's pages reach the test sites, on the
@@ -139,10 +238,15 @@ func (a agent) allowLocalNetwork(t *testing.T, name string) {
 		t.Fatal(err)
 	}
 	p.LocalNetwork = true
+	p.Record = recordAll()
 	if _, err := a.m.Profiles().Update(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
 }
+
+// recordAll: BROWSERPIER_TEST_RECORD=1 runs these tests with recording on
+// for every profile that reaches the test sites.
+func recordAll() bool { return os.Getenv("BROWSERPIER_TEST_RECORD") == "1" }
 
 // TestAgentKeepsItsLoginThroughTheAPI is the done-when through the API an
 // agent uses: create a profile, start it, log in over the CDP proxy, stop
@@ -394,8 +498,8 @@ func TestProxiedBrowserMatchesItsExit(t *testing.T) {
 			if prof.Location == nil || prof.Location.Country != "DE" || prof.Location.TimeZone != "Europe/Berlin" {
 				t.Errorf("recorded location %+v", prof.Location)
 			}
-			if strings.Contains(prof.Proxy, "s3cret") {
-				t.Error("the API shows the proxy password")
+			if !prof.Proxied {
+				t.Error("the API says the profile isn't proxied")
 			}
 
 			// WebRTC gives away no address.

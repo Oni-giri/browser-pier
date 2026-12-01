@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/Oni-giri/browser-pier/internal/archive"
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
@@ -45,7 +48,7 @@ func newRealFixture(t *testing.T) *realFixture {
 	}
 	// Each test is its own BrowserPier: tests running in parallel must not
 	// take each other's containers for strays.
-	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
+	rt, err := docker.New(docker.Options{Image: image, UsernsMode: os.Getenv("BROWSERPIER_USERNS_MODE"), User: docker.User(os.Getuid(), os.Getgid()), Instance: fmt.Sprintf("test%d", time.Now().UnixNano())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +368,19 @@ func TestWrongHostPathFailsLoudly(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	// The runtime knows the data dir at another host path than the
+	// sessions' layout: the create guard refuses the mounts before Docker
+	// sees them (PROJ-159).
 	s, _, err := m.Start(ctx, name, "")
+	if !errors.Is(err, ErrStartFailed) || s.State != Failed || !strings.Contains(s.Error, "refused to create the browser container: HostConfig.Mounts[0].Source") {
+		t.Fatalf("Start = %+v, %v; want the guard's refusal", s, err)
+	}
+	// Both wrong alike, as a wrong BROWSERPIER_HOST_DATA_DIR makes them:
+	// the guard can't tell, and the entrypoint's mount check does.
+	if err := f.rt.UseDataDir(ctx, elsewhere, elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err = m.Start(ctx, name, "")
 	if !errors.Is(err, ErrStartFailed) || s.State != Failed {
 		t.Fatalf("Start = %+v, %v; want a failure", s, err)
 	}
@@ -375,4 +390,227 @@ func TestWrongHostPathFailsLoudly(t *testing.T) {
 	if entries, _ := os.ReadDir(filepath.Join(elsewhere, "profiles", name, "chrome")); len(entries) != 0 {
 		t.Fatalf("Chromium wrote into the wrong folder: %v", entries)
 	}
+}
+
+type pageTarget struct {
+	Type string `json:"type"`
+	URL  string `json:"url"`
+}
+
+func listPages(t *testing.T, control *http.Client) []pageTarget {
+	t.Helper()
+	resp, err := control.Get("http://control/cdp/json/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []pageTarget
+	err = json.NewDecoder(resp.Body).Decode(&all)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pages []pageTarget
+	for _, tg := range all {
+		if tg.Type == "page" {
+			pages = append(pages, tg)
+		}
+	}
+	return pages
+}
+
+func openTabs(t *testing.T, control *http.Client, urls []string) {
+	t.Helper()
+	resp, err := control.Get("http://control/cdp/json/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&version)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := strings.Index(version.WebSocketDebuggerURL, "/devtools/")
+	if idx < 0 {
+		t.Fatalf("unexpected webSocketDebuggerUrl %q", version.WebSocketDebuggerURL)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	//nolint:bodyclose // after an upgrade the connection owns the body
+	conn, _, err := websocket.Dial(ctx, "ws://control/cdp"+version.WebSocketDebuggerURL[idx:], &websocket.DialOptions{HTTPClient: control})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+
+	id := 0
+	call := func(method string, params map[string]any) json.RawMessage {
+		t.Helper()
+		id++
+		req, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Write(ctx, websocket.MessageText, req); err != nil {
+			t.Fatalf("%s write: %v", method, err)
+		}
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatalf("%s read: %v", method, err)
+			}
+			var reply struct {
+				ID     int             `json:"id"`
+				Result json.RawMessage `json:"result"`
+				Error  *struct{ Message string }
+			}
+			if json.Unmarshal(data, &reply) != nil || reply.ID != id {
+				continue
+			}
+			if reply.Error != nil {
+				t.Fatalf("%s: %s", method, reply.Error.Message)
+			}
+			return reply.Result
+		}
+	}
+
+	for _, u := range urls {
+		raw := call("Target.createTarget", map[string]any{"url": u})
+		var created struct {
+			TargetID string `json:"targetId"`
+		}
+		if err := json.Unmarshal(raw, &created); err != nil || created.TargetID == "" {
+			t.Fatalf("Target.createTarget %s: %s (%v)", u, raw, err)
+		}
+		call("Target.activateTarget", map[string]any{"targetId": created.TargetID})
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Wait until every newly created tab has committed its navigation before
+	// the caller stops the browser, so Chromium records all of them in the
+	// saved session.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		pages := listPages(t, control)
+		seen := make(map[string]bool, len(pages))
+		for _, pg := range pages {
+			seen[pg.URL] = true
+		}
+		allCommitted := true
+		for _, u := range urls {
+			if !seen[u] {
+				allCommitted = false
+				break
+			}
+		}
+		if allCommitted {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("created tabs did not all commit within 15s: have %+v, want all of %v", pages, urls)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestRestoredTabsCappedAtStop verifies #210: with 12 tabs open at stop, the
+// next start restores at most 5 tabs and keeps the login (even a session-only
+// cookie).
+func TestRestoredTabsCappedAtStop(t *testing.T) {
+	const maxRestored = 5
+	f := newRealFixture(t)
+	m := f.manager(f.layout)
+	name := f.profile(m)
+	site := browsertest.NewSite(t, browsertest.SiteHost(t))
+	site.SessionCookie()
+
+	s := startRunning(t, m, name)
+	control := browsertest.ControlClient(f.layout.ControlSocket(name))
+	p := browsertest.Page(t, control)
+	token := site.Login(t, p)
+	p.Close()
+
+	urls := make([]string, 11)
+	for i := range urls {
+		urls[i] = fmt.Sprintf("%s/login?tab=%d", site.URL, i+1)
+	}
+	openTabs(t, control, urls)
+	if pages := listPages(t, control); len(pages) != 12 {
+		t.Fatalf("open tabs before stop = %d, want 12 (%+v)", len(pages), pages)
+	}
+	stopCleanly(t, m, s.ID)
+
+	next := startRunning(t, m, name)
+	// Wait for session restore to reopen the capped tabs.
+	var pages []pageTarget
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		pages = listPages(t, control)
+		hasRestored := false
+		for _, pg := range pages {
+			if strings.Contains(pg.URL, "/login?tab=11") {
+				hasRestored = true
+				break
+			}
+		}
+		if hasRestored {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("most recent tab (/login?tab=11) did not restore: %+v", pages)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if len(pages) > maxRestored {
+		t.Fatalf("restored %d tabs, want at most %d: %+v", len(pages), maxRestored, pages)
+	}
+	if got := site.Account(t, browsertest.Page(t, control)); got != token {
+		t.Fatalf("after capped stop and start the site saw session %q, want %q", got, token)
+	}
+	if after := listPages(t, control); len(after) > maxRestored {
+		t.Fatalf("restored %d tabs after login check, want at most %d: %+v", len(after), maxRestored, after)
+	}
+	stopCleanly(t, m, next.ID)
+}
+
+// TestStartFreshOpensOneTabAndKeepsLogin verifies #210: starting with
+// Fresh: true opens one clean tab with none of the previous run's tabs, while
+// keeping cookies and logins (including session-only cookies).
+func TestStartFreshOpensOneTabAndKeepsLogin(t *testing.T) {
+	f := newRealFixture(t)
+	m := f.manager(f.layout)
+	name := f.profile(m)
+	site := browsertest.NewSite(t, browsertest.SiteHost(t))
+	site.SessionCookie()
+
+	s := startRunning(t, m, name)
+	control := browsertest.ControlClient(f.layout.ControlSocket(name))
+	p := browsertest.Page(t, control)
+	token := site.Login(t, p)
+	p.Navigate(site.URL + "/login?old=1")
+	p.Close()
+	openTabs(t, control, []string{site.URL + "/login?old=2", site.URL + "/login?old=3", site.URL + "/login?old=4"})
+	stopCleanly(t, m, s.ID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	next, attached, err := m.StartWith(ctx, name, StartOptions{Fresh: true})
+	if err != nil || attached || next.State != Running {
+		t.Fatalf("StartWith(Fresh) = %+v, attached %t, %v", next, attached, err)
+	}
+	// Chromium would have reopened saved tabs within this window if any remained.
+	time.Sleep(3 * time.Second)
+	pages := listPages(t, control)
+	if len(pages) != 1 {
+		t.Fatalf("fresh start opened %d tabs, want 1: %+v", len(pages), pages)
+	}
+	if strings.Contains(pages[0].URL, "old=") {
+		t.Fatalf("fresh start reopened an old tab: %+v", pages)
+	}
+	if got := site.Account(t, browsertest.Page(t, control)); got != token {
+		t.Fatalf("after fresh start the site saw session %q, want %q: the login was lost", got, token)
+	}
+	stopCleanly(t, m, next.ID)
 }

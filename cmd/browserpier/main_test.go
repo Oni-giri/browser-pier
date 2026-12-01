@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -11,14 +12,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Oni-giri/browser-pier/internal/api"
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
 	"github.com/Oni-giri/browser-pier/internal/settings"
@@ -26,6 +31,13 @@ import (
 )
 
 func testHandler(t *testing.T) http.Handler {
+	t.Helper()
+	h, _, _ := testServer(t)
+	return h
+}
+
+// testServer is the whole handler, with its admin account and tokens.
+func testServer(t *testing.T) (http.Handler, *auth.Admin, *auth.Tokens) {
 	t.Helper()
 	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -37,7 +49,8 @@ func testHandler(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	web := auth.NewWeb(admin, auth.NewTokens(d), log, auth.WebOptions{CookieSecure: "auto"})
+	tokens := auth.NewTokens(d)
+	web := auth.NewWeb(admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
 	dir, err := os.MkdirTemp("", "bp")
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +62,7 @@ func testHandler(t *testing.T) http.Handler {
 	}
 	t.Cleanup(mgr.Close)
 	app := ui.New(mgr, web, handoff.New(d, mgr, log), settings.New(d), log, ui.Options{})
-	return newHandler(web, api.New(mgr, web, files.New(mgr.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, ""), nil, nil, app, log)
+	return newHandler(web, api.New(mgr, web, files.New(mgr.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, ""), nil, nil, app, log), admin, tokens
 }
 
 func TestHealthz(t *testing.T) {
@@ -115,7 +128,7 @@ func TestServeStopsOnCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ln, testHandler(t), slog.New(slog.DiscardHandler)) }()
+	go func() { done <- serve(ctx, ln, testHandler(t), nil, slog.New(slog.DiscardHandler)) }()
 
 	resp, err := http.Get("http://" + ln.Addr().String() + "/healthz")
 	if err != nil {
@@ -135,6 +148,51 @@ func TestServeStopsOnCancel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not return after cancel")
+	}
+}
+
+// Shutting down ends every request's context: a long-poll answers then,
+// rather than hold the shutdown past its time and run on while the
+// handoffs and the database close.
+func TestServeEndsRequestsAsItShutsDown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	ended := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(ended)
+		case <-time.After(time.Minute):
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, ln, h, nil, slog.New(slog.DiscardHandler)) }()
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/api/handoffs/x?wait=900")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-started
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the long-poll's context didn't end as shutdown began")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
 	}
 }
 
@@ -210,5 +268,196 @@ func TestLocalFree(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "tcp://elsewhere:2375")
 	if localFree() != nil {
 		t.Fatal("this host's free memory used for a remote daemon")
+	}
+}
+
+// Two-step sign-in changes nothing for agents: a token still works on the
+// API, CDP and MCP, and the admin cookie still doesn't (PROJ-162).
+func TestAgentsUnaffectedByTwoStep(t *testing.T) {
+	h, admin, tokens := testServer(t)
+	ctx := context.Background()
+	secret := auth.NewTOTPSecret()
+	if _, _, err := admin.EnableTwoStep(ctx, secret, auth.TOTPCode(secret, time.Now()), ""); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := tokens.Create(ctx, "agent", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, _, err := admin.NewSession(ctx, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body string, header ...string) int {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		for i := 0; i+1 < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	mcpInit := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
+	mcpHeaders := []string{"Content-Type", "application/json", "Accept", "application/json, text/event-stream"}
+	if code := call(http.MethodGet, "/api/profiles", "", "Authorization", "Bearer "+token); code != http.StatusOK {
+		t.Fatalf("API with a token: %d", code)
+	}
+	if code := call(http.MethodPost, "/mcp", mcpInit, append(mcpHeaders, "Authorization", "Bearer "+token)...); code != http.StatusOK {
+		t.Fatalf("MCP with a token: %d", code)
+	}
+	// CDP for a profile that doesn't exist: the token is accepted (404), not refused (401).
+	if code := call(http.MethodGet, "/cdp/nope/json/version", "", "Authorization", "Bearer "+token); code == http.StatusUnauthorized {
+		t.Fatalf("CDP with a token: %d", code)
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/profiles", ""}, {http.MethodGet, "/cdp/nope/json/version", ""}, {http.MethodPost, "/mcp", mcpInit},
+	} {
+		if code := call(c.method, c.path, c.body, append(mcpHeaders, "Cookie", auth.CookieName+"="+cookie)...); code != http.StatusUnauthorized {
+			t.Errorf("%s with the admin cookie: %d, want 401", c.path, code)
+		}
+	}
+}
+
+type bearerTransport struct {
+	token string
+}
+
+func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown (#278): a real MCP
+// client waiting on wait_for_handoff over POST /mcp receives a tool error
+// saying BrowserPier is shutting down, rather than an empty 200 flushed
+// when the HTTP request context cancels before the tool returns.
+func TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown(t *testing.T) {
+	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	log := slog.New(slog.DiscardHandler)
+	admin, err := auth.NewAdmin(context.Background(), d, "the-admin-password", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := auth.NewTokens(d)
+	_, token, err := tokens.Create(context.Background(), "claude", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := auth.NewWeb(admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
+	dir, err := os.MkdirTemp("", "bp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	mgr, err := sessions.NewManager(d, sessionstest.New(dir), sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+	if _, err := mgr.Profiles().Create(context.Background(), profiles.New("google")); err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := mgr.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffs := handoff.New(d, mgr, log)
+	t.Cleanup(handoffs.Close)
+	h, _, err := handoffs.Create(context.Background(), sess.ID, "claude", handoff.Captcha, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentAPI := api.New(mgr, web, files.New(mgr.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, "")
+	agentAPI.SetHandoffs(handoffs)
+	baseHandler := newHandler(web, agentAPI, nil, nil, nil, log)
+	waitEntered := make(chan struct{})
+	var markWait sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/mcp" && r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err == nil {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if bytes.Contains(body, []byte("wait_for_handoff")) {
+					markWait.Do(func() { close(waitEntered) })
+				}
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- serve(srvCtx, ln, handler, handoffs.Close, log) }()
+
+	client := sdk.NewClient(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := client.Connect(context.Background(), &sdk.StreamableClientTransport{
+		Endpoint:   "http://" + ln.Addr().String() + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: token}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	type callOut struct {
+		res *sdk.CallToolResult
+		err error
+	}
+	called := make(chan callOut, 1)
+	go func() {
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{
+			Name:      "wait_for_handoff",
+			Arguments: map[string]any{"handoff_id": h.ID},
+		})
+		called <- callOut{res, err}
+	}()
+
+	// Wait deterministically for the wait_for_handoff POST /mcp request to
+	// enter the server before triggering shutdown.
+	select {
+	case <-waitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait_for_handoff request never reached /mcp")
+	}
+	stopSrv()
+
+	select {
+	case out := <-called:
+		if out.err != nil {
+			t.Fatalf("CallTool over /mcp failed with transport/protocol error: %v", out.err)
+		}
+		if out.res == nil || !out.res.IsError {
+			t.Fatalf("CallTool result = %+v, want IsError=true", out.res)
+		}
+		var sb strings.Builder
+		for _, c := range out.res.Content {
+			if tc, ok := c.(*sdk.TextContent); ok {
+				sb.WriteString(tc.Text)
+			}
+		}
+		if !strings.Contains(strings.ToLower(sb.String()), "shutting down") {
+			t.Fatalf("tool error = %q, want 'shutting down'", sb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool hung across shutdown")
+	}
+
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not finish shutdown")
 	}
 }

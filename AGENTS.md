@@ -3,16 +3,16 @@
 - `SPEC.md` is the source of truth for behaviour, decisions and scope. If the code and the spec disagree, raise it rather than diverging, and update the spec when a decision changes.
 - For anything visual, follow `design/DESIGN.md` and the screens in `design/screens/`.
 - `CONTRIBUTING.md` covers building, testing, running locally and the repo layout.
+- For the docs site (`site/`), follow `site/STYLE.md`. A change to behaviour that the docs describe updates them in the same PR.
 
 ## Task tracking
 
-Work is tracked in Jira project **PROJ** on `geistlogic.atlassian.net`, under epic **PROJ-1**. The board is shared with other projects, so always filter by the `browserpier` label. Each task also has one of the labels `v1.1` or `later`; `optional` marks work that is nice to have and may never be done.
+Work is tracked in GitHub Issues on `Oni-giri/browser-pier` (`v1.1`, `later`, `optional` labels).
 
-If the Atlassian MCP is connected:
-- Move a task to **In Progress** before starting it.
 - Comment on notable decisions or blockers.
-- When it's done, comment with a short summary (what changed, how to test it, any follow-ups) and move it to **Done**.
-- Open a new task for follow-up work you find (same labels, under PROJ-1) instead of widening the current one.
+- Close issues via PRs (`Fixes #<n>`) or with a short summary (what changed, how to test it, any follow-ups).
+- Open a new issue for follow-up work instead of widening the current one.
+- Track unfixed security gaps in private GitHub Security Advisories rather than public issues, PRs, or commits.
 
 ## Rules every change must keep
 
@@ -24,12 +24,12 @@ If the Atlassian MCP is connected:
 - One running session per profile. A second request attaches to the existing one.
 - Agents can **raise** a handoff's security level but never lower it. Handoff links are single-use, last 15 minutes and give control of one browser only.
 - Every piece of page-derived text returned to an agent goes through the untrusted-content fence (`internal/fence`).
-- Tokens, the PIN and the admin password are hashed at rest and never logged.
+- Tokens, the PIN and the admin password are hashed at rest and never logged. The exception is the webhook secret (and its URL), which must stay usable: stored as it is, like proxy passwords, and never logged.
 - The orchestrator only starts containers from BrowserPier's own browser image.
 
 ## Conventions
 
-- Branches are named `PROJ-<n>-<slug>`. Commits are small and start with the ticket key, e.g. `PROJ-48: every colour is a light-dark token`.
+- Branches are named `<n>-<slug>` (e.g. `282-tree-on-screen-first`). Commits are small and start with `#<n>:`, e.g. `#282: read on-screen nodes before off-screen siblings`.
 - Only the maintainer signs. Commits, pull requests and comments carry no AI credit: no `Co-Authored-By: Claude …` trailer, no "Generated with Claude Code" line, nothing like them.
 - Write tests alongside the code. Tests that need Docker go behind the `docker` build tag, so `make test` stays fast.
 - Docker tests are heavy, so watch the RAM. Each test browser takes about 300 MB, `-race` multiplies the test binary's memory several times, and running out can make the kernel kill the whole machine's session, agents included.

@@ -108,6 +108,14 @@ func TestBlockListHandover(t *testing.T) {
 	if err := f.m.ExemptHost(ctx, s.ID, "ads.example.com"); err != nil {
 		t.Fatal(err)
 	}
+	// An address's host, in its ASCII form; one with no host is passed over.
+	if err := f.m.ExemptURL(ctx, s.ID, "https://Bücher.example:8443/x?q=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.ExemptURL(ctx, s.ID, "about:blank"); err != nil || !slices.Equal(fb.exempt, []string{"ads.example.com", "xn--bcher-kva.example"}) {
+		t.Fatalf("exempt: %v, %v", fb.exempt, err)
+	}
+	fb.exempt = fb.exempt[:1]
 
 	// An agent turns it off for the running session: the browser is told,
 	// the session says so, the profile doesn't change.
@@ -190,5 +198,46 @@ func TestExemptHostRefusesPublicSuffixesAndWarnsWhenFull(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "level=WARN"); n != 1 || !strings.Contains(logs.String(), "exempts no more hosts") {
 		t.Errorf("%d warnings, want 1:\n%s", n, logs.String())
+	}
+}
+
+// TestBlockingWarningsNeverLogContainerText (#270): control socket
+// warnings in blocking.go log only the failure category/numeric status,
+// never text from the container's HTTP response body.
+func TestBlockingWarningsNeverLogContainerText(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	f.m.SetBlocklist(func() []byte { return []byte("# browserpier domain set 1\nads.example.com\n") })
+	const marker = "CONTAINER-INJECTED-MARKER-270"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("POST /proxy/exempt", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "refused: "+marker, http.StatusConflict)
+	})
+	mux.HandleFunc("POST /proxy/blocking/off", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom: "+marker, http.StatusInternalServerError)
+	})
+	f.rt.Control = mux
+	var logs bytes.Buffer
+	f.m.log = slog.New(slog.NewTextHandler(&logs, nil))
+	s := f.start(f.m)
+
+	err := f.m.ExemptHost(ctx, s.ID, "ads.example.com")
+	if err == nil {
+		t.Fatal("expected 409 error from ExemptHost")
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("container body marker leaked into returned error: %q", err.Error())
+	}
+	if _, _, err := f.m.StartWith(ctx, "google", StartOptions{AllowAds: true}); err != nil {
+		t.Fatalf("StartWith AllowAds: %v", err)
+	}
+	out := logs.String()
+	if strings.Contains(out, marker) {
+		t.Fatalf("container body marker leaked into orchestrator log:\n%s", out)
+	}
+	if !strings.Contains(out, "status 409") || !strings.Contains(out, "status 500") {
+		t.Fatalf("expected numeric statuses in warnings:\n%s", out)
 	}
 }

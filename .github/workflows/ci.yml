@@ -1,10 +1,12 @@
 name: CI
 
+# Runs on pushes to main and v* release tags: tests, multi-arch image publishing
+# (linux/amd64, linux/arm64), and GitHub releases. Pull requests are checked by
+# pr.yml, so re-enabling this workflow does not duplicate PR runs.
 on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
 
 permissions:
   contents: read
@@ -18,6 +20,7 @@ concurrency:
 jobs:
   go:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -31,26 +34,16 @@ jobs:
       - run: make build
       - run: make release-files
 
-  # Pull requests build the orchestrator image without any package credentials.
-  image:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: false
-          cache-from: type=gha,scope=browser-pier
-
-  # Builds the browser image (amd64) and runs the tests that need Docker
-  # against it: login persistence across stop, start and rebuild, sandbox,
-  # WebGL, window placement, xdotool and the H.264 stream. It runs alongside
-  # go, which covers the other tests.
+  # Builds the browser image (amd64) and runs the Docker tests in four parallel
+  # groups (matching pr.yml): login persistence across stop, start and rebuild,
+  # sandbox, WebGL, window placement, xdotool and the H.264 stream.
   chromium:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -59,19 +52,26 @@ jobs:
       - run: mkdir -p "$RUNNER_TEMP/artifacts"
       # A plain docker build, not buildx: the rebuild test builds the image
       # again and needs this build's layers in the daemon's cache.
+      # A shorter limit than the job's, so the screenshots are still uploaded
+      # after it. DOCKER_TEST_TIMEOUT is for each package.
       - run: make test-docker
+        timeout-minutes: 35
         env:
           BROWSERPIER_TEST_ARTIFACTS: ${{ runner.temp }}/artifacts
-      - if: always()
+          DOCKER_TEST_GROUP: ${{ strategy.job-index }}
+          DOCKER_TEST_GROUPS: ${{ strategy.job-total }}
+          DOCKER_TEST_TIMEOUT: 25m
+      # nektos/act sets ACT=true and has no v4+ Twirp artifact service.
+      - if: always() && !env.ACT
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: chromium-screenshot
+          name: chromium-screenshot-${{ matrix.group }}
           path: ${{ runner.temp }}/artifacts
           if-no-files-found: ignore
 
-  # Only pushes to main and v* tags get packages: write, and publish to ghcr.io.
+  # Pushes to main and v* tags publish multi-arch images to ghcr.io once all
+  # checks pass.
   publish:
-    if: github.event_name == 'push'
     needs: [go, chromium]
     runs-on: ubuntu-latest
     permissions:

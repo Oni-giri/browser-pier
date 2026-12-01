@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,8 +34,9 @@ type browser struct {
 	mu     sync.Mutex
 	inputs []string // path and body of each input request
 	leaks  []string // credentials that reached the browser
-	// noScreen makes screenshots fail.
-	noScreen bool
+	// noScreen makes screenshots fail; screenshots counts them.
+	noScreen    bool
+	screenshots int
 	// onInput, if set, runs as each input action does, with its path:
 	// a click that starts a download, say.
 	onInput func(path string)
@@ -43,6 +46,31 @@ type browser struct {
 	pageURL string
 	// methods are the CDP methods sent on the browser's WebSocket.
 	methods []string
+	// tree is GET /tree's answer (PROJ-150); node answers GET
+	// /tree/node; treeHold, if set, holds /tree until it is closed or
+	// the request ends.
+	tree     string
+	node     func(q url.Values) string
+	treeHold chan struct{}
+	treeGets int
+	// shortcutGap, if set, makes a type or key that comes within it of a
+	// key with ctrl in it wait out the rest under its request's context,
+	// as the image's entrypoint does (PROJ-151); a wait cut short sends
+	// nothing and is recorded as "wait cut short".
+	shortcutGap time.Duration
+	shortcutAt  time.Time
+	// exempts are the hosts let past the ad and tracker list
+	// (/proxy/exempt), in order.
+	exempts []string
+	// choosers is what GET /chooser answers (JSON), "" for none open;
+	// noPortal makes it 503. chosen records each POST /chooser/{id}.
+	choosers string
+	noPortal bool
+	chosen   []string
+	// chooserGets counts GET /chooser.
+	chooserGets int
+	// chooserStatus, if set, is what POST /chooser/{id} answers.
+	chooserStatus int
 }
 
 func (b *browser) handler() http.Handler {
@@ -84,12 +112,20 @@ func (b *browser) handler() http.Handler {
 					_ = conn.Write(r.Context(), typ, out)
 					continue
 				}
+				if call.Method == "Target.attachToTarget" {
+					// The page tools get no further: they answer at once
+					// that the tab can't be reached.
+					out, _ := json.Marshal(map[string]any{"id": call.ID, "error": map[string]any{"code": -32000, "message": "No target with given id found"}})
+					_ = conn.Write(r.Context(), typ, out)
+					continue
+				}
 			}
 			_ = conn.Write(r.Context(), typ, append([]byte("echo:"), msg...))
 		}
 	})
 	mux.HandleFunc("GET /screenshot", func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
+		b.screenshots++
 		broken := b.noScreen
 		b.mu.Unlock()
 		if broken {
@@ -115,6 +151,42 @@ func (b *browser) handler() http.Handler {
 		if onInput != nil {
 			onInput(r.URL.Path)
 		}
+		b.mu.Lock()
+		gap, at := b.shortcutGap, b.shortcutAt
+		b.mu.Unlock()
+		if gap > 0 && (r.URL.Path == "/input/type" || r.URL.Path == "/input/key") {
+			if d := time.Until(at.Add(gap)); d > 0 {
+				b.mu.Lock()
+				b.inputs = append(b.inputs, "waiting")
+				b.mu.Unlock()
+				select {
+				case <-r.Context().Done():
+					b.mu.Lock()
+					b.inputs = append(b.inputs, "wait cut short")
+					b.mu.Unlock()
+					http.Error(w, "input failed: "+r.Context().Err().Error(), http.StatusInternalServerError)
+					return
+				case <-time.After(d):
+				}
+			}
+			if r.URL.Path == "/input/key" && strings.Contains(string(body), "ctrl+") {
+				defer func() {
+					b.mu.Lock()
+					b.shortcutAt = time.Now()
+					b.mu.Unlock()
+				}()
+			}
+		}
+		if strings.Contains(string(body), "boom") {
+			http.Error(w, "xdotool failed", http.StatusInternalServerError)
+			return
+		}
+		if strings.Contains(string(body), "unbound") {
+			// A type that failed before any key was pressed (PROJ-195).
+			w.Header().Set("X-Nothing-Typed", "1")
+			http.Error(w, "typing failed before anything was typed, so it can be retried, with the same call id if it had one: the keyboard map has no spare key to bind a character to", http.StatusInternalServerError)
+			return
+		}
 		if strings.Contains(string(body), "99999") {
 			http.Error(w, "(99999, 1) is outside the 1440x900 screen", http.StatusBadRequest)
 			return
@@ -131,9 +203,91 @@ func (b *browser) handler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
-	for _, p := range []string{"click", "type", "scroll", "key", "drag"} {
+	for _, p := range []string{"click", "type", "scroll", "key", "drag", "open"} {
 		mux.HandleFunc("POST /input/"+p, input)
 	}
+	mux.HandleFunc("GET /tree", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		tree, hold := b.tree, b.treeHold
+		b.treeGets++
+		b.mu.Unlock()
+		if hold != nil {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if tree == "" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, tree)
+	})
+	mux.HandleFunc("GET /tree/node", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		node := b.node
+		b.mu.Unlock()
+		if node == nil {
+			http.NotFound(w, r)
+			return
+		}
+		answer := node(r.URL.Query())
+		if code, msg, ok := strings.Cut(answer, " "); ok && strings.HasPrefix(code, "!") {
+			// "!502 why": the reader failed.
+			status, _ := strconv.Atoi(code[1:])
+			http.Error(w, msg, status)
+			return
+		}
+		_, _ = io.WriteString(w, answer)
+	})
+	mux.HandleFunc("POST /proxy/exempt", func(w http.ResponseWriter, r *http.Request) {
+		var e struct{ Host string }
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		b.mu.Lock()
+		b.exempts = append(b.exempts, e.Host)
+		b.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /chooser", func(w http.ResponseWriter, _ *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.chooserGets++
+		if b.noPortal {
+			http.Error(w, "the file chooser portal isn't running in this browser", http.StatusServiceUnavailable)
+			return
+		}
+		list := b.choosers
+		if list == "" {
+			list = "[]"
+		}
+		_, _ = io.WriteString(w, `{"choosers":`+list+`}`)
+	})
+	// Control changing hands restarts the choosers' time limit (PROJ-181).
+	mux.HandleFunc("POST /chooser/restart", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /chooser/{id}", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "slowly") {
+			// An answer the browser is slow to take: it lasts until it's
+			// cut short.
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(30 * time.Second):
+			}
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.chosen = append(b.chosen, r.PathValue("id")+" "+string(body))
+		switch {
+		case b.noPortal:
+			http.Error(w, "the file chooser portal isn't running in this browser", http.StatusServiceUnavailable)
+		case b.chooserStatus != 0:
+			http.Error(w, "refused", b.chooserStatus)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
 	return mux
 }
 
@@ -171,6 +325,13 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureLogging(t, slog.New(slog.DiscardHandler))
+}
+
+// newFixtureLogging is newFixture, with the manager and the API logging
+// to log.
+func newFixtureLogging(t *testing.T, log *slog.Logger) *fixture {
+	t.Helper()
 	ctx := context.Background()
 	dir, err := os.MkdirTemp("", "bp")
 	if err != nil {
@@ -182,7 +343,6 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	log := slog.New(slog.DiscardHandler)
 	f := &fixture{t: t, b: &browser{}, rt: sessionstest.New(dir), tokens: auth.NewTokens(d), profiles: profiles.NewStore(d), db: d}
 	f.rt.Control = f.b.handler()
 	f.m, err = sessions.NewManager(d, f.rt, sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
@@ -288,8 +448,8 @@ func TestProfiles(t *testing.T) {
 	if len(list.Profiles) != 2 || list.Profiles[0].Status != "stopped" {
 		t.Fatalf("all-profiles token sees %+v", list.Profiles)
 	}
-	if p := list.Profiles[0].Proxy; strings.Contains(p, "s3cret") || !strings.Contains(p, "proxy.example:8080") {
-		t.Fatalf("proxy shown as %q", p)
+	if !list.Profiles[0].Proxied {
+		t.Fatalf("a profile with a proxy isn't proxied: %+v", list.Profiles[0])
 	}
 	f.call(f.scoped, http.MethodGet, "/api/profiles", "", &list)
 	if len(list.Profiles) != 1 || list.Profiles[0].Name != "google" {
@@ -322,6 +482,12 @@ func TestProfiles(t *testing.T) {
 	// it, never turn it off for good.
 	if !p.BlockAds {
 		t.Fatalf("a new profile doesn't block ads: %+v", p)
+	}
+	// Recording is the admin's alone (PROJ-23): no field an agent can set.
+	for _, field := range []string{"record", "record_sessions", "Record", "recording"} {
+		if code := f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "r", "`+field+`": true}`, nil); code != http.StatusBadRequest {
+			t.Fatalf("%s through the API: %d", field, code)
+		}
 	}
 	if code := f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "z", "block_ads": false}`, nil); code != http.StatusBadRequest {
 		t.Fatalf("block_ads off through the API: %d", code)
@@ -706,5 +872,47 @@ func TestSessionWithoutAdBlocking(t *testing.T) {
 	var gh sessionJSON
 	if code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile": "github"}`, &gh); code != http.StatusCreated || !gh.BlockAds || gh.AdListMissing {
 		t.Fatalf("a plain start doesn't block: %d %+v", code, gh)
+	}
+}
+
+func TestStartSessionFresh(t *testing.T) {
+	f := newFixture(t)
+	chrome := filepath.Join(f.m.Layout().ProfileDir("google"), "chrome")
+	write := func(rel string) {
+		t.Helper()
+		p := filepath.Join(chrome, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Default/Sessions/Session_1")
+	write("Default/Cookies")
+
+	var s sessionJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile": "google", "fresh": true}`, &s); code != http.StatusCreated || s.Attached {
+		t.Fatalf("fresh start: %d %+v", code, s)
+	}
+	if _, err := os.Stat(filepath.Join(chrome, "Default", "Sessions", "Session_1")); !os.IsNotExist(err) {
+		t.Fatalf("fresh start kept saved tabs: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(chrome, "Default", "Cookies")); err != nil {
+		t.Fatalf("fresh start removed cookies: %v", err)
+	}
+	act := f.m.Activity(s.ID)
+	if len(act) == 0 || act[0].What != "Started the browser clean" {
+		t.Errorf("activity = %+v, want Started the browser clean", act)
+	}
+
+	// Asking for fresh while already running attaches without disturbing the session.
+	write("Default/Sessions/Session_2")
+	var again sessionJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile": "google", "fresh": true}`, &again); code != http.StatusOK || !again.Attached || again.ID != s.ID {
+		t.Fatalf("fresh start while running: %d %+v", code, again)
+	}
+	if _, err := os.Stat(filepath.Join(chrome, "Default", "Sessions", "Session_2")); err != nil {
+		t.Fatalf("attaching with fresh removed running session files: %v", err)
 	}
 }
