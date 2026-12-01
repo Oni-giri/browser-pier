@@ -587,6 +587,24 @@ func (c *call) describeFrame(ctx context.Context, obj string) (what string, fram
 	return fence.Wrap("page element", what), frame
 }
 
+// iframeTargets lists every out-of-process iframe target's URL by its
+// target (frame) ID, using one Target.getTargets call.
+func (c *call) iframeTargets(ctx context.Context) map[string]string {
+	var r struct {
+		TargetInfos []targetInfo `json:"targetInfos"`
+	}
+	if c.browser(ctx, "Target.getTargets", nil, &r) != nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, ti := range r.TargetInfos {
+		if ti.Type == "iframe" {
+			out[ti.TargetID] = ti.URL
+		}
+	}
+	return out
+}
+
 // frameURL is the address of the document an out-of-process frame (one
 // from another site) shows: its target's, which has the frame's ID. Not
 // its src: the page sets that, and can send the frame elsewhere after.
@@ -594,18 +612,7 @@ func (c *call) frameURL(ctx context.Context, frameID string) string {
 	if frameID == "" {
 		return ""
 	}
-	var r struct {
-		TargetInfos []targetInfo `json:"targetInfos"`
-	}
-	if c.browser(ctx, "Target.getTargets", nil, &r) != nil {
-		return ""
-	}
-	for _, ti := range r.TargetInfos {
-		if ti.TargetID == frameID && ti.Type == "iframe" {
-			return ti.URL
-		}
-	}
-	return ""
+	return c.iframeTargets(ctx)[frameID]
 }
 
 // frameAddress is the origin of a frame's document address: scheme and

@@ -92,7 +92,7 @@ var listMarker = regexp.MustCompile(`^([•◦▪‣⁃·–-]|[0-9]+[.)]|[a-zA-
 // characters fence.Wrap drops, so what is judged and measured here is
 // what the agent reads.
 func clean(s string) string {
-	s = fence.Clean(strings.ReplaceAll(s, "￼", " "))
+	s = fence.StripInvisible(strings.ReplaceAll(s, "￼", " "))
 	return strings.Join(strings.Fields(s), " ")
 }
 

@@ -271,6 +271,58 @@ func (li *liveInput) drain() error {
 	return nil
 }
 
+// noteAgentHeldLocked records buttons or keys from a failed release
+// (a sequence of "mouseup"/"keyup" subcommands with button/key arguments,
+// e.g. ["mouseup", "1", "keyup", "ctrl+a"]) as held and lost so the next
+// live input, drain, or agent action releases them (#270). li.mu must be held.
+func (li *liveInput) noteAgentHeldLocked(release []string) {
+	prefix := ""
+	for _, arg := range release {
+		switch arg {
+		case "mouseup":
+			prefix = "b"
+			continue
+		case "keyup":
+			prefix = "k"
+			continue
+		case "":
+			continue
+		}
+		if prefix == "" {
+			continue
+		}
+		h := prefix + arg
+		if _, ok := li.held[h]; !ok {
+			li.held[h] = 0
+		}
+		li.lost[h] = true
+		delete(li.released, h)
+	}
+}
+
+// releaseAgentLocked releases any buttons or keys left held by a failed
+// agent release (gen == 0) using run, keeping them until run succeeds (#270).
+// li.mu must be held.
+func (li *liveInput) releaseAgentLocked(ctx context.Context, run func(ctx context.Context, name string, args ...string) ([]byte, error)) error {
+	names, lines := releaseLinesOf(li.held, func(_ string, gen uint64) bool { return gen == 0 })
+	if len(lines) == 0 {
+		return nil
+	}
+	var args []string
+	for _, l := range lines {
+		args = append(args, strings.Fields(l)...)
+	}
+	if _, err := run(ctx, "xdotool", args...); err != nil {
+		return err
+	}
+	for _, h := range names {
+		delete(li.held, h)
+		delete(li.lost, h)
+		delete(li.released, h)
+	}
+	return nil
+}
+
 // runReleases runs release lines, all in one synchronous xdotool.
 func (li *liveInput) runReleases(lines []string) error {
 	var args []string

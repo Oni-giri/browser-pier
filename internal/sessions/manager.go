@@ -190,8 +190,8 @@ type live struct {
 	// stop is the stop in progress, if any; everyone stopping waits on it.
 	stop *stopAttempt
 	// stopPrev is the state a failed stop puts back: what the session was
-	// as the stop began, or what a handoff ending meanwhile left it
-	// (SetNeedsHelp).
+	// as the stop began, or what a handoff ending, or one refused as it
+	// opened, left it meanwhile (EndHandoff, SetNeedsHelp).
 	stopPrev State
 	// opCtx is for this session's calls on its profile's control socket
 	// that run without m.mu: the person's input (HumanInput) and a
@@ -1600,8 +1600,8 @@ func (m *Manager) OpenHelp(id string) (epoch uint64, err error) {
 	if _, err := m.setNeedsHelpLocked(l, true); err != nil {
 		return 0, err
 	}
-	// It may have waited without the lock, but no one else can have moved
-	// the epoch on: they don't know it.
+	// It may have waited without the lock, but checked after that the
+	// epoch is still its own.
 	return l.sess.helpEpoch, nil
 }
 
@@ -1707,12 +1707,30 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 			// the person gets the browser. New ones are refused from now
 			// on.
 			l.cancelAllLocked(ErrHandedOver)
+			stops := l.stops
+			epoch := l.sess.helpEpoch
 			m.waitLeasesLocked(l)
-			// The wait let go of the lock: the session may have ended, or
-			// be ending, its final state set but not yet out of the map
-			// (end). One that is stopping keeps its help: should the stop
-			// fail, it is put back waiting for it.
-			if m.findLocked(l.sess.ID) != l || !l.sess.State.Live() {
+			// The wait let go of the lock, so everything is checked again.
+			if m.findLocked(l.sess.ID) != l || l.sess.State != NeedsHelp || l.sess.helpEpoch != epoch || l.stops != stops {
+				// The session ended, or is ending, its final state set but
+				// not yet out of the map (end), which is left as it is. Or
+				// a stop began meanwhile (even one that failed and put the
+				// browser back before this woke), or this help was ended:
+				// refuse so no handoff opens on a stopping browser (#270).
+				if m.findLocked(l.sess.ID) == l && l.sess.helpEpoch == epoch {
+					switch {
+					case l.sess.State == NeedsHelp:
+						l.sess.State = Running
+						l.sess.UpdatedAt = m.now()
+						l.lastActivity = l.sess.UpdatedAt
+						if err := updateSession(context.Background(), m.db, l.sess); err != nil {
+							m.log.Error("saving session state", "session", l.sess.ID, "err", err)
+						}
+						m.regateLocked(l)
+					case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
+						l.stopPrev = Running
+					}
+				}
 				return l.sess, ErrNotRunning
 			}
 		}

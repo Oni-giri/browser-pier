@@ -67,7 +67,7 @@ func (m *Manager) writeBlockFile(profile string, on bool) (bool, error) {
 func (m *Manager) allowAds(ctx context.Context, l *live) Session {
 	s := m.snapshot(l)
 	if err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/blocking/off", nil, nil); err != nil {
-		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "err", err)
+		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "failure", controlFailure(err))
 		return s
 	}
 	_ = m.update(l, func(s *Session) { s.BlockAds = false })
@@ -114,18 +114,21 @@ func (m *Manager) ExemptHost(ctx context.Context, id, host string) error {
 	err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/exempt", map[string]string{"host": h}, nil)
 	var ce *controlError
 	if errors.As(err, &ce) && ce.status == http.StatusConflict && !l.exemptFull.Swap(true) {
-		m.log.Warn("the browser exempts no more hosts from the ad and tracker list: a listed page the agent opens stays blocked", "session", s.ID, "err", err)
+		m.log.Warn("the browser exempts no more hosts from the ad and tracker list: a listed page the agent opens stays blocked", "session", s.ID, "failure", controlFailure(err))
 	}
 	return err
 }
 
-// controlError is a browser's refusal on its control socket.
+// controlError is a browser's refusal on its control socket: numeric
+// status only, never the container's status text or response body, so
+// untrusted container output can't reach orchestrator logs (#270).
 type controlError struct {
 	status int
-	msg    string
 }
 
-func (e *controlError) Error() string { return e.msg }
+func (e *controlError) Error() string {
+	return fmt.Sprintf("the browser answered status %d", e.status)
+}
 
 // Blocked is how many connections the profile's running browser refused
 // for the ad and tracker list. ok is false when it can't be read.
@@ -173,8 +176,7 @@ func (m *Manager) controlWith(ctx context.Context, profile, method, path string,
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return &controlError{resp.StatusCode, fmt.Sprintf("the browser answered %s: %s", resp.Status, bytes.TrimSpace(msg))}
+		return &controlError{status: resp.StatusCode}
 	}
 	if out != nil && resp.StatusCode != http.StatusNoContent {
 		return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(out)

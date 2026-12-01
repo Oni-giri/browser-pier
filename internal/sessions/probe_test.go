@@ -807,7 +807,8 @@ func (f *fixture) holdEnd() (ending func() bool, release func()) {
 
 // A session that ends while OpenHelp waits for a probe refuses the help,
 // though it is still in the map as its final state is saved; so does
-// SetNeedsHelp. One that is only stopping keeps it, as its stop may fail.
+// SetNeedsHelp. One that began to stop refuses it too, though its stop
+// fails, and is put back Running.
 func TestHelpOnASessionThatIsEndingIsRefused(t *testing.T) {
 	for name, ask := range map[string]func(f *fixture, id string) error{
 		"OpenHelp":     func(f *fixture, id string) error { _, err := f.m.OpenHelp(id); return err },
@@ -846,13 +847,13 @@ func TestHelpOnASessionThatIsEndingIsRefused(t *testing.T) {
 	go func() { _, err := f.m.Stop(context.Background(), s.ID); stop <- err }()
 	eventually(t, "the stop to begin", func() bool { got, _ := f.m.Live("google"); return got.State == Stopping })
 	p.letGo()
-	if err := within(t, "OpenHelp", got); err != nil {
+	if err := within(t, "OpenHelp", got); !errors.Is(err, ErrNotRunning) {
 		t.Errorf("on a session that is stopping: %v", err)
 	}
 	if err := within(t, "the stop", stop); err == nil {
 		t.Error("the stop worked")
 	}
-	if got, _ := f.m.Live("google"); got.State != NeedsHelp {
+	if got, _ := f.m.Live("google"); got.State != Running {
 		t.Errorf("after the stop failed: %s", got.State)
 	}
 }

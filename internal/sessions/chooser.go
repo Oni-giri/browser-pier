@@ -102,7 +102,7 @@ func (m *Manager) restartChoosers(profile string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := m.control(ctx, profile, http.MethodPost, "/chooser/restart", nil, nil); err != nil {
-			m.log.Debug("restarting the file choosers' time limit", "profile", profile, "err", err)
+			m.log.Debug("restarting the file choosers' time limit", "profile", profile, "failure", controlFailure(err))
 		}
 	}()
 }
