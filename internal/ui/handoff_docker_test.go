@@ -55,7 +55,7 @@ func TestHandoffFitsAPhone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}}, f.m.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}}, f.m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestHandoffPageWaitsOutAStuckHandBack(t *testing.T) {
 	if _, err := f.db.Exec(`UPDATE handoffs SET expires_at = ? WHERE id = ?`, time.Now().Add(8*time.Second).UnixMilli(), h.ID); err != nil {
 		t.Fatal(err)
 	}
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}}, f.m.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}}, f.m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}

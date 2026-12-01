@@ -492,3 +492,237 @@ func TestHiddenTextSpendsNoBudget(t *testing.T) {
 		}
 	}
 }
+
+// TestMarkdownIframeOrigins checks that page_content Markdown resolves each
+// iframe's origin from its document (in-process DOM snapshot or out-of-process
+// DOM.describeNode + Target.getTargets) and falls back to "unknown origin"
+// rather than the raw src attribute.
+func TestMarkdownIframeOrigins(t *testing.T) {
+	cases := []struct {
+		name              string
+		src               string
+		docURL, remoteURL string
+		want, notWant     string
+	}{
+		{
+			name:   "same-origin in-process",
+			src:    "https://other.example/embed?x=1",
+			docURL: "https://news.example/frame?y=2",
+			want:   "[iframe: https://news.example]", notWant: "other.example",
+		},
+		{
+			name:      "out-of-process target",
+			src:       "https://initial.example/start?x=1",
+			remoteURL: "https://frame.example/landing?y=2",
+			want:      "[iframe: https://frame.example]", notWant: "initial.example",
+		},
+		{
+			name:   "about:srcdoc",
+			src:    "/embed?session=abc",
+			docURL: "about:srcdoc",
+			want:   "[iframe: about:srcdoc]", notWant: "session=abc",
+		},
+		{
+			name:   "about:blank",
+			src:    "/embed?session=abc",
+			docURL: "about:blank",
+			want:   "[iframe: about:blank]", notWant: "session=abc",
+		},
+		{
+			name:   "data document",
+			docURL: "data:text/html,<p>inline</p>",
+			want:   "[iframe: data:]", notWant: "inline",
+		},
+		{
+			name: "unresolved relative src",
+			src:  "/embed?session=abc",
+			want: "[iframe: unknown origin]", notWant: "session=abc",
+		},
+		{
+			name: "unresolved absolute src",
+			src:  "https://attr.example/page",
+			want: "[iframe: unknown origin]", notWant: "attr.example",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			vb := box(0, 0, 800, 200)
+			fr := el("iframe", "Iframe", "", vb)
+			if tc.src != "" {
+				fr.attr("src", tc.src)
+			}
+			fr.docURL, fr.remoteURL = tc.docURL, tc.remoteURL
+			f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Frames", box(0, 0, 1280, 800),
+				el("body", "", "", box(0, 0, 1280, 800), fr)), true)
+
+			out, err := f.text(TextIn{Format: "markdown"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("missing %q in\n%s", tc.want, out)
+			}
+			if strings.Contains(out, tc.notWant) {
+				t.Errorf("%q should not appear in\n%s", tc.notWant, out)
+			}
+			f.closedAfter()
+			checkContentSent(t, f.fb)
+		})
+	}
+
+	t.Run("tier priority and cap on DOM.describeNode", func(t *testing.T) {
+		f := newFixture(t)
+		var kids []*fnode
+		// Place more than maxDescribeFrames off-screen frames ahead of a visible one.
+		for i := range maxDescribeFrames + 6 {
+			fr := el("iframe", "Iframe", "", box(0, float64(2000+i*20), 100, 10)).attr("src", "https://attr.example/")
+			fr.remoteURL = "https://offscreen.example/embed"
+			kids = append(kids, fr)
+		}
+		visible := el("iframe", "Iframe", "", box(20, 40, 300, 200)).attr("src", "https://attr.example/")
+		visible.remoteURL = "https://visible.example/widget"
+		kids = append(kids, visible)
+
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Many", box(0, 0, 1280, 800),
+			el("body", "", "", box(0, 0, 1280, 4000), kids...)), true)
+		before := len(f.fb.Received())
+		out, err := f.text(TextIn{Format: "markdown"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "attr.example") {
+			t.Fatalf("raw src attribute appeared:\n%s", out)
+		}
+		if !strings.Contains(out, "[iframe: https://visible.example]") {
+			t.Fatalf("in-viewport iframe was not prioritized ahead of off-screen frames:\n%s", out)
+		}
+		if !strings.Contains(out, "[iframe: unknown origin]") {
+			t.Fatalf("frames past cap should fall back to unknown origin:\n%s", out)
+		}
+		targets, describes := 0, 0
+		for _, m := range f.fb.Received()[before:] {
+			switch m.Method {
+			case "Target.getTargets":
+				targets++
+			case "DOM.describeNode":
+				describes++
+			}
+		}
+		if targets > 2 {
+			t.Errorf("Target.getTargets called %d times, want at most 2", targets)
+		}
+		if describes != maxDescribeFrames {
+			t.Errorf("DOM.describeNode called %d times, want cap %d", describes, maxDescribeFrames)
+		}
+		f.closedAfter()
+		checkContentSent(t, f.fb)
+	})
+
+	t.Run("CDP error continues and renderer timeout aborts", func(t *testing.T) {
+		f := newFixture(t)
+		f.tools.quick = 40 * time.Millisecond
+		fr1 := el("iframe", "Iframe", "", box(0, 0, 100, 50)).attr("src", "https://attr1.example/")
+		fr1.remoteURL = "https://first.example/"
+		fr2 := el("iframe", "Iframe", "", box(0, 60, 100, 50)).attr("src", "https://attr2.example/")
+		fr2.remoteURL = "https://second.example/"
+		fr3 := el("iframe", "Iframe", "", box(0, 120, 100, 50)).attr("src", "https://attr3.example/")
+		fr3.remoteURL = "https://third.example/"
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Errors", box(0, 0, 1280, 800),
+			el("body", "", "", box(0, 0, 1280, 800), fr1, fr2, fr3)), true)
+
+		describes := 0
+		f.fb.intercept = func(_ *ftab, m cdptest.Message) (any, bool, error) {
+			if m.Method != "DOM.describeNode" {
+				return nil, false, nil
+			}
+			describes++
+			switch describes {
+			case 1:
+				return nil, true, cdptest.Error{Message: "No node with given id found"}
+			case 2:
+				return nil, true, cdptest.NoReply
+			}
+			return nil, false, nil
+		}
+		out, err := f.text(TextIn{Format: "markdown"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if describes != 2 {
+			t.Errorf("DOM.describeNode called %d times, want 2 (continue on CDP error, abort on timeout)", describes)
+		}
+		if strings.Count(out, "[iframe: unknown origin]") != 3 {
+			t.Errorf("expected 3 unknown-origin iframes:\n%s", out)
+		}
+		for _, bad := range []string{"attr1.example", "attr2.example", "attr3.example", "third.example"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("%q should not appear:\n%s", bad, out)
+			}
+		}
+		f.closedAfter()
+		checkContentSent(t, f.fb)
+	})
+
+	t.Run("Target.getTargets failure skips DOM.describeNode", func(t *testing.T) {
+		f := newFixture(t)
+		fr := el("iframe", "Iframe", "", box(0, 0, 100, 50)).attr("src", "https://attr.example/")
+		fr.remoteURL = "https://remote.example/"
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "TargetsFail", box(0, 0, 1280, 800),
+			el("body", "", "", box(0, 0, 1280, 800), fr)), true)
+
+		getTargetsCalls := 0
+		f.fb.browserIntercept = func(m cdptest.Message) (any, bool, error) {
+			if m.Method == "Target.getTargets" {
+				getTargetsCalls++
+				if getTargetsCalls >= 2 {
+					return nil, true, cdptest.Error{Message: "targets unavailable"}
+				}
+			}
+			return nil, false, nil
+		}
+		before := len(f.fb.Received())
+		out, err := f.text(TextIn{Format: "markdown"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range f.fb.Received()[before:] {
+			if m.Method == "DOM.describeNode" {
+				t.Errorf("DOM.describeNode should be skipped after Target.getTargets failure")
+			}
+		}
+		if !strings.Contains(out, "[iframe: unknown origin]") || strings.Contains(out, "attr.example") {
+			t.Errorf("unexpected output:\n%s", out)
+		}
+		f.closedAfter()
+		checkContentSent(t, f.fb)
+	})
+
+	t.Run("readability skips DOM.describeNode", func(t *testing.T) {
+		f := newFixture(t)
+		vb := box(0, 0, 800, 20)
+		fr := el("iframe", "Iframe", "", box(0, 100, 400, 200)).attr("src", "https://attr.example/")
+		fr.remoteURL = "https://remote.example/"
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Article", box(0, 0, 1280, 800),
+			el("body", "", "", vb,
+				el("article", "article", "", vb,
+					el("h1", "heading", "Story", vb, txt("Story", vb)),
+					el("p", "paragraph", "", vb, txt(prose, vb)),
+					fr))), true)
+		before := len(f.fb.Received())
+		out, err := f.text(TextIn{Format: "readability"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range f.fb.Received()[before:] {
+			if m.Method == "DOM.describeNode" {
+				t.Errorf("readability should not call DOM.describeNode")
+			}
+		}
+		if strings.Contains(out, "attr.example") || strings.Contains(out, "remote.example") {
+			t.Errorf("iframe origin appeared in readability:\n%s", out)
+		}
+		f.closedAfter()
+		checkContentSent(t, f.fb)
+	})
+}

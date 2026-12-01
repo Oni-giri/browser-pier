@@ -23,6 +23,8 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
+
+	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
 // Options say how viewers reach the relay.
@@ -38,20 +40,26 @@ type Options struct {
 	TURN TURN
 }
 
+// StreamOpener opens the H.264 stream for one session (sessions.Manager.LiveStream).
+// Returning an error wrapping sessions.ErrNotRunning tells the relay
+// the session has ended for good: it stops retrying and closes every
+// viewer watching that session.
+type StreamOpener func(ctx context.Context, session string) (io.ReadCloser, error)
+
 // Relay serves live views.
 type Relay struct {
 	api     *webrtc.API
-	socket  func(profile string) string // a profile's control socket
+	open    StreamOpener
 	turn    TURN
 	log     *slog.Logger
 	closers []io.Closer
 
 	mu      sync.Mutex
-	streams map[string]*stream // by profile, while someone watches
+	streams map[string]*stream // by session, while someone watches
 }
 
 // New starts listening on the live-view port.
-func New(o Options, socket func(profile string) string, log *slog.Logger) (*Relay, error) {
+func New(o Options, open StreamOpener, log *slog.Logger) (*Relay, error) {
 	me := &webrtc.MediaEngine{}
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
@@ -87,7 +95,7 @@ func New(o Options, socket func(profile string) string, log *slog.Logger) (*Rela
 	}
 	return &Relay{
 		api:     webrtc.NewAPI(webrtc.WithMediaEngine(me), webrtc.WithSettingEngine(se)),
-		socket:  socket,
+		open:    open,
 		turn:    o.TURN,
 		log:     log,
 		closers: []io.Closer{udp, tcp},
@@ -123,14 +131,36 @@ func (r *Relay) ICEServers(until time.Time, viewer string) []ICEServer {
 	return r.turn.Servers(until, viewer)
 }
 
-// Close stops listening.
+// Close stops listening, cancels every active stream pump and closes
+// active viewers.
 func (r *Relay) Close() error {
+	r.mu.Lock()
+	streams := make([]*stream, 0, len(r.streams))
+	var viewers []*Viewer
+	for id, st := range r.streams {
+		streams = append(streams, st)
+		for v := range st.viewers {
+			viewers = append(viewers, v)
+		}
+		delete(r.streams, id)
+	}
+	r.mu.Unlock()
+	for _, st := range streams {
+		st.cancel()
+	}
+	for _, v := range viewers {
+		v.Close()
+	}
 	var errs []error
 	for _, c := range r.closers {
 		errs = append(errs, c.Close())
 	}
 	return errors.Join(errs...)
 }
+
+// stopFlush gives pion's SCTP/DTLS transport a brief moment to send the
+// "stopped" message before tearing down the peer connection.
+var stopFlush = 50 * time.Millisecond
 
 // Viewer is one live view, connected or connecting.
 type Viewer struct {
@@ -140,6 +170,17 @@ type Viewer struct {
 	// is handed back (Handler.Offer).
 	gone     chan struct{}
 	goneOnce sync.Once
+	onGone   func()
+
+	// session and stream are set under Relay.mu when the viewer acquires
+	// its session's stream.
+	session string
+	stream  *stream
+
+	dcMu     sync.Mutex
+	dc       *webrtc.DataChannel
+	stopOnce sync.Once
+	stopped  atomic.Bool
 }
 
 // Done is closed when the viewer has gone.
@@ -153,7 +194,28 @@ func (v *Viewer) Gone() <-chan struct{} { return v.gone }
 func (v *Viewer) markGone() { v.goneOnce.Do(func() { close(v.gone) }) }
 
 // Close hangs up.
-func (v *Viewer) Close() { _ = v.pc.Close() }
+func (v *Viewer) Close() {
+	_ = v.pc.Close()
+	if v.onGone != nil {
+		v.onGone()
+	}
+}
+
+// Stop tells the viewer the browser stopped (if its input channel is
+// open) and hangs up. Safe to call more than once.
+func (v *Viewer) Stop() {
+	v.stopOnce.Do(func() {
+		v.stopped.Store(true)
+		v.dcMu.Lock()
+		dc := v.dc
+		v.dcMu.Unlock()
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
+			_ = dc.SendText(`{"type":"stopped"}`)
+			time.Sleep(stopFlush)
+		}
+		v.Close()
+	})
+}
 
 // InputLabel is the label of a viewer's input data channel (live.js).
 const InputLabel = "input"
@@ -171,27 +233,38 @@ type Input struct {
 	Closed func()
 }
 
-// Connect answers a viewer's SDP offer for profile's browser, with in
+// Connect answers a viewer's SDP offer for session's browser, with in
 // for its input channel.
-func (r *Relay) Connect(ctx context.Context, profile string, offer string, in Input) (*Viewer, string, error) {
+func (r *Relay) Connect(ctx context.Context, session string, offer string, in Input) (*Viewer, string, error) {
 	pc, err := r.api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return nil, "", err
 	}
 	v := &Viewer{pc: pc, closed: make(chan struct{}), gone: make(chan struct{})}
-	st := r.acquire(profile)
 	var once sync.Once
 	gone := func() {
 		once.Do(func() {
-			r.release(profile, st)
+			r.release(v)
 			close(v.closed)
 		})
 	}
+	v.onGone = gone
 	fail := func(err error) (*Viewer, string, error) {
 		_ = pc.Close()
 		gone()
+		if v.stopped.Load() {
+			return nil, "", sessions.ErrNotRunning
+		}
 		return nil, "", err
 	}
+	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
+		switch s {
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
+			_ = pc.Close()
+			gone()
+		}
+	})
+	st := r.acquire(session, v)
 	sender, err := pc.AddTrack(st.track)
 	if err != nil {
 		return fail(err)
@@ -213,6 +286,9 @@ func (r *Relay) Connect(ctx context.Context, profile string, offer string, in In
 			go func() { _ = dc.Close() }()
 			return
 		}
+		v.dcMu.Lock()
+		v.dc = dc
+		v.dcMu.Unlock()
 		reply := func(s string) { _ = dc.SendText(s) }
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			if in.Message != nil {
@@ -229,16 +305,16 @@ func (r *Relay) Connect(ctx context.Context, profile string, offer string, in In
 		if dc.ReadyState() == webrtc.DataChannelStateOpen {
 			opened()
 		}
-		if in.Closed != nil {
-			dc.OnClose(func() { go in.Closed() }) // it may wait: not on pion's goroutine
-		}
-	})
-	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		switch s {
-		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
-			_ = pc.Close()
-			gone()
-		}
+		dc.OnClose(func() {
+			v.dcMu.Lock()
+			if v.dc == dc {
+				v.dc = nil
+			}
+			v.dcMu.Unlock()
+			if in.Closed != nil {
+				go in.Closed() // it may wait: not on pion's goroutine
+			}
+		})
 	})
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
 		return fail(fmt.Errorf("bad offer: %w", err))
@@ -253,52 +329,105 @@ func (r *Relay) Connect(ctx context.Context, profile string, offer string, in In
 	}
 	select {
 	case <-gathered:
+	case <-v.closed:
+		return fail(sessions.ErrNotRunning)
 	case <-ctx.Done():
 		return fail(ctx.Err())
+	}
+	if v.stopped.Load() {
+		return fail(sessions.ErrNotRunning)
 	}
 	return v, pc.LocalDescription().SDP, nil
 }
 
-// stream is one browser's video, read while anyone watches.
-type stream struct {
-	track   *webrtc.TrackLocalStaticSample
-	viewers int
-	cancel  context.CancelFunc
+// End stops session's stream for good and closes every viewer watching
+// it, telling them the browser stopped.
+func (r *Relay) End(session string) {
+	r.mu.Lock()
+	st := r.streams[session]
+	r.mu.Unlock()
+	if st != nil {
+		r.endStream(session, st)
+	}
 }
 
-func (r *Relay) acquire(profile string) *stream {
+func (r *Relay) endStream(session string, st *stream) {
+	r.mu.Lock()
+	if st.stopped {
+		r.mu.Unlock()
+		return
+	}
+	st.stopped = true
+	if r.streams[session] == st {
+		delete(r.streams, session)
+	}
+	st.cancel()
+	viewers := make([]*Viewer, 0, len(st.viewers))
+	for v := range st.viewers {
+		v.stopped.Store(true)
+		viewers = append(viewers, v)
+	}
+	r.mu.Unlock()
+	for _, v := range viewers {
+		go v.Stop()
+	}
+}
+
+// stream is one session's video, read while anyone watches, until the
+// session ends.
+type stream struct {
+	track   *webrtc.TrackLocalStaticSample
+	viewers map[*Viewer]struct{}
+	cancel  context.CancelFunc
+	stopped bool
+}
+
+func (r *Relay) acquire(session string, v *Viewer) *stream {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := r.streams[profile]
+	st := r.streams[session]
 	if st == nil {
-		track, _ := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264}, "video", "browserpier-"+profile)
+		track, _ := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264}, "video", "browserpier-"+session)
 		ctx, cancel := context.WithCancel(context.Background())
-		st = &stream{track: track, cancel: cancel}
-		r.streams[profile] = st
-		go r.pump(ctx, profile, st)
+		st = &stream{track: track, viewers: map[*Viewer]struct{}{}, cancel: cancel}
+		r.streams[session] = st
+		go r.pump(ctx, session, st)
 	}
-	st.viewers++
+	v.session = session
+	v.stream = st
+	st.viewers[v] = struct{}{}
 	return st
 }
 
-func (r *Relay) release(profile string, st *stream) {
+func (r *Relay) release(v *Viewer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if st.viewers--; st.viewers <= 0 && r.streams[profile] == st {
+	st := v.stream
+	if st == nil {
+		return
+	}
+	delete(st.viewers, v)
+	if len(st.viewers) == 0 && r.streams[v.session] == st {
 		st.cancel()
-		delete(r.streams, profile)
+		delete(r.streams, v.session)
 	}
 }
 
-// pump reads the browser's H.264 stream and writes it to the track, one
-// frame per sample, reconnecting if the stream drops, until ctx ends.
-func (r *Relay) pump(ctx context.Context, profile string, st *stream) {
+// pump reads the session's H.264 stream and writes it to the track, one
+// frame per sample, reconnecting if the stream drops while the same
+// session is still live. Once the session ends (ErrNotRunning or ctx
+// cancelled by End), the pump stops for good and closes its viewers.
+func (r *Relay) pump(ctx context.Context, session string, st *stream) {
 	for ctx.Err() == nil {
-		err := r.pumpOnce(ctx, profile, st.track)
+		err := r.pumpOnce(ctx, session, st.track)
 		if ctx.Err() != nil {
 			return
 		}
-		r.log.Debug("live view stream ended; retrying", "profile", profile, "err", err)
+		if errors.Is(err, sessions.ErrNotRunning) {
+			r.endStream(session, st)
+			return
+		}
+		r.log.Debug("live view stream ended; retrying", "session", session, "err", err)
 		select {
 		case <-ctx.Done():
 			return
@@ -307,24 +436,42 @@ func (r *Relay) pump(ctx context.Context, profile string, st *stream) {
 	}
 }
 
-func (r *Relay) pumpOnce(ctx context.Context, profile string, track *webrtc.TrackLocalStaticSample) error {
-	sock := r.socket(profile)
-	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-	}}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://control/stream", nil)
+func (r *Relay) pumpOnce(ctx context.Context, session string, track *webrtc.TrackLocalStaticSample) error {
+	body, err := r.open(ctx, session)
 	if err != nil {
 		return err
 	}
-	resp, err := c.Do(req)
-	if err != nil {
-		return err
+	defer func() { _ = body.Close() }()
+	return writeFrames(body, track.WriteSample)
+}
+
+// socketStream opens GET /stream on the Unix socket returned by socket;
+// used by unit tests without a sessions.Manager.
+func socketStream(socket func(string) string) StreamOpener {
+	return func(ctx context.Context, id string) (io.ReadCloser, error) {
+		sock := socket(id)
+		c := &http.Client{Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+			},
+		}}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://control/stream", nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			c.CloseIdleConnections()
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			c.CloseIdleConnections()
+			return nil, fmt.Errorf("stream: %d", resp.StatusCode)
+		}
+		return resp.Body, nil
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("stream: %s", resp.Status)
-	}
-	return writeFrames(resp.Body, track.WriteSample)
 }
 
 var startCode = []byte{0, 0, 0, 1}

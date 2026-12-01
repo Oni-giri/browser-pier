@@ -60,7 +60,7 @@ func TestHandoffLiveViewThroughTURN(t *testing.T) {
 	// A third TURN server the phone can't reach (TEST-NET, which goes
 	// nowhere), as one a network blocks: the page mustn't wait it out.
 	turn := webrtc.TURN{URLs: []string{"turn:" + addr + "?transport=udp", "turn:" + addr + "?transport=tcp", "turn:192.0.2.1:3478?transport=tcp"}, Secret: secret}
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{ip}, TURN: turn}, f.m.Layout().ControlSocket, log)
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{ip}, TURN: turn}, f.m.LiveStream, log)
 	if err != nil {
 		t.Fatal(err)
 	}
