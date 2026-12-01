@@ -19,7 +19,7 @@ import (
 // test sends control messages through as BrowserPier would. It is served
 // inside live.js.
 const fakePeer = `window.RTCPeerConnection = class {
-  constructor() { this.iceGatheringState = "complete"; this.connectionState = "new"; this.localDescription = { sdp: "fake" }; }
+  constructor() { this.iceGatheringState = "complete"; this.connectionState = "new"; this.localDescription = { sdp: "fake" }; window.pc = this; }
   addTransceiver() {}
   createDataChannel() {
     const dc = { readyState: "open", send() {} };
@@ -143,4 +143,15 @@ func TestLiveViewPillIsOrangeOnlyWhileHelpIsNeeded(t *testing.T) {
 	step("needs help a fifth time", needsHelp, nil, true)
 	step("stopped after needing help", map[string]any{"state": "stopped"}, nil, false)
 	step("starting", map[string]any{"state": "starting"}, nil, false)
+
+	// #278: if the peer closes just before handingBack is set, the 3 s
+	// reload timer must re-check handingBack inside its callback and NOT
+	// reload the page.
+	b.Eval(`window.__noReload = "stay"; window.pc.connectionState = "closed"; window.pc.onconnectionstatechange();`)
+	time.Sleep(300 * time.Millisecond)
+	b.Eval(`document.body.dataset.handingBack = ""`)
+	time.Sleep(3500 * time.Millisecond)
+	if got := b.Eval(`window.__noReload || ""`); got != "stay" {
+		t.Fatalf("live.js reloaded the page 3 s after entering handingBack (window.__noReload=%q)", got)
+	}
 }

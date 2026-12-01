@@ -216,6 +216,17 @@ func SessionFromContext(ctx context.Context) (AdminSession, bool) {
 	return s, ok
 }
 
+// ErrClosing is the cancellation cause set on in-flight request contexts
+// as BrowserPier shuts down (cmd/browserpier's serve), so handlers can
+// answer 503 instead of treating a cancelled database query as 403/500.
+var ErrClosing = errors.New("BrowserPier is shutting down")
+
+// ShuttingDown reports whether ctx ended because BrowserPier is shutting
+// down, not because its client went away.
+func ShuttingDown(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), ErrClosing)
+}
+
 // RequireAdmin lets through requests from a signed-in browser. Others go
 // to the sign-in page (or setup, before there is a password).
 func (w *Web) RequireAdmin(next http.Handler) http.Handler {
@@ -231,6 +242,10 @@ func (w *Web) RequireAdmin(next http.Handler) http.Handler {
 		}
 		s, err := w.admin.Session(r.Context(), c.Value)
 		if err != nil {
+			if ShuttingDown(r.Context()) {
+				http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+				return
+			}
 			if err != ErrNoSession { //nolint:errorlint // sentinel
 				w.log.Error("checking an admin session", "err", err)
 			}
@@ -273,6 +288,10 @@ func (w *Web) RequireToken(next http.Handler) http.Handler {
 		}
 		t, err := w.tokens.Authenticate(r.Context(), secret)
 		if err != nil {
+			if ShuttingDown(r.Context()) {
+				jsonError(rw, http.StatusServiceUnavailable, ErrClosing.Error())
+				return
+			}
 			if err != ErrInvalidToken { //nolint:errorlint // sentinel
 				w.log.Error("checking an agent token", "err", err)
 				jsonError(rw, http.StatusInternalServerError, "couldn't check the token")
