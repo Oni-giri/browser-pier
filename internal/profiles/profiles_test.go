@@ -257,7 +257,7 @@ func TestImportState(t *testing.T) {
 	if err := s.SetImportState(ctx, "seed", "bogus"); err == nil {
 		t.Fatal("accepted invalid import state")
 	}
-	if err := s.SetImportState(ctx, "missing", ImportInterrupted); err != ErrNotFound {
+	if err := s.SetImportState(ctx, "missing", ImportInterrupted); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing profile = %v, want ErrNotFound", err)
 	}
 }
