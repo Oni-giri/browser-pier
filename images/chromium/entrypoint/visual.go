@@ -382,7 +382,7 @@ func (v *visual) perform(w http.ResponseWriter, r *http.Request, kb keyboard, bu
 			v.shortcutAt = v.now()
 		}
 	}()
-	if err := v.runAll(ctx, build(func() hand { return v.pointer(ctx) })); err != nil {
+	if err := v.runAll(ctx, build(func() hand { return v.pointer(ctx) }), false); err != nil {
 		var no refusal
 		if errors.As(err, &no) {
 			http.Error(w, no.Error(), http.StatusConflict)
@@ -396,10 +396,27 @@ func (v *visual) perform(w http.ResponseWriter, r *http.Request, kb keyboard, bu
 }
 
 // runAll runs xdotool commands in turn, with v.mu held, as perform says:
-// a check that refuses stops the rest (nothing is held between runs, so
-// there is no release to run); a run that fails, or a request that ends,
-// stops the rest and runs the failed run's release.
-func (v *visual) runAll(ctx context.Context, cmds []xcmd) error {
+// any button or key left held by an earlier failed release is released
+// first; a check that refuses stops the rest (nothing is held between
+// runs, so there is no release to run); a run that fails, or a request
+// that ends, stops the rest and runs the failed run's release (retrying
+// once, and keeping what's held if both fail so the next input or lift
+// releases it, #270). liveLocked says whether the caller already holds
+// v.live.mu.
+func (v *visual) runAll(ctx context.Context, cmds []xcmd, liveLocked bool) error {
+	withLive := func(f func() error) error {
+		if v.live == nil {
+			return nil
+		}
+		if !liveLocked {
+			v.live.mu.Lock()
+			defer v.live.mu.Unlock()
+		}
+		return f()
+	}
+	if err := withLive(func() error { return v.live.releaseAgentLocked(ctx, v.run) }); err != nil {
+		return err
+	}
 	for _, c := range cmds {
 		err := ctx.Err()
 		switch {
@@ -415,7 +432,15 @@ func (v *visual) runAll(ctx context.Context, cmds []xcmd) error {
 		}
 		if err != nil {
 			if len(c.release) > 0 {
-				_, _ = v.run(context.WithoutCancel(ctx), "xdotool", c.release...)
+				rctx := context.WithoutCancel(ctx)
+				if _, rerr := v.run(rctx, "xdotool", c.release...); rerr != nil {
+					if _, rerr = v.run(rctx, "xdotool", c.release...); rerr != nil {
+						_ = withLive(func() error {
+							v.live.noteAgentHeldLocked(c.release)
+							return nil
+						})
+					}
+				}
 			}
 			return err
 		}
@@ -859,7 +884,7 @@ func (v *visual) typeKeys(w http.ResponseWriter, r *http.Request, kb keyboard, b
 			return
 		}
 	}
-	if err := v.runAll(ctx, build()); err != nil {
+	if err := v.runAll(ctx, build(), kb == personAction); err != nil {
 		http.Error(w, "input failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -898,7 +923,7 @@ func (v *visual) typeBatch(ctx context.Context, conn keymapConn, open func() (ke
 	if !now {
 		cmds = v.humanType(string(b.text))
 	}
-	return true, v.runAll(ctx, cmds)
+	return true, v.runAll(ctx, cmds, true)
 }
 
 type scrollRequest struct {

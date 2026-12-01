@@ -221,8 +221,8 @@ func TestDragReleasesTheButtonWhenItFails(t *testing.T) {
 	if rec := serveVisual(v, http.MethodPost, "/input/drag", `{"from": {"x": 1, "y": 1}, "to": {"x": 2, "y": 2}, "button": "middle"}`); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("failing drag: %d", rec.Code)
 	}
-	if len(*calls) != 2 || strings.Join((*calls)[1].args, " ") != "mouseup 2" {
-		t.Fatalf("calls %v, want a mouseup after the failed drag", *calls)
+	if len(*calls) != 3 || strings.Join((*calls)[1].args, " ") != "mouseup 2" || strings.Join((*calls)[2].args, " ") != "mouseup 2" {
+		t.Fatalf("calls %v, want mouseup retried once after the failed drag", *calls)
 	}
 }
 
@@ -865,7 +865,7 @@ func TestInstantKeysReleaseWhenCutShort(t *testing.T) {
 	if rec := serveVisual(v, http.MethodPost, "/input/key", `{"keys": ["ctrl+l", "a"], "pace": "instant"}`); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("key: %d %s", rec.Code, rec.Body)
 	}
-	if len(*calls) != 2 || strings.Join((*calls)[1].args, " ") != "keyup ctrl+l a" {
+	if len(*calls) != 3 || strings.Join((*calls)[1].args, " ") != "keyup ctrl+l a" || strings.Join((*calls)[2].args, " ") != "keyup ctrl+l a" {
 		t.Fatalf("calls %v", *calls)
 	}
 }
@@ -954,4 +954,121 @@ func TestPersonTypeDrainsTheLiveView(t *testing.T) {
 	if len(v.live.held) != 0 || v.live.x != nil {
 		t.Fatalf("held %v, live xdotool still running %v", v.live.held, v.live.x != nil)
 	}
+}
+
+// TestAgentFailedReleaseRetriesAndStaysHeldUntilSent (#270): when an
+// agent's Visual input fails mid-drag or mid-key, its release is retried
+// once; if both release attempts fail, the held button/key is kept until
+// a release succeeds (before the next person event, fenced lift, or next
+// agent action).
+func TestAgentFailedReleaseRetriesAndStaysHeldUntilSent(t *testing.T) {
+	dragBody := `{"from":{"x":10,"y":10},"to":{"x":100,"y":100},"pace":"instant"}`
+
+	t.Run("retry succeeds on second attempt", func(t *testing.T) {
+		v, calls := newTestVisual(false)
+		releaseTries := 0
+		v.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			*calls = append(*calls, call{name, args})
+			if len(args) > 0 && args[0] == "mouseup" {
+				releaseTries++
+				if releaseTries == 1 {
+					return nil, errors.New("transient xdotool error")
+				}
+				return nil, nil
+			}
+			return nil, errors.New("drag interrupted")
+		}
+		if rec := serveVisual(v, http.MethodPost, "/input/drag", dragBody); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("drag: %d %s", rec.Code, rec.Body)
+		}
+		if releaseTries != 2 {
+			t.Fatalf("release tries = %d, want 2", releaseTries)
+		}
+		if len(v.live.held) != 0 || len(v.live.lost) != 0 {
+			t.Fatalf("left held %v / lost %v after retry succeeded", v.live.held, v.live.lost)
+		}
+	})
+
+	t.Run("both release tries fail; person's first live event releases it first", func(t *testing.T) {
+		v, _ := newTestVisual(false)
+		v.run = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, errors.New("xdotool failed")
+		}
+		if rec := serveVisual(v, http.MethodPost, "/input/drag", dragBody); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("drag: %d %s", rec.Code, rec.Body)
+		}
+		if _, ok := v.live.held["b1"]; !ok || !v.live.lost["b1"] {
+			t.Fatalf("expected b1 held & lost, got held=%v lost=%v", v.live.held, v.live.lost)
+		}
+
+		// A person takes control and moves the mouse: mouseup 1 goes first.
+		x := &fakeXdotool{}
+		v.live.start = func() (*xdo, error) { return x.proc(), nil }
+		if rec := post(v.live.events, `[{"t":"move","x":50,"y":60}]`); rec.Code != http.StatusNoContent {
+			t.Fatalf("live move: %d %s", rec.Code, rec.Body)
+		}
+		got := strings.TrimSpace(x.buf.String())
+		if !strings.HasPrefix(got, "mouseup 1\nmousemove 50 60") {
+			t.Fatalf("live xdotool got %q, want mouseup 1 before mousemove", got)
+		}
+	})
+
+	t.Run("both release tries fail; next agent action releases it first", func(t *testing.T) {
+		v, calls := newTestVisual(false)
+		fail := true
+		v.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			*calls = append(*calls, call{name, args})
+			if fail {
+				return nil, errors.New("xdotool failed")
+			}
+			return nil, nil
+		}
+		if rec := serveVisual(v, http.MethodPost, "/input/drag", dragBody); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("drag: %d %s", rec.Code, rec.Body)
+		}
+		*calls = nil
+		fail = false
+		if rec := serveVisual(v, http.MethodPost, "/input/click", `{"x":20,"y":30,"pace":"instant"}`); rec.Code != http.StatusNoContent {
+			t.Fatalf("click: %d %s", rec.Code, rec.Body)
+		}
+		if len(*calls) < 2 || strings.Join((*calls)[0].args, " ") != "mouseup 1" || (*calls)[1].args[0] != "mousemove" {
+			t.Fatalf("calls = %v, want mouseup 1 before click", *calls)
+		}
+		if len(v.live.held) != 0 {
+			t.Fatalf("b1 still held: %v", v.live.held)
+		}
+	})
+
+	t.Run("failed key release is cleared by fenced lift", func(t *testing.T) {
+		v, calls := newTestVisual(false)
+		fail := true
+		v.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			*calls = append(*calls, call{name, args})
+			if fail {
+				return nil, errors.New("xdotool failed")
+			}
+			return nil, nil
+		}
+		if rec := serveVisual(v, http.MethodPost, "/input/key", `{"keys":["ctrl+a"],"pace":"instant"}`); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("key: %d %s", rec.Code, rec.Body)
+		}
+		if _, ok := v.live.held["kctrl+a"]; !ok {
+			t.Fatalf("expected kctrl+a held, got %v", v.live.held)
+		}
+		*calls = nil
+		fail = false
+		req := httptest.NewRequest(http.MethodPost, "/input/release", nil)
+		req.Header.Set(fenceHeader, "1")
+		rec := httptest.NewRecorder()
+		v.live.release(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("fenced release: %d %s", rec.Code, rec.Body)
+		}
+		if len(*calls) != 1 || strings.Join((*calls)[0].args, " ") != "keyup ctrl+a" {
+			t.Fatalf("fenced release calls = %v, want keyup ctrl+a", *calls)
+		}
+		if len(v.live.held) != 0 {
+			t.Fatalf("still held after fenced lift: %v", v.live.held)
+		}
+	})
 }

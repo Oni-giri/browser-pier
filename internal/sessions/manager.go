@@ -1649,7 +1649,28 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 			// the person gets the browser. New ones are refused from now
 			// on.
 			l.cancelAllLocked(ErrHandedOver)
+			stops := l.stops
+			epoch := l.sess.helpEpoch
 			m.waitLeasesLocked(l)
+			if m.findLocked(l.sess.ID) != l || l.sess.State != NeedsHelp || l.sess.helpEpoch != epoch || l.stops != stops {
+				// A stop began meanwhile (even one that failed and put the
+				// browser back before this woke), or this help was ended:
+				// refuse so no handoff opens on a stopping browser (#270).
+				if m.findLocked(l.sess.ID) == l && l.sess.helpEpoch == epoch {
+					switch {
+					case l.sess.State == NeedsHelp:
+						l.sess.State = Running
+						l.sess.UpdatedAt = m.now()
+						if err := updateSession(context.Background(), m.db, l.sess); err != nil {
+							m.log.Error("saving session state", "session", l.sess.ID, "err", err)
+						}
+						m.regateLocked(l)
+					case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
+						l.stopPrev = Running
+					}
+				}
+				return l.sess, ErrNotRunning
+			}
 		}
 		if to == Running {
 			l.lastActivity = m.now() // idle time starts at hand-back

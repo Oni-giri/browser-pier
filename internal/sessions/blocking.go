@@ -67,7 +67,7 @@ func (m *Manager) writeBlockFile(profile string, on bool) (bool, error) {
 func (m *Manager) allowAds(ctx context.Context, l *live) Session {
 	s := m.snapshot(l)
 	if err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/blocking/off", nil, nil); err != nil {
-		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "err", err)
+		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "failure", controlFailure(err))
 		return s
 	}
 	_ = m.update(l, func(s *Session) { s.BlockAds = false })
@@ -114,7 +114,7 @@ func (m *Manager) ExemptHost(ctx context.Context, id, host string) error {
 	err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/exempt", map[string]string{"host": h}, nil)
 	var ce *controlError
 	if errors.As(err, &ce) && ce.status == http.StatusConflict && !l.exemptFull.Swap(true) {
-		m.log.Warn("the browser exempts no more hosts from the ad and tracker list: a listed page the agent opens stays blocked", "session", s.ID, "err", err)
+		m.log.Warn("the browser exempts no more hosts from the ad and tracker list: a listed page the agent opens stays blocked", "session", s.ID, "failure", controlFailure(err))
 	}
 	return err
 }

@@ -200,3 +200,40 @@ func TestExemptHostRefusesPublicSuffixesAndWarnsWhenFull(t *testing.T) {
 		t.Errorf("%d warnings, want 1:\n%s", n, logs.String())
 	}
 }
+
+// TestBlockingWarningsNeverLogContainerText (#270): control socket
+// warnings in blocking.go log only the failure category/numeric status,
+// never text from the container's HTTP response body.
+func TestBlockingWarningsNeverLogContainerText(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	f.m.SetBlocklist(func() []byte { return []byte("# browserpier domain set 1\nads.example.com\n") })
+	const marker = "CONTAINER-INJECTED-MARKER-270"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("POST /proxy/exempt", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "refused: "+marker, http.StatusConflict)
+	})
+	mux.HandleFunc("POST /proxy/blocking/off", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom: "+marker, http.StatusInternalServerError)
+	})
+	f.rt.Control = mux
+	var logs bytes.Buffer
+	f.m.log = slog.New(slog.NewTextHandler(&logs, nil))
+	s := f.start(f.m)
+
+	if err := f.m.ExemptHost(ctx, s.ID, "ads.example.com"); err == nil {
+		t.Fatal("expected 409 error from ExemptHost")
+	}
+	if _, _, err := f.m.StartWith(ctx, "google", StartOptions{AllowAds: true}); err != nil {
+		t.Fatalf("StartWith AllowAds: %v", err)
+	}
+	out := logs.String()
+	if strings.Contains(out, marker) {
+		t.Fatalf("container body marker leaked into orchestrator log:\n%s", out)
+	}
+	if !strings.Contains(out, "status 409") || !strings.Contains(out, "status 500") {
+		t.Fatalf("expected numeric statuses in warnings:\n%s", out)
+	}
+}
