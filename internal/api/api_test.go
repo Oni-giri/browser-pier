@@ -874,3 +874,45 @@ func TestSessionWithoutAdBlocking(t *testing.T) {
 		t.Fatalf("a plain start doesn't block: %d %+v", code, gh)
 	}
 }
+
+func TestStartSessionFresh(t *testing.T) {
+	f := newFixture(t)
+	chrome := filepath.Join(f.m.Layout().ProfileDir("google"), "chrome")
+	write := func(rel string) {
+		t.Helper()
+		p := filepath.Join(chrome, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Default/Sessions/Session_1")
+	write("Default/Cookies")
+
+	var s sessionJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile": "google", "fresh": true}`, &s); code != http.StatusCreated || s.Attached {
+		t.Fatalf("fresh start: %d %+v", code, s)
+	}
+	if _, err := os.Stat(filepath.Join(chrome, "Default", "Sessions", "Session_1")); !os.IsNotExist(err) {
+		t.Fatalf("fresh start kept saved tabs: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(chrome, "Default", "Cookies")); err != nil {
+		t.Fatalf("fresh start removed cookies: %v", err)
+	}
+	act := f.m.Activity(s.ID)
+	if len(act) == 0 || act[0].What != "Started the browser clean" {
+		t.Errorf("activity = %+v, want Started the browser clean", act)
+	}
+
+	// Asking for fresh while already running attaches without disturbing the session.
+	write("Default/Sessions/Session_2")
+	var again sessionJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile": "google", "fresh": true}`, &again); code != http.StatusOK || !again.Attached || again.ID != s.ID {
+		t.Fatalf("fresh start while running: %d %+v", code, again)
+	}
+	if _, err := os.Stat(filepath.Join(chrome, "Default", "Sessions", "Session_2")); err != nil {
+		t.Fatalf("attaching with fresh removed running session files: %v", err)
+	}
+}

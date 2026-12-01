@@ -74,8 +74,9 @@ const (
 // the browser answers 200 with the fence, having refused whatever of
 // that takeover is still on its way and run the live input it had
 // queued; each cleanup (the lift, the clipboard's emptying) names its
-// takeover, leaving a later one alone (PROJ-196).
-const Spec = "12"
+// takeover, leaving a later one alone (PROJ-196); 13 caps restored tabs at
+// graceful stop to the 5 most recently active ones (#210).
+const Spec = "13"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
