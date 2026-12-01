@@ -635,32 +635,59 @@ func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 // snapshot into hundreds of CDP round-trips.
 const maxDescribeFrames = 32
 
+// frameRef is an unresolved iframe waiting for its document origin to be
+// read via DOM.describeNode and Target.getTargets.
+type frameRef struct {
+	backend int64
+	tier    int
+	origin  string
+}
+
 // resolveFrameOrigins resolves the document origin of out-of-process
 // iframes (whose documents aren't in DOMSnapshot.captureSnapshot) using
 // one Target.getTargets call and DOM.describeNode per unresolved frame,
-// up to maxDescribeFrames (#197). Unresolved frames keep name == "" and
-// render as "unknown origin", never falling back to src.
+// up to maxDescribeFrames. Unresolved frames keep name == "" and render
+// as "unknown origin", never falling back to src.
 func (c *call) resolveFrameOrigins(ctx context.Context, items []item) {
-	var unresolved []int
+	var indices []int
+	var frames []frameRef
 	for i := range items {
 		if items[i].iframe && items[i].name == "" && items[i].backend != 0 {
-			unresolved = append(unresolved, i)
+			indices = append(indices, i)
+			frames = append(frames, frameRef{backend: items[i].backend, tier: items[i].tier})
 		}
 	}
-	if len(unresolved) == 0 {
+	if len(frames) == 0 {
 		return
+	}
+	c.resolveFrames(ctx, frames)
+	for i, idx := range indices {
+		items[idx].name = frames[i].origin
+	}
+}
+
+// resolveFrames fills origin on each frameRef using one Target.getTargets
+// call and DOM.describeNode per frame, prioritized by tier and capped at
+// maxDescribeFrames.
+func (c *call) resolveFrames(ctx context.Context, frames []frameRef) {
+	if len(frames) == 0 {
+		return
+	}
+	order := make([]int, len(frames))
+	for i := range frames {
+		order[i] = i
 	}
 	// Resolve modal, viewport and main frames before off-screen siblings
 	// so off-screen iframes can't exhaust maxDescribeFrames ahead of them.
-	slices.SortStableFunc(unresolved, func(a, b int) int {
-		return items[a].tier - items[b].tier
+	slices.SortStableFunc(order, func(a, b int) int {
+		return frames[a].tier - frames[b].tier
 	})
 	targets := c.iframeTargets(ctx)
 	if targets == nil {
 		return
 	}
 	described := 0
-	for _, idx := range unresolved {
+	for _, idx := range order {
 		if ctx.Err() != nil || described >= maxDescribeFrames {
 			return
 		}
@@ -673,7 +700,7 @@ func (c *call) resolveFrameOrigins(ctx context.Context, items []item) {
 				} `json:"contentDocument"`
 			} `json:"node"`
 		}
-		if err := c.renderer(ctx, c.t.quick, "DOM.describeNode", map[string]any{"backendNodeId": items[idx].backend}, &d); err != nil {
+		if err := c.renderer(ctx, c.t.quick, "DOM.describeNode", map[string]any{"backendNodeId": frames[idx].backend}, &d); err != nil {
 			var ce *cdp.Error
 			if errors.As(err, &ce) {
 				// One iframe node may have disappeared mid-read; try the rest.
@@ -690,7 +717,7 @@ func (c *call) resolveFrameOrigins(ctx context.Context, items []item) {
 		if raw == "" && d.Node.FrameID != "" {
 			raw = targets[d.Node.FrameID]
 		}
-		items[idx].name = frameAddress(raw)
+		frames[idx].origin = frameAddress(raw)
 	}
 }
 
@@ -1068,24 +1095,12 @@ func control(n *axNode, role string, d *dom, ni int, tier int) item {
 
 // docFrameOrigin is an in-process iframe's document origin from the DOM
 // snapshot, or "" when its document isn't in d.sub (out of process or
-// unknown). Never falls back to the page-controlled src attribute (#197).
+// unknown).
 func docFrameOrigin(d *dom, ni int) string {
 	if di, ok := d.sub[ni]; ok && di > 0 && di < len(d.s.Documents) {
 		return frameAddress(d.str(d.s.Documents[di].DocumentURL))
 	}
 	return ""
-}
-
-// frameOrigin is an iframe's origin for page_content: its document's, else its src's.
-func frameOrigin(d *dom, ni int) string {
-	raw := ""
-	if di, ok := d.sub[ni]; ok && di > 0 && di < len(d.s.Documents) {
-		raw = d.str(d.s.Documents[di].DocumentURL)
-	}
-	if raw == "" {
-		raw, _ = d.attr(ni, "src")
-	}
-	return origin(cutBytes(raw, maxURL))
 }
 
 // textOnly reads a page's text from the DOM snapshot alone, for pages too

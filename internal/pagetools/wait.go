@@ -164,7 +164,8 @@ type waiter struct {
 // "already true when wait started: …" when the first look, before any
 // sleep, finds it so (the agent waited for what was already there, often
 // its own text echoed), else "waited 1.4 s for …", or "timed out after
-// 10 s waiting for …" with, for a ref, what it is now (PROJ-122).
+// 10 s waiting for …" with, for a ref awaited visible, a target,
+// url_change or load, what it is now (PROJ-122).
 func (t *Tools) WaitFor(ctx context.Context, s sessions.Session, who Caller, in WaitIn) (string, error) {
 	conds := 0
 	for _, set := range []bool{in.Text != "", in.Ref != "", in.Target != "", in.URLChange, in.Load} {
@@ -280,9 +281,15 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 		var href string
 		err := c.eval(ctx, jsHref, &href)
 		if errors.Is(err, cdp.ErrWorldGone) {
-			return waitCheck{}, nil // still navigating: look again
+			return waitCheck{now: "the tab is loading another page"}, nil
 		}
-		return waitCheck{ok: err == nil && href != w.startURL}, err
+		if err != nil {
+			return waitCheck{}, err
+		}
+		if href != w.startURL {
+			return waitCheck{ok: true}, nil
+		}
+		return waitCheck{now: "the address hasn't changed"}, nil
 	case in.Text != "":
 		arg, _ := json.Marshal(in.Text)
 		var ok bool

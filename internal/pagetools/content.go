@@ -32,7 +32,7 @@ var contentAllowList = cdp.NewAllowList("content endpoints",
 	// The active tab is found as the page tools find it: its visibility,
 	// read in an isolated world (its `this`, then a function on it).
 	"Runtime.evaluate", "Runtime.callFunctionOn",
-	"DOMSnapshot.captureSnapshot", "Page.printToPDF",
+	"DOM.describeNode", "DOMSnapshot.captureSnapshot", "Page.printToPDF",
 )
 
 // ContentAllowedMethods lists the CDP methods the content endpoints may
@@ -141,16 +141,8 @@ func (t *Tools) Text(ctx context.Context, s sessions.Session, who Caller, in Tex
 			return "", err
 		}
 		defer release()
-		root, cut, base, pageURL, title, err := c.readTree(c.lease.Ctx)
+		root, cut, base, pageURL, title, err := c.readTree(c.lease.Ctx, in.Format == "markdown")
 		if err != nil {
-			return "", err
-		}
-		// A Cloudflare challenge (PROJ-120) is looked for in the isolated
-		// world, as the page tools look for it; the text doesn't depend
-		// on it, so a look that fails leaves the note out, not the page.
-		if pi, err := c.info(c.lease.Ctx); err == nil {
-			c.noteChallenge(pi.CF)
-		} else if c.lease.Ctx.Err() != nil {
 			return "", err
 		}
 		// Rendering is linear, but a handoff, a stop or the caller going
@@ -249,11 +241,20 @@ func openFence(s string, offset int) string {
 	return open
 }
 
+// contentFrame pairs a rendered iframe node with its unresolved frameRef
+// so out-of-process iframe origins can be filled in after contentTree.
+type contentFrame struct {
+	node  *pagetext.Node
+	frame frameRef
+}
+
 // readTree takes a DOM snapshot of the active tab and turns what it lays
 // out into a pagetext tree, with the page's URL and title. The tab's
 // document is checked before and after: a snapshot that straddles a
-// navigation is taken again, once.
-func (c *call) readTree(ctx context.Context) (*pagetext.Node, bool, *url.URL, string, string, error) {
+// navigation is taken again, once. When resolveFrames is true,
+// out-of-process iframe origins are resolved via DOM.describeNode and
+// Target.getTargets.
+func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node, bool, *url.URL, string, string, error) {
 	for try := 0; ; try++ {
 		_, before, _, err := c.frameTree(ctx, c.tgt)
 		if err != nil {
@@ -273,15 +274,44 @@ func (c *call) readTree(ctx context.Context) (*pagetext.Node, bool, *url.URL, st
 			}
 			return nil, false, nil, "", "", &Error{Status: http.StatusConflict, Msg: "the page kept changing while it was read; try again"}
 		}
+		// A Cloudflare challenge (PROJ-120) and viewport bounds for
+		// prioritizing out-of-process iframe lookups are read in the
+		// isolated world; the text doesn't depend on this, so a look
+		// that fails leaves the note out, not the page.
+		var view [4]float64
+		if pi, err := c.info(ctx); err == nil {
+			c.noteChallenge(pi.CF)
+			view = [4]float64{pi.X, pi.Y, pi.W, pi.H}
+		} else if ctx.Err() != nil {
+			return nil, false, nil, "", "", err
+		}
 		doc := &d.s.Documents[0]
 		pageURL := d.str(doc.DocumentURL)
 		base, err := url.Parse(d.str(doc.BaseURL))
 		if err != nil || !base.IsAbs() {
 			base, _ = url.Parse(pageURL)
 		}
-		tree, cut, err := contentTree(ctx, d)
+		tree, cut, unresolved, err := contentTree(ctx, d, view)
+		if err != nil {
+			return nil, false, nil, "", "", err
+		}
+		if resolveFrames && len(unresolved) > 0 {
+			frames := make([]frameRef, len(unresolved))
+			for i, u := range unresolved {
+				frames[i] = u.frame
+			}
+			c.resolveFrames(ctx, frames)
+			if err := ctx.Err(); err != nil {
+				return nil, false, nil, "", "", err
+			}
+			for i, u := range unresolved {
+				if frames[i].origin != "" {
+					u.node.Attrs["src"] = pagetext.CutAttr("src", frames[i].origin)
+				}
+			}
+		}
 		c.title = d.str(doc.Title)
-		return tree, cut, base, pageURL, c.title, err
+		return tree, cut, base, pageURL, c.title, nil
 	}
 }
 
@@ -320,7 +350,7 @@ var contentAttrs = map[string]bool{"href": true, "src": true, "alt": true, "clas
 // to its cap and texts are read against one budget for the page
 // (pagetext.TextBudget): the work is linear in the nodes, however many
 // share one long string. It stops with ctx's error when ctx ends.
-func contentTree(ctx context.Context, d *dom) (*pagetext.Node, bool, error) {
+func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, bool, []contentFrame, error) {
 	doc := d.s.Documents[0]
 	types := doc.Nodes.NodeType
 	// Which texts are shown, then, bottom-up (a parent comes before its
@@ -330,13 +360,15 @@ func contentTree(ctx context.Context, d *dom) (*pagetext.Node, bool, error) {
 	// text must not push visible text out.
 	texts := make([]string, len(types))
 	shown := make([]bool, len(types))
-	under := make([]bool, len(types))  // under a skipped element
-	boiler := make([]bool, len(types)) // under navigation, a form…: its own budget
+	under := make([]bool, len(types))   // under a skipped element
+	boiler := make([]bool, len(types))  // under navigation, a form…: its own budget
+	inModal := make([]bool, len(types)) // inside an open modal dialog
+	inMain := make([]bool, len(types))  // inside a main landmark
 	budget, boilerBudget, truncated := pagetext.TextBudget, pagetext.MaxText, false
 	for i, typ := range types {
 		if i%4096 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, false, err
+				return nil, false, nil, err
 			}
 		}
 		p := d.parent(i)
@@ -345,13 +377,30 @@ func contentTree(ctx context.Context, d *dom) (*pagetext.Node, bool, error) {
 			continue
 		}
 		inBoiler := p >= 0 && p < len(boiler) && boiler[p]
+		inModal[i] = p >= 0 && p < len(inModal) && inModal[p]
+		inMain[i] = p >= 0 && p < len(inMain) && inMain[p]
 		switch typ {
 		case 1:
 			_, shown[i] = d.layout[i]
 			tag := localName(d.name(i))
 			under[i] = pagetext.Skipped(tag)
 			role, _ := d.attr(i, "role")
-			boiler[i] = inBoiler || pagetext.Boilerplate(tag, cutBytes(role, 64))
+			roleCut := cutBytes(role, 64)
+			boiler[i] = inBoiler || pagetext.Boilerplate(tag, roleCut)
+			roleLow := strings.ToLower(strings.TrimSpace(roleCut))
+			if tag == "dialog" {
+				if _, hasOpen := d.attr(i, "open"); hasOpen {
+					inModal[i] = true
+				}
+			}
+			if roleLow == "dialog" || roleLow == "alertdialog" {
+				if modal, _ := d.attr(i, "aria-modal"); strings.EqualFold(strings.TrimSpace(cutBytes(modal, 16)), "true") {
+					inModal[i] = true
+				}
+			}
+			if tag == "main" || roleLow == "main" {
+				inMain[i] = true
+			}
 		case 3:
 			if _, ok := d.shown(i); !ok {
 				continue // not laid out, hidden or zero-size: read nothing of it
@@ -390,16 +439,19 @@ func contentTree(ctx context.Context, d *dom) (*pagetext.Node, bool, error) {
 	}
 	nodes := make([]*pagetext.Node, len(types))
 	root := &pagetext.Node{Tag: "#document"}
+	var unresolved []contentFrame
 	for i, typ := range types {
 		if i%4096 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, false, err
+				return nil, false, nil, err
 			}
 		}
 		if under[i] && typ != 1 {
 			continue
 		}
 		var n *pagetext.Node
+		var unresolvedBackend int64
+		var unresolvedTier int
 		switch typ {
 		case 9: // the document itself
 			nodes[i] = root
@@ -426,10 +478,19 @@ func contentTree(ctx context.Context, d *dom) (*pagetext.Node, bool, error) {
 			}
 			switch tag {
 			case "img", "iframe":
-				if _, ok := d.shown(i); !ok {
+				box, ok := d.shown(i)
+				if !ok {
 					n = nil
 				} else if tag == "iframe" {
-					n.Attrs = map[string]string{"src": pagetext.CutAttr("src", frameOrigin(d, i))}
+					origin := docFrameOrigin(d, i)
+					if origin == "" {
+						origin = "unknown origin"
+						if i < len(doc.Nodes.BackendNodeID) && doc.Nodes.BackendNodeID[i] != 0 {
+							unresolvedBackend = doc.Nodes.BackendNodeID[i]
+							unresolvedTier = contentFrameTier(inModal[i], inMain[i], box, view)
+						}
+					}
+					n.Attrs = map[string]string{"src": pagetext.CutAttr("src", origin)}
 				}
 			}
 		case 3:
@@ -447,8 +508,23 @@ func contentTree(ctx context.Context, d *dom) (*pagetext.Node, bool, error) {
 		}
 		nodes[i] = n
 		parent.Kids = append(parent.Kids, n)
+		if unresolvedBackend != 0 {
+			unresolved = append(unresolved, contentFrame{node: n, frame: frameRef{backend: unresolvedBackend, tier: unresolvedTier}})
+		}
 	}
-	return root, truncated, nil
+	return root, truncated, unresolved, nil
+}
+
+func contentFrameTier(modal, main bool, box, view [4]float64) int {
+	switch {
+	case modal:
+		return tierModal
+	case view[2] > 0 && view[3] > 0 && intersects(box, view):
+		return tierViewport
+	case main:
+		return tierMain
+	}
+	return tierRest
 }
 
 // localName is an element's lower-case name without an XHTML prefix

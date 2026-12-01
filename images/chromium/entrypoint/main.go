@@ -388,11 +388,17 @@ func listenControl(path string) (net.Listener, error) {
 	return ln, nil
 }
 
-// closeChromium closes Chromium through Browser.close over CDP at cdp and
-// waits up to timeout, then kills it. If CDP doesn't answer it falls back to
-// SIGTERM, which can lose recent cookie writes, so that is an error too:
-// nil means the profile is safely on disk.
+// closeChromium trims excess tabs to maxRestoredTabs, then closes Chromium
+// through Browser.close over CDP at cdp and waits up to timeout, then kills
+// it. Trimming is best-effort under its own short deadline so it can never
+// stop Browser.close from flushing cookies. If CDP doesn't answer it falls
+// back to SIGTERM, which can lose recent cookie writes, so that is an error
+// too: nil means the profile is safely on disk.
 func closeChromium(p *process, cdp string, timeout time.Duration) error {
+	trimCtx, trimCancel := context.WithTimeout(context.Background(), min(trimTabsTimeout, timeout))
+	_ = trimTabs(trimCtx, cdp, maxRestoredTabs)
+	trimCancel()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := closeBrowser(ctx, cdp)
 	cancel()

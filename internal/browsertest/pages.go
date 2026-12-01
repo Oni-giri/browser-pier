@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +27,10 @@ type PageSite struct {
 	events  []string
 	logins  []string // user:password of each login posted
 	uploads []Upload // each file posted to /upload
+
+	stopLoop    atomic.Bool
+	loopStopped chan struct{} // closed once a stopped /loop page reports it loaded
+	stopOnce    sync.Once
 }
 
 // Upload is a file a page's form posted to /upload (PROJ-117).
@@ -64,6 +69,26 @@ func (s *PageSite) Logins() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.logins...)
+}
+
+// StopLoop turns /loop into a static page and waits for the browser's
+// active /loop page to commit that replacement and fire its load event,
+// so no scheduled location.replace remains to race a subsequent navigation.
+func (s *PageSite) StopLoop(t *testing.T) {
+	t.Helper()
+	if err := s.stopLoopWait(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s *PageSite) stopLoopWait(timeout time.Duration) error {
+	s.stopLoop.Store(true)
+	select {
+	case <-s.loopStopped:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("timed out waiting for /loop to stop")
+	}
 }
 
 // report is a script that tells the site about an event. Each report
@@ -266,7 +291,6 @@ document.getElementById('video').src = '/consent-frame';</script>`,
 	"/hop1":     `<!doctype html><title>Checking your session</title><p>One moment.</p><script>setTimeout(() => location.replace('/hop2'), 200)</script>`,
 	"/hop2":     `<!doctype html><title>Signing you in</title><p>Almost there.</p><script>setTimeout(() => location.replace('/landed'), 200)</script>`,
 	"/landed":   `<!doctype html><title>Landed</title><h1>Welcome back</h1><p>LANDED-PAGE</p>`,
-	"/loop":     `<!doctype html><title>Loop</title><p>Redirecting.</p><script>setTimeout(() => location.replace('/loop?n=' + (Number(new URLSearchParams(location.search).get('n')) + 1)), 100)</script>`,
 	"/hop-fail": `<!doctype html><title>Checking your session</title><script>setTimeout(() => location.replace('http://169.254.169.254/sso'), 200)</script>`,
 	// /hostile writes the page envelope's tags (PROJ-167) in its title
 	// and text: HostileTitle and HostileText, as the browser reads them.
@@ -548,11 +572,19 @@ const SlowFetch = 400 * time.Millisecond
 // browser container reaches this machine.
 func NewPageSite(t *testing.T, host string) *PageSite {
 	t.Helper()
-	s := &PageSite{}
+	s := &PageSite{loopStopped: make(chan struct{})}
 	mux := http.NewServeMux()
 	for path, body := range pageSitePages {
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })
 	}
+	mux.HandleFunc("GET /loop", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if s.stopLoop.Load() {
+			_, _ = io.WriteString(w, `<!doctype html><title>Loop</title>`+report+`<p>Stopped.</p><script>window.addEventListener('load', () => report('loop-stopped'))</script>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<!doctype html><title>Loop</title><p>Redirecting.</p><script>setTimeout(() => location.replace('/loop?n=' + (Number(new URLSearchParams(location.search).get('n')) + 1)), 100)</script>`)
+	})
 	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.logins = append(s.logins, r.FormValue("email")+":"+r.FormValue("password"))
@@ -640,9 +672,13 @@ func NewPageSite(t *testing.T, host string) *PageSite {
 	})
 	mux.HandleFunc("GET /hang", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	mux.HandleFunc("GET /event", func(w http.ResponseWriter, r *http.Request) {
+		ev := r.URL.Query().Get("e")
 		s.mu.Lock()
-		s.events = append(s.events, r.URL.Query().Get("e"))
+		s.events = append(s.events, ev)
 		s.mu.Unlock()
+		if ev == "loop-stopped" {
+			s.stopOnce.Do(func() { close(s.loopStopped) })
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	ln, err := net.Listen("tcp", ":0") //nolint:gosec // the browser container reaches it over the bridge

@@ -28,12 +28,13 @@ import (
 // arrive at a WebRTC viewer as H.264.
 func TestRealBrowserReachesAViewer(t *testing.T) {
 	m, name := startBrowser(t)
-	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.Layout().ControlSocket, slog.New(slog.DiscardHandler))
+	s, _ := m.Live(name)
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.LiveStream, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = relay.Close() }()
-	n := watch(t, relay, name, pion.Configuration{})
+	n := watch(t, relay, s.ID, pion.Configuration{})
 	// 30 fps for 3 s is far more than this, even for a static page.
 	if n < 30 {
 		t.Fatalf("only %d RTP packets in 3 s", n)
@@ -54,12 +55,12 @@ func TestWatchingWhileRecording(t *testing.T) {
 	if !m.Recording(s.ID) {
 		t.Fatal("not recording while the agent is connected")
 	}
-	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.Layout().ControlSocket, slog.New(slog.DiscardHandler))
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, m.LiveStream, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = relay.Close() }()
-	if n := watch(t, relay, name, pion.Configuration{}); n < 30 {
+	if n := watch(t, relay, s.ID, pion.Configuration{}); n < 30 {
 		t.Fatalf("only %d RTP packets in 3 s while recording", n)
 	} else {
 		t.Logf("%d RTP packets in 3 s while recording", n)

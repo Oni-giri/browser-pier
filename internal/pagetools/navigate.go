@@ -78,7 +78,8 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 			return "", err
 		}
 		before, beforeURL := c.loader, c.url
-		var want string // the loader the navigation makes, when known
+		var beforeHref string // full location.href (with fragment) for back/forward
+		var want string       // the loader the navigation makes, when known
 		var what string
 		switch {
 		case target != "":
@@ -145,6 +146,12 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 			if i < 0 || i >= len(h.Entries) {
 				return "", &Error{Status: 409, Msg: "there's no page to go " + in.Action + " to"}
 			}
+			// Read the full address (including any fragment, which c.url omits)
+			// so waitLoad notices a same-document history move.
+			if err := c.eval(ctx, jsHref, &beforeHref); err != nil {
+				return "", err
+			}
+			before, beforeURL = c.loader, c.url
 			if err := c.renderer(ctx, c.t.slow, "Page.navigateToHistoryEntry", map[string]any{"entryId": h.Entries[i].ID}, nil); err != nil {
 				return "", err
 			}
@@ -153,12 +160,12 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 		// (only the fragment changed): nothing to load or wait out.
 		newDoc := target == "" || want != ""
 		deadline := time.Now().Add(c.t.navWait)
-		pi, loaded, err := c.waitLoad(ctx, before, beforeURL, want, newDoc, deadline)
+		pi, loaded, err := c.waitLoad(ctx, before, beforeURL, beforeHref, want, newDoc, deadline)
 		if err != nil {
 			return "", err
 		}
 		end := chainSettled
-		if loaded && newDoc {
+		if loaded && newDoc && c.loader != before {
 			if pi, end, err = c.followChain(ctx, pi, deadline); err != nil {
 				return "", err
 			}
@@ -300,13 +307,13 @@ func addressRest(u *url.URL) string {
 }
 
 // waitLoad polls the active tab until a new document (want, if known;
-// else any but before, or a new URL, when newDoc) has loaded, or the
-// deadline passes. It polls Page.getFrameTree and document.readyState: no
-// events, no enable.
+// else any but before, or a new URL, or a new full href when beforeHref
+// is set, when newDoc) has loaded, or the deadline passes. It polls
+// Page.getFrameTree and document.readyState: no events, no enable.
 //
 // A document after want counts too: want already redirected on by
 // script, before it was looked at, and followChain follows the rest.
-func (c *call) waitLoad(ctx context.Context, before, beforeURL, want string, newDoc bool, deadline time.Time) (pageInfo, bool, error) {
+func (c *call) waitLoad(ctx context.Context, before, beforeURL, beforeHref, want string, newDoc bool, deadline time.Time) (pageInfo, bool, error) {
 	for {
 		err := c.refresh(ctx)
 		if err != nil {
@@ -315,6 +322,18 @@ func (c *call) waitLoad(ctx context.Context, before, beforeURL, want string, new
 		changed := !newDoc || c.loader != before || c.url != beforeURL
 		if want != "" {
 			changed = c.loader == want || c.loader != before
+		}
+		if !changed && beforeHref != "" {
+			var href string
+			err := c.eval(ctx, jsHref, &href)
+			switch {
+			case errors.Is(err, cdp.ErrWorldGone):
+				// Still navigating: look again on the next poll.
+			case err != nil:
+				return pageInfo{}, false, err
+			case c.loader != before || c.url != beforeURL || href != beforeHref:
+				changed = true
+			}
 		}
 		var pi pageInfo
 		if changed {
@@ -376,7 +395,7 @@ func (c *call) followChain(ctx context.Context, pi pageInfo, deadline time.Time)
 		if !time.Now().Before(capAt) {
 			return pi, capped, nil
 		}
-		next, loaded, err := c.waitLoad(ctx, "", "", "", false, capAt)
+		next, loaded, err := c.waitLoad(ctx, "", "", "", "", false, capAt)
 		if err != nil {
 			return pageInfo{}, 0, err
 		}

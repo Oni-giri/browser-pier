@@ -123,7 +123,7 @@ func viewerOffer(t *testing.T, cfg pion.Configuration) (*pion.PeerConnection, st
 	return pc, pc.LocalDescription().SDP
 }
 
-func noSocket(string) string { return filepath.Join(os.TempDir(), "bp-no-such-socket") }
+var noSocket = socketStream(func(string) string { return filepath.Join(os.TempDir(), "bp-no-such-socket") })
 
 // The bundled TURN server relays to BrowserPier's address on the compose
 // network, so that is advertised too, but only when there is TURN.

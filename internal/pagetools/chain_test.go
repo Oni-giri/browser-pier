@@ -124,6 +124,129 @@ func TestNavigateToAFragmentDoesntWait(t *testing.T) {
 	f.closedAfter()
 }
 
+func TestNavigateHistoryFragmentChanges(t *testing.T) {
+	f := newFixture(t)
+	f.fb.addTab("https://example.com/login", loginPage(), true)
+	f.tools.chainQuiet = 5 * time.Second
+	f.tools.navWait = 5 * time.Second
+
+	nav := func(in NavigateIn, wantURL string) {
+		t.Helper()
+		start := time.Now()
+		out, err := f.tools.Navigate(context.Background(), f.session(), f.who, in)
+		if err != nil {
+			t.Fatalf("%+v: %v", in, err)
+		}
+		if took := time.Since(start); took > time.Second {
+			t.Errorf("%+v took %v, want immediate same-document move", in, took)
+		}
+		if !strings.Contains(out, "URL: "+wantURL+"\n") || strings.Contains(out, "still") || strings.Contains(out, "Redirected") {
+			t.Errorf("%+v:\n%s", in, out)
+		}
+		f.closedAfter()
+	}
+
+	// Take a snapshot so we can verify refs survive same-document moves.
+	ref := f.refs()["Sign in"]
+
+	nav(NavigateIn{URL: "https://example.com/login#top"}, "https://example.com/login#top")
+	nav(NavigateIn{URL: "https://example.com/login#bottom"}, "https://example.com/login#bottom")
+	// Back between two fragments, then back to no fragment, then forward again.
+	nav(NavigateIn{Action: "back"}, "https://example.com/login#top")
+	nav(NavigateIn{Action: "back"}, "https://example.com/login")
+	nav(NavigateIn{Action: "forward"}, "https://example.com/login#top")
+	nav(NavigateIn{Action: "forward"}, "https://example.com/login#bottom")
+
+	// Same document throughout: the ref from /login is still live.
+	if _, err := f.tools.WaitFor(context.Background(), f.session(), f.who, WaitIn{Ref: ref, TimeoutMS: 100}); err != nil {
+		t.Errorf("ref went stale across fragment history moves: %v", err)
+	}
+	f.closedAfter()
+}
+
+func TestNavigateBackCrossDocumentWaitsForCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, f *fixture)
+		want  string
+	}{
+		{
+			name: "different path",
+			setup: func(t *testing.T, f *fixture) {
+				f.fb.addTab("https://example.com/first", loginPage(), true)
+				if _, err := f.tools.Navigate(context.Background(), f.session(), f.who, NavigateIn{URL: "https://example.com/second"}); err != nil {
+					t.Fatal(err)
+				}
+				f.closedAfter()
+			},
+			want: "https://example.com/first",
+		},
+		{
+			name: "reloaded fragment",
+			setup: func(t *testing.T, f *fixture) {
+				f.fb.addTab("https://example.com/login", loginPage(), true)
+				for _, in := range []NavigateIn{
+					{URL: "https://example.com/login#top"},
+					{Action: "reload"},
+				} {
+					if _, err := f.tools.Navigate(context.Background(), f.session(), f.who, in); err != nil {
+						t.Fatal(err)
+					}
+					f.closedAfter()
+				}
+			},
+			want: "https://example.com/login",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(t, f)
+
+			// Delay the history commit until 3 getFrameTree polls have run, so waitLoad
+			// must keep polling while loader, frame URL and location.href stay unchanged.
+			var pendingEntry int
+			polls := 0
+			f.fb.mu.Lock()
+			f.fb.intercept = func(tb *ftab, m cdptest.Message) (any, bool, error) {
+				switch m.Method {
+				case "Page.navigateToHistoryEntry":
+					var p struct {
+						EntryID int `json:"entryId"`
+					}
+					_ = json.Unmarshal(m.Params, &p)
+					pendingEntry = p.EntryID
+					return nil, true, nil
+				case "Page.getFrameTree":
+					if pendingEntry > 0 {
+						polls++
+						if polls >= 3 {
+							i := pendingEntry - 1
+							pendingEntry = 0
+							tb.at = i
+							f.fb.go_(tb, tb.history[i].url)
+							tb.history[i].doc = tb.docID
+						}
+					}
+				}
+				return nil, false, nil
+			}
+			f.fb.mu.Unlock()
+
+			out, err := f.tools.Navigate(context.Background(), f.session(), f.who, NavigateIn{Action: "back"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.closedAfter()
+			if polls < 3 {
+				t.Errorf("waitLoad returned after %d polls before the cross-document commit", polls)
+			}
+			if !strings.Contains(out, "URL: "+tc.want+"\n") || strings.Contains(out, "still") {
+				t.Errorf("cross-doc back:\n%s", out)
+			}
+		})
+	}
+}
+
 func TestNavigateNamesTheAddressThatFailed(t *testing.T) {
 	f := newFixture(t)
 	f.fb.addTab("https://example.com/", loginPage(), true)
