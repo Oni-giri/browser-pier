@@ -38,8 +38,9 @@ type profileView struct {
 	profiles.Profile
 	Status   status
 	Session  sessions.Session // the live or last session; zero if never run
-	Activity string           // "Waiting on 2FA · 3 min", "Idle", "Last used yesterday"
-	Agent    string           // who's using it, or "No agent"
+	Activity string           // "Waiting on 2FA · 3 min", "Held by a watch", "Last used yesterday"
+	Agent    string           // who's using it, or holds it with a watch, or "No agent"
+	Held     bool             // Agent only holds it, with a watch
 	Memory   int64
 	Error    string // why it failed
 	Ask      *handoff.Handoff
@@ -131,8 +132,11 @@ func (u *UI) views(ctx context.Context, r *http.Request) ([]profileView, error) 
 
 func (u *UI) view(r *http.Request, p profiles.Profile, s sessions.Session, asks map[string]*handoff.Handoff, mem map[string]int64) profileView {
 	v := profileView{Profile: p, Session: s, Agent: "No agent", Memory: mem[p.Name], CDPURL: u.cdpURL(r, p.Name), IconURL: u.IconURL(p.Name)}
-	if len(s.InUseBy) > 0 {
+	switch {
+	case len(s.InUseBy) > 0:
 		v.Agent = strings.Join(s.InUseBy, ", ")
+	case len(s.HeldByWatch) > 0: // empty while a person has it (PROJ-214)
+		v.Agent, v.Held = strings.Join(s.HeldByWatch, ", "), true
 	}
 	now := time.Now()
 	switch s.State {
@@ -151,6 +155,8 @@ func (u *UI) view(r *http.Request, p profiles.Profile, s sessions.Session, asks 
 			v.Activity = "You have control"
 		case len(s.InUseBy) > 0:
 			v.Activity = "In use"
+		case len(s.HeldByWatch) > 0:
+			v.Activity = "Held by a watch"
 		default:
 			v.Activity = "Up for " + minutes(now.Sub(s.CreatedAt))
 		}

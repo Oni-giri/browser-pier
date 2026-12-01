@@ -87,7 +87,7 @@
     <div><dt>Memory</dt><dd class="num">{{if .Live}}{{gb .Memory}}{{else}}—{{end}}</dd></div>
     <div><dt>Auto-stop</dt><dd>{{.AutoStopLabel}}</dd></div>
     <div><dt>Up for</dt><dd class="num">{{.UpFor}}</dd></div>
-    <div><dt>In use by</dt><dd>{{.Agent}}</dd></div>
+    <div><dt>{{if .Held}}Held by a watch{{else}}In use by{{end}}</dt><dd>{{.Agent}}</dd></div>
     <div><dt>Handoff</dt><dd>{{.PolicyLabel}}</dd></div>
     <div><dt>Ads and trackers</dt><dd{{if .BlockedRead}} class="num"{{end}}>{{.AdsLabel}}</dd></div>
   </dl>
