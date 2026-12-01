@@ -61,7 +61,9 @@ a{color:#0F172A}a:hover{color:#000000}
   <div style="flex: 1; max-width: 1376px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 16px 28px 32px; display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start">
 
     <section aria-label="Browser" style="flex: 999 1 640px; min-width: 0; padding: 10px; background: #FFFFFF; border-radius: 16px; box-shadow: {{frameRing}}; display: flex; flex-direction: column; gap: 10px">
-      <fieldset disabled="{{locked}}" style="margin: 0; min-width: 0; padding: 0; border: 0; display: flex; align-items: center; gap: 4px; opacity: {{barOpacity}}">
+      <div style="position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+      <span style="flex: none; padding: 2px 9px; border-radius: 999px; background: {{driverBg}}; color: {{driverFg}}; font-size: 12px; font-weight: 500; display: flex; align-items: center; gap: 6px; white-space: nowrap"><span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 50%; background: {{driverDot}}"></span>{{driverLine}}</span>
+      <fieldset disabled="{{locked}}" style="flex: 1 1 320px; margin: 0; min-width: 0; padding: 0; border: 0; display: flex; align-items: center; gap: 4px; opacity: {{barOpacity}}">
         <legend style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Browser controls</legend>
         <button type="button" aria-label="Back" style="width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; background: transparent; border: 0; border-radius: 8px; color: #475569; cursor: pointer"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg></button>
         <button type="button" aria-label="Forward" style="width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; background: transparent; border: 0; border-radius: 8px; color: #475569; cursor: pointer"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg></button>
@@ -70,6 +72,31 @@ a{color:#0F172A}a:hover{color:#000000}
         <input id="lv-url" type="text" value="accounts.google.com/signin/challenge/totp" style="flex: 1; min-width: 0; height: 32px; box-sizing: border-box; padding: 0 12px; background: #F1F5F9; border: 0; border-radius: 8px; color: #334155; font-family: 'Geist Mono', monospace; font-size: 12px">
         <span style="padding: 0 8px; font-size: 12px; color: #64748B; font-variant-numeric: tabular-nums; white-space: nowrap">1440 × 900 · 30 fps</span>
       </fieldset>
+      <sc-if value="{{human}}" hint-placeholder-val="{{true}}">
+        <button type="button" onClick="{{toggleClip}}" aria-expanded="{{clipExpanded}}" style="flex: none; min-height: 30px; padding: 0 12px; background: {{clipBtnBg}}; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-size: 13px; font-weight: 500; cursor: pointer">Clipboard</button>
+      </sc-if>
+      <button type="button" style="flex: none; min-height: 30px; padding: 0 12px; background: #FFFFFF; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-size: 13px; font-weight: 500; cursor: pointer">Full screen</button>
+      <!-- The clipboard box (PROJ-194): a popover under the bar, only for the
+           person with control. Opening it and Refresh read the browser's
+           clipboard; nothing is read otherwise. -->
+      <sc-if value="{{clipShown}}" hint-placeholder-val="{{true}}">
+        <div role="dialog" aria-label="Browser clipboard" style="position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; box-sizing: border-box; width: 400px; max-width: calc(100vw - 32px); padding: 12px; border-radius: 12px; background: #FFFFFF; box-shadow: 0 0 0 1px #E2E8F0, 0 12px 32px rgba(15,23,42,0.12); display: flex; flex-direction: column; gap: 8px; font-size: 14px; color: #0F172A">
+          <div style="display: flex; align-items: center; gap: 6px">
+            <b style="flex: 1; font-weight: 500">Browser clipboard</b>
+            <button type="button" style="min-height: 30px; padding: 0 10px; background: #FFFFFF; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-size: 13px; font-weight: 500; cursor: pointer">Refresh</button>
+            <button type="button" aria-label="Close" onClick="{{toggleClip}}" style="min-height: 30px; padding: 0 10px; background: #FFFFFF; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-size: 13px; font-weight: 500; cursor: pointer">×</button>
+          </div>
+          <textarea aria-label="Text on the browser's clipboard" rows="5" spellcheck="false" style="box-sizing: border-box; width: 100%; min-height: 110px; padding: 10px 12px; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; background: #FFFFFF; color: #334155; font-family: 'Geist Mono', monospace; font-size: 12.5px; line-height: 1.45; resize: vertical">Backup code: 4821 7730</textarea>
+          <p role="status" style="margin: 0; font-size: 12px; color: #64748B">{{clipMsg}}</p>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+            <button type="button" onClick="{{copyClip}}" style="min-height: 30px; padding: 0 10px; background: #FFFFFF; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-size: 13px; font-weight: 500; cursor: pointer">Copy</button>
+            <span style="flex: 1"></span>
+            <button type="button" onClick="{{sendClip}}" style="min-height: 30px; padding: 0 10px; background: #FFFFFF; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-size: 13px; font-weight: 500; cursor: pointer">Send to browser</button>
+            <button type="button" onClick="{{pasteClip}}" style="min-height: 30px; padding: 0 10px; background: #0F172A; border: 0; border-radius: 8px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.12); color: #FFFFFF; font-size: 13px; font-weight: 500; cursor: pointer">Paste into page</button>
+          </div>
+        </div>
+      </sc-if>
+      </div>
 
       <div style="position: relative; aspect-ratio: 16 / 10; border-radius: 10px; overflow: hidden; background: #F1F5F9; box-shadow: inset 0 0 0 1px #E8EDF4; cursor: {{streamCursor}}">
         <div aria-hidden="true" style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center">
@@ -81,7 +108,6 @@ a{color:#0F172A}a:hover{color:#000000}
             <span style="align-self: flex-end; width: 84px; height: 32px; border-radius: 8px; background: #CBD5E1"></span>
           </div>
         </div>
-        <span style="position: absolute; left: 12px; top: 12px; padding: 4px 10px; border-radius: 999px; background: rgba(15,23,42,0.82); color: #F8FAFC; font-size: 12px; display: flex; align-items: center; gap: 6px"><span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 50%; background: {{driverDot}}"></span>{{driverLine}}</span>
         <sc-if value="{{human}}" hint-placeholder-val="{{true}}">
           <span role="status" style="position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 8px 12px; display: flex; align-items: center; gap: 8px; border-radius: 10px; background: rgba(15,23,42,0.88); color: #F8FAFC; font-size: 13px; white-space: nowrap; box-shadow: 0 10px 24px rgba(15,23,42,0.2)">Your keyboard goes to the browser<kbd style="padding: 0 6px; border-radius: 4px; background: rgba(255,255,255,0.16); font-family: 'Geist Mono', monospace; font-size: 11px">Esc</kbd>releases it</span>
         </sc-if>
@@ -128,17 +154,87 @@ a{color:#0F172A}a:hover{color:#000000}
       </section>
     </aside>
   </div>
+  <sc-if value="{{chooser}}" hint-placeholder-val="{{false}}">
+    <!-- File chooser (PROJ-181): a page asked for a file while you have control -->
+    <div aria-hidden="true" style="position: fixed; inset: 0; z-index: 20; background: rgba(15,23,42,0.36)"></div>
+    <div style="position: fixed; inset: 0; z-index: 21; box-sizing: border-box; padding: 40px 16px; display: flex; align-items: center; justify-content: center">
+      <section role="dialog" aria-modal="true" aria-labelledby="fc-title" style="width: 100%; max-width: 480px; max-height: 100%; background: #FFFFFF; color: #0F172A; border-radius: 16px; overflow: hidden; box-shadow: 0 0 0 1px #E2E8F0, 0 30px 80px rgba(15,23,42,0.22); display: flex; flex-direction: column">
+        <div style="padding: 20px 20px 14px; display: flex; flex-direction: column; gap: 4px">
+          <h2 id="fc-title" style="margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.4px">{{fcTitle}}</h2>
+          <p style="margin: 0; font-size: 14px; line-height: 1.5; color: #475569">{{fcLead}}</p>
+        </div>
+        <div style="flex: 1; min-height: 0; overflow-y: auto; padding: 0 20px">
+          <sc-if value="{{fcList}}" hint-placeholder-val="{{true}}">
+            <ul role="list" aria-label="Uploads" style="margin: 0; padding: 4px; list-style: none; background: #F1F5F9; border-radius: 12px; display: flex; flex-direction: column; gap: 2px">
+              <sc-for list="{{fcFiles}}" as="f" hint-placeholder-count="3">
+                <li><label style="min-height: 52px; box-sizing: border-box; padding: 8px 12px; display: flex; align-items: center; gap: 12px; border-radius: 9px; background: {{f.bg}}; box-shadow: {{f.ring}}; cursor: pointer">
+                  <input type="{{fcKind}}" name="fc-file" checked="{{f.on}}" onChange="{{f.pick}}" style="flex: none; margin: 0; width: 16px; height: 16px; accent-color: #2F6BFF">
+                  <span aria-hidden="true" style="flex: none; width: 32px; height: 32px; border-radius: 8px; background: #EEF3FF; color: #1D4ED8; display: flex; align-items: center; justify-content: center"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path></svg></span>
+                  <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px"><span style="font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{f.name}}</span><span style="font-size: 12px; color: #64748B; font-variant-numeric: tabular-nums">{{f.meta}}</span></span>
+                </label></li>
+              </sc-for>
+            </ul>
+          </sc-if>
+          <sc-if value="{{fcEmpty}}" hint-placeholder-val="{{false}}">
+            <p style="margin: 0; padding: 18px 16px; background: #F1F5F9; border-radius: 12px; font-size: 14px; line-height: 1.5; color: #475569; text-align: center">No uploads in this profile yet. Upload one from this device, or ask the agent to send it.</p>
+          </sc-if>
+          <sc-if value="{{fcUploading}}" hint-placeholder-val="{{false}}">
+            <div role="status" style="padding: 14px 16px; background: #F1F5F9; border-radius: 12px; display: flex; flex-direction: column; gap: 8px">
+              <span style="font-size: 14px"><span style="font-weight: 500">Uploading IMG_2207.jpg…</span> <span style="color: #64748B; font-variant-numeric: tabular-nums">2.4 of 3.9 MB</span></span>
+              <span aria-hidden="true" style="height: 6px; border-radius: 3px; background: #E2E8F0; overflow: hidden"><span style="display: block; width: 62%; height: 100%; border-radius: 3px; background: #2F6BFF"></span></span>
+            </div>
+          </sc-if>
+          <p style="margin: 12px 0 0; font-size: 12px; line-height: 1.5; color: #64748B">The page gets only what you choose. Unanswered, its chooser closes in 4 min.</p>
+        </div>
+        <div style="margin-top: 16px; padding: 14px 20px 20px; border-top: 1px solid #EEF2F7; display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+          <button type="button" onClick="{{fcUpload}}" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 8px; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; background: #FFFFFF; box-shadow: 0 0 0 1px #E2E8F0, 0 1px 2px rgba(15,23,42,0.05); color: #0F172A; display: flex; align-items: center; justify-content: center; gap: 8px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"></path><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"></path></svg>Upload from this device</button>
+          <span style="flex: 1"></span><button type="button" onClick="{{fcClose}}" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 8px; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; background: #FFFFFF; box-shadow: 0 0 0 1px #E2E8F0, 0 1px 2px rgba(15,23,42,0.05); color: #0F172A">Cancel</button><button type="button" onClick="{{fcClose}}" disabled="{{fcNone}}" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 8px; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; background: #0F172A; color: #FFFFFF; box-shadow: inset 0 1px 0 rgba(255,255,255,0.12); opacity: {{fcChooseOpacity}}">{{fcChooseLabel}}</button>
+        </div>
+      </section>
+    </div>
+  </sc-if>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":960}}'>
+<script type="text/x-dc" data-dc-script data-props='{"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"$preview":{"width":1440,"height":960}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
-    this.state = { human: true, copied: false };
+    this.state = { human: true, copied: false, clip: true, clipMsg: 'The browser’s clipboard. Copy puts it on yours.' };
+  }
+  chooserVals() {
+    const kind = this.props.chooser || 'none';
+    if (kind === 'none' || this.state.fcClosed) return { chooser: false };
+    const many = kind === 'several';
+    const picked = this.state.fcPicked || [0];
+    const files = (kind === 'empty' || kind === 'uploading') ? [] : [
+      { name: 'passport-scan.pdf', meta: '1.2 MB · 3 min ago' },
+      { name: 'proof-of-address.jpg', meta: '640 KB · yesterday' },
+      { name: 'cv-2026.pdf', meta: '210 KB · 2 days ago' }
+    ].map((f, i) => {
+      const on = picked.includes(i);
+      return Object.assign(f, {
+        on, bg: on ? '#FAFBFF' : 'transparent',
+        ring: on ? '0 0 0 1.5px #2F6BFF' : 'none',
+        pick: () => this.setState({ fcPicked: many ? (on ? picked.filter((j) => j !== i) : picked.concat(i)) : [i] })
+      });
+    });
+    const n = files.filter((f) => f.on).length;
+    return {
+      chooser: true,
+      fcTitle: many ? 'Choose files for the page' : 'Choose a file for the page',
+      fcLead: many ? 'The page asked for files. Pick any of this profile’s uploads, or upload one from this device.' : 'The page asked for a file. Pick one of this profile’s uploads, or upload one from this device.',
+      fcKind: many ? 'checkbox' : 'radio',
+      fcFiles: files, fcList: files.length > 0, fcEmpty: kind === 'empty', fcUploading: kind === 'uploading',
+      fcNone: n === 0, fcChooseOpacity: n === 0 ? '0.5' : '1',
+      fcChooseLabel: many && n > 1 ? `Choose ${n} files` : 'Choose',
+      fcClose: () => this.setState({ fcClosed: true }),
+      fcUpload: () => this.setState({ fcClosed: true })
+    };
   }
   renderVals() {
     const h = this.state.human;
     return {
+      ...this.chooserVals(),
       human: h,
       pressed: h ? 'true' : 'false',
       ctlLabel: h ? 'Hand back to agent' : 'Take control',
@@ -149,7 +245,9 @@ class Component extends DCLogic {
       ctlShadow: h ? '0 0 0 1px #E2E8F0, 0 1px 2px rgba(15,23,42,0.05)' : '0 1px 2px rgba(47,107,255,0.4), 0 8px 22px -6px rgba(47,107,255,0.6), inset 0 1px 0 rgba(255,255,255,0.18)',
       frameRing: h ? '0 0 0 2px #2F6BFF, 0 0 0 6px rgba(47,107,255,0.14)' : '0 0 0 1px rgba(37,64,140,0.07), 0 1px 2px rgba(37,64,140,0.06), 0 10px 28px -12px rgba(37,64,140,0.20)',
       driverLine: h ? 'You’re driving' : 'research-bot is driving · view only',
-      driverDot: h ? '#2F6BFF' : '#94A3B8',
+      driverDot: h ? '#2F6BFF' : '#16A34A',
+      driverBg: h ? '#EEF3FF' : '#ECFDF3',
+      driverFg: h ? '#1D4ED8' : '#15803D',
       locked: !h,
       barOpacity: h ? '1' : '0.5',
       streamCursor: h ? 'default' : 'not-allowed',
@@ -157,6 +255,14 @@ class Component extends DCLogic {
       copyFg: this.state.copied ? '#15803D' : '#0F172A',
       copy: () => { this.setState({ copied: true }); setTimeout(() => this.setState({ copied: false }), 1500); },
       toggle: () => this.setState({ human: !h }),
+      clipShown: h && this.state.clip,
+      clipExpanded: h && this.state.clip ? 'true' : 'false',
+      clipBtnBg: h && this.state.clip ? '#F1F5F9' : '#FFFFFF',
+      clipMsg: this.state.clipMsg,
+      toggleClip: () => this.setState({ clip: !this.state.clip }),
+      copyClip: () => this.setState({ clipMsg: 'Copied' }),
+      sendClip: () => this.setState({ clipMsg: 'On the browser’s clipboard until you hand back: ⌘V pastes it there.' }),
+      pasteClip: () => this.setState({ clipMsg: 'Pasted into the page. It stays on the browser’s clipboard until you hand back.' }),
       log: [
         { t: '14:02:41', a: 'Paused, waiting for you (2FA)', c: '#C2410C', dot: '#FF6A3D' },
         { t: '14:02:38', a: 'Screenshot: code prompt found', c: '#0F172A', dot: '#CBD5E1' },

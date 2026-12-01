@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,6 +267,31 @@ func TestStartRetriesOnceWhenTheAppArmorProfileIsGone(t *testing.T) {
 	}
 }
 
+// PROJ-159: a body the create guard refuses fails the start with the
+// field's name, and leaves nothing running for the profile.
+func TestStartFailsWhenTheGuardRefusesTheContainer(t *testing.T) {
+	f := newFixture(t)
+	f.rt.CreateErr = fmt.Errorf("refused to create the browser container: HostConfig.Devices is set: %w", docker.ErrOutsideEnvelope)
+	s, _, err := f.m.Start(context.Background(), "google", "")
+	if !errors.Is(err, ErrStartFailed) || s.State != Failed || !strings.HasPrefix(s.Error, "refused to create the browser container: HostConfig.Devices is set") {
+		t.Fatalf("Start = %+v, %v", s, err)
+	}
+	if got := f.stored(s.ID); got.State != Failed || got.Error != s.Error {
+		t.Fatalf("stored %+v", got)
+	}
+	if _, ok := f.m.Live("google"); ok {
+		t.Fatal("a refused start left a live session")
+	}
+	if f.rt.Creates != 0 || f.rt.Count() != 0 {
+		t.Fatalf("%d creates, %d containers", f.rt.Creates, f.rt.Count())
+	}
+	// Nothing to retry on its own: the next start asks again.
+	f.rt.CreateErr = nil
+	if s := f.start(f.m); s.State != Running {
+		t.Fatalf("after the fix: %+v", s)
+	}
+}
+
 func TestBrowserCrashFailsTheSession(t *testing.T) {
 	f := newFixture(t)
 	s := f.start(f.m)
@@ -354,6 +380,16 @@ func TestReconcileAfterRestart(t *testing.T) {
 	if _, err := f.m.Profiles().Create(ctx, profiles.New("github")); err != nil {
 		t.Fatal(err)
 	}
+	// The clipboard of a browser picked up running is emptied: a person
+	// may have had control as the orchestrator went (PROJ-194).
+	var emptied atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("DELETE /input/clipboard", func(w http.ResponseWriter, _ *http.Request) {
+		emptied.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	f.rt.Control = mux
 	running := f.start(f.m)
 	gone, _, err := f.m.Start(ctx, "github", "")
 	if err != nil {
@@ -377,6 +413,9 @@ func TestReconcileAfterRestart(t *testing.T) {
 	}
 	if s, ok := m.Live("google"); !ok || s.ID != running.ID || s.State != Running {
 		t.Fatalf("google after restart: %+v, %t; want the same running session", s, ok)
+	}
+	if n := emptied.Load(); n != 1 {
+		t.Errorf("emptied %d clipboards when picking up one browser", n)
 	}
 	if again, attached, err := m.Start(ctx, "google", ""); err != nil || !attached || again.ID != running.ID {
 		t.Fatalf("Start after restart = %+v, %t, %v", again, attached, err)

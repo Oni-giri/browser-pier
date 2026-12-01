@@ -179,6 +179,7 @@ func (t *Tools) Text(ctx context.Context, s sessions.Session, who Caller, in Tex
 		if in.Offset > total || in.Offset > 0 && in.Offset == total {
 			return "", &Error{Status: 400, Msg: fmt.Sprintf("offset: the text has %s characters", thousands(total))}
 		}
+		c.noteTitle(c.title)
 		c.note(what)
 		part, end := window(body, in.Offset, limit)
 		if in.Format == "markdown" && part != "" {
@@ -279,7 +280,8 @@ func (c *call) readTree(ctx context.Context) (*pagetext.Node, bool, *url.URL, st
 			base, _ = url.Parse(pageURL)
 		}
 		tree, cut, err := contentTree(ctx, d)
-		return tree, cut, base, pageURL, d.str(doc.Title), err
+		c.title = d.str(doc.Title)
+		return tree, cut, base, pageURL, c.title, err
 	}
 }
 

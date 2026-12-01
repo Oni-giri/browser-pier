@@ -508,7 +508,7 @@ func TestPageToolsKeepEachItemOnItsLine(t *testing.T) {
 	}
 
 	snap := a.mustTool(s.ID, "snapshot", nil)
-	full("snapshot", snap, `<title>Lines &lt;\!-- title</title>`, `button "LINES-BUTTON`, `navigation "LINES-NAV`, " iframe ")
+	full("snapshot", snap, `<title>Lines &lt;!-- title</title>`, `button "LINES-BUTTON`, `navigation "LINES-NAV`, " iframe ")
 	forged("snapshot", snap, " iframe ", `button "LINES-BUTTON`, `navigation "LINES-NAV`)
 	if l := lineWith(snap, " iframe "); !ref.MatchString(l) || !strings.HasSuffix(l, " (not read)") {
 		t.Errorf("snapshot: the iframe's line is %q\n%s", l, snap)
@@ -526,7 +526,7 @@ func TestPageToolsKeepEachItemOnItsLine(t *testing.T) {
 
 	for _, format := range []string{"markdown", "readability"} {
 		out := a.contentText(s.ID, map[string]any{"format": format})
-		full(format, out, `<title>Lines &lt;\!-- title</title>`)
+		full(format, out, `<title>Lines &lt;!-- title</title>`)
 		forged(format, out, "[iframe: ")
 	}
 }

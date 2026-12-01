@@ -17,6 +17,9 @@ import (
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/notify"
+	"github.com/Oni-giri/browser-pier/internal/picker"
+	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/settings"
 	"github.com/Oni-giri/browser-pier/internal/static"
@@ -57,6 +60,16 @@ type Options struct {
 	SetRAMLimit func(percent int)
 	// Version is BrowserPier's, written into exports.
 	Version string
+	// Recordings are the session recordings (PROJ-23); nil for none.
+	Recordings *recording.Store
+	// Recorder says whether a session that may be recorded is kept for now
+	// (no room, a broken stream); nil for always.
+	Recorder interface{ Losing(id string) bool }
+	// Notify is the admin's webhook (Settings → Notifications); nil hides it.
+	Notify *notify.Notifier
+	// Picker answers a page's file chooser for the person in control
+	// (PROJ-181); nil refuses it.
+	Picker *picker.Picker
 }
 
 // UI is the web UI for the signed-in admin.
@@ -72,6 +85,11 @@ type UI struct {
 	// admin is signed in, but a borrowed laptop shouldn't be able to guess.
 	pinTries *auth.Lockout
 
+	// twoStep holds, per admin session, a new authenticator secret until
+	// a code from it is right (twostep.go). In memory only.
+	twoStepMu     sync.Mutex
+	twoStepDrafts map[string]twoStepDraft
+
 	// prevMu also serialises screenshots: one at a time is plenty.
 	prevMu   sync.Mutex
 	previews map[string]cachedPreview
@@ -80,13 +98,18 @@ type UI struct {
 	mem     sessions.MemoryReport
 	memAt   time.Time
 	memWait chan struct{} // closed when an update in progress finishes
+
+	// proxyTests limits the Test proxy button (proxytest.go).
+	proxyTests proxyLimiter
+
+	now func() time.Time // the clock the two-step drafts and the proxy test's limiter read
 }
 
 func New(m *sessions.Manager, web *auth.Web, handoffs *handoff.Service, st *settings.Store, log *slog.Logger, o Options) *UI {
 	u := &UI{m: m, web: web, handoffs: handoffs, settings: st, log: log, o: o, pages: map[string]*template.Template{}, previews: map[string]cachedPreview{},
-		pinTries: auth.NewLockout(5, 15*time.Minute, 15*time.Minute)}
+		pinTries: auth.NewLockout(5, 15*time.Minute, 15*time.Minute), twoStepDrafts: map[string]twoStepDraft{}, now: time.Now}
 	base := template.Must(template.New("").Funcs(funcs).ParseFS(embedded, "templates/layout.html", "templates/parts.html"))
-	for _, page := range []string{"overview", "profiles", "profile", "profile-form", "agents", "settings"} {
+	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "agents", "settings", "recording"} {
 		t := template.Must(base.Clone())
 		u.pages[page] = template.Must(t.ParseFS(embedded, "templates/"+page+".html"))
 	}
@@ -118,6 +141,7 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /profiles", admin(u.createProfile))
 	mux.Handle("GET /profiles/{name}", admin(u.profilePage))
 	mux.Handle("GET /profiles/{name}/side", admin(u.profileSide))
+	mux.Handle("GET /profiles/{name}/log", admin(u.profileLog))
 	mux.Handle("GET /profiles/{name}/preview.png", admin(u.preview))
 	mux.Handle("GET /profiles/{name}/icon", admin(u.icon))
 	mux.Handle("GET /profiles/{name}/edit", admin(u.editProfile))
@@ -126,8 +150,20 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /profiles/{name}/stop", admin(u.stopProfile))
 	mux.Handle("POST /profiles/{name}/delete", admin(u.deleteProfile))
 	mux.Handle("POST /profiles/{name}/handback", admin(u.handBack))
+	mux.Handle("GET /profiles/{name}/chooser", admin(u.chooser(u.o.Picker.Show)))
+	mux.Handle("POST /profiles/{name}/chooser", admin(u.chooser(u.o.Picker.Answer)))
+	mux.Handle("POST /profiles/{name}/chooser/upload", admin(u.chooser(u.o.Picker.Upload)))
 	mux.Handle("POST /profiles/{name}/export", admin(u.exportProfile))
+	// Recordings answer only the signed-in admin. A segment answers 404
+	// to anyone else, and the others 401 to an agent's token: no redirect
+	// to the sign-in page for it.
+	mux.Handle("GET /profiles/{name}/recordings/{session}", u.noAgents(admin(u.playerPage)))
+	mux.HandleFunc("GET /profiles/{name}/recordings/{session}/{file}", u.segment)
+	mux.Handle("POST /profiles/{name}/recordings/{session}/delete", u.noAgents(admin(u.deleteRecording)))
+	mux.Handle("POST /profiles/{name}/recordings/delete", u.noAgents(admin(u.deleteRecordings)))
+	mux.Handle("POST /profiles/{name}/new-exit", admin(u.newExit))
 	mux.Handle("POST /profiles/import", admin(u.importProfile))
+	mux.Handle("POST /proxy/test", admin(u.testProxy))
 	mux.Handle("GET /agents", admin(u.agentsPage))
 	mux.Handle("POST /agents/tokens", admin(u.createToken))
 	mux.Handle("POST /agents/tokens/{id}/revoke", admin(u.revokeToken))
@@ -136,7 +172,14 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /settings/pin", admin(u.savePIN))
 	mux.Handle("POST /settings/password", admin(u.changePassword))
 	mux.Handle("POST /settings/sign-out-others", admin(u.signOutOthers))
+	mux.Handle("POST /settings/two-step/on", admin(u.twoStepOn))
+	mux.Handle("POST /settings/two-step/confirm", admin(u.twoStepConfirm))
+	mux.Handle("POST /settings/two-step/manage", admin(u.twoStepManage))
 	mux.Handle("POST /settings/appearance", admin(u.saveAppearance))
+	mux.Handle("POST /settings/notify", admin(u.saveNotify))
+	mux.Handle("POST /settings/notify/remove", admin(u.removeNotify))
+	mux.Handle("POST /settings/notify/secret", admin(u.regenerateNotify))
+	mux.Handle("POST /settings/notify/test", admin(u.testNotify))
 }
 
 // page is what every app page's layout needs.
@@ -365,7 +408,18 @@ var funcs = template.FuncMap{
 	"join":     strings.Join,
 	"clock":    func(t time.Time) string { return t.Local().Format("15:04:05") },
 	"hhmm":     func(t time.Time) string { return t.Local().Format("15:04") },
-	"pct":      func(part, whole int64) float64 { return percent(part, whole) },
+	"length":   lengthLabel,
+	"mb":       mbLabel,
+	"day": func(t time.Time) string {
+		t = t.Local()
+		if y, m, d := time.Now().Date(); t.Year() == y && t.Month() == m && t.Day() == d {
+			return "Today, " + t.Format("15:04")
+		}
+		return t.Format("Mon 2 Jan, 15:04")
+	},
+	"pct":     func(part, whole int64) float64 { return percent(part, whole) },
+	"dayName": dayName,
+	"logLine": func(a sessions.Activity, link string) logLine { return logLine{a, link} },
 	"plural": func(n int, one, many string) string {
 		if n == 1 {
 			return one

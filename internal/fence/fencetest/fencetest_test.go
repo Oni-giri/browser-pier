@@ -13,7 +13,7 @@ func TestPagesReadsWhatWrapPageWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.Source != "page as Markdown" || e.URL != p.URL || e.Title != p.Title || !e.HasTitle || e.Format != p.Format || e.Content != p.Content || e.After != p.After {
+	if e.Source != "page as Markdown" || e.URL != p.URL || e.Title != p.Title || !e.HasTitle || e.Format != p.Format || e.Content != fence.DefuseMarkup(p.Content) || e.After != p.After {
 		t.Errorf("%+v", e)
 	}
 	if e, err := Page(fence.WrapPage("page snapshot", fence.Page{URL: "about:blank", Format: "outline"})); err != nil || e.HasTitle || e.Content != "" {

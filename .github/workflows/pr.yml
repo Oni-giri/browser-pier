@@ -1,0 +1,83 @@
+name: PR checks
+
+# The checks a pull request needs, on GitHub's standard runners. This workflow
+# publishes nothing. ci.yml also runs on pull requests when it's turned on, so
+# don't have both on for them.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the older one's checks.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Actions are pinned to commit SHAs; Dependabot keeps them current.
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+      - run: make test
+      - run: make build
+      - run: make release-files
+
+  # Pull requests build the orchestrator image without any package credentials.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=browser-pier
+
+  # The tests that need Docker, in groups that each have their own runner. The
+  # group and the number of groups come from the matrix, so changing its list
+  # (which counts from 0, like the groups) is enough and no test is left out.
+  # Inside a group, packages run one at a time.
+  chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - run: mkdir -p "$RUNNER_TEMP/artifacts"
+      # A plain docker build, not buildx: the rebuild test builds the image
+      # again and needs this build's layers in the daemon's cache.
+      # A shorter limit than the job's, so the screenshots are still uploaded
+      # after it. DOCKER_TEST_TIMEOUT is for each package.
+      - run: make test-docker
+        timeout-minutes: 35
+        env:
+          BROWSERPIER_TEST_ARTIFACTS: ${{ runner.temp }}/artifacts
+          DOCKER_TEST_GROUP: ${{ strategy.job-index }}
+          DOCKER_TEST_GROUPS: ${{ strategy.job-total }}
+          DOCKER_TEST_TIMEOUT: 25m
+      # nektos/act sets ACT=true and has no v4+ Twirp artifact service.
+      - if: always() && !env.ACT
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chromium-screenshot-${{ matrix.group }}
+          path: ${{ runner.temp }}/artifacts
+          if-no-files-found: ignore

@@ -209,7 +209,24 @@ func checkUploadName(name string) error {
 // and check it has the focus before and after. The page can still change in
 // the milliseconds between a check and the input: act resolves, checks
 // and dispatches back to back and echoes what it hit, but promises no more.
+//
+// An error from before any step ran (a bad request, the call refused, the
+// browser out of reach) is marked NothingRan, and comes with no notice.
 func (t *Tools) Act(ctx context.Context, s sessions.Session, who Caller, in ActIn) (string, error) {
+	ran := false
+	out, err := t.actNoticed(ctx, s, who, in, &ran)
+	var e *Error
+	if !ran && errors.As(err, &e) {
+		nothing := *e // e may be shared (errUnresponsive)
+		nothing.NothingRan = true
+		return "", &nothing
+	}
+	return out, err
+}
+
+// actNoticed is Act, before marking an error NothingRan: ran is set as
+// the steps begin.
+func (t *Tools) actNoticed(ctx context.Context, s sessions.Session, who Caller, in ActIn, ran *bool) (string, error) {
 	if len(in.Steps) == 0 || len(in.Steps) > MaxSteps {
 		return "", &Error{Status: 400, Msg: fmt.Sprintf("steps: want 1 to %d", MaxSteps)}
 	}
@@ -235,18 +252,27 @@ func (t *Tools) Act(ctx context.Context, s sessions.Session, who Caller, in ActI
 	// A step may start a download: the folder before the steps, to
 	// compare with after (PROJ-116). The comparison, and any wait for a
 	// download to finish, comes once the call has let go of the page, so
-	// it holds up no other call.
+	// it holds up no other call. It is looked at only as the steps begin:
+	// a call refused (its token revoked, say) touches nothing.
 	var mark *files.Mark
-	if t.files != nil {
-		mark = t.files.Mark(s.Profile, s.ID)
-		if in.DownloadWaitMS != nil {
-			mark.Expect(wait) // the caller expects a download: look as long for it to start
+	out, err := t.act(ctx, s, who, in, func() *files.Mark {
+		*ran = true
+		if t.files != nil {
+			mark = t.files.Mark(s.Profile, s.ID)
+			if in.DownloadWaitMS != nil {
+				mark.Expect(wait) // the caller expects a download: look as long for it to start
+			}
 		}
-	}
-	out, err := t.act(ctx, s, who, in, mark)
+		return mark
+	})
 	var e *Error
-	if mark == nil || (err != nil && !errors.As(err, &e)) {
-		return out, err // no files store, or the caller went away
+	switch {
+	case mark == nil || (err != nil && !errors.As(err, &e)):
+		return out, err // nothing ran, no files store, or the caller went away
+	case e != nil && e.Status == http.StatusUnauthorized:
+		// The token was revoked under the call: it is told nothing
+		// more. The next call's notice tells of what it started.
+		return "", e
 	}
 	notice := t.downloads(ctx, s, who, mark, wait)
 	switch {
@@ -269,14 +295,15 @@ func (t *Tools) downloads(ctx context.Context, s sessions.Session, who Caller, m
 		return ""
 	}
 	for _, line := range files.LogLines(ds) {
-		t.m.Note(s.ID, who.Agent, line)
+		t.m.NoteDownloadFor(ctx, s.ID, who.Agent, line)
 	}
 	return "### Downloads\n" + fence.Wrap("downloads", strings.Join(files.Lines(ds), "\n"))
 }
 
-// act runs act's steps, once they have been checked, and tells mark when
-// they have ended.
-func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActIn, mark *files.Mark) (string, error) {
+// act runs act's steps, once they have been checked. As the first step
+// begins, start gives the downloads folder's mark, if any, which act
+// tells when the steps have ended.
+func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActIn, start func() *files.Mark) (string, error) {
 	return t.run(ctx, s, who, func(c *call) (string, error) {
 		// Human-paced steps can run for minutes: the person in the live
 		// view may break them off once they have run a few seconds.
@@ -298,6 +325,9 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 				unkept = c.t.tooLargeToKeep(c.sess.ID, c.tgt.ID, c.frame, c.loader)
 			}
 		}
+		// The steps begin: a failure before here (the baseline's refresh)
+		// ran nothing, and comes with no notice.
+		mark := start()
 		var done []string
 		for i, st := range in.Steps {
 			if i > 0 && c.t.settle > 0 {
@@ -334,6 +364,7 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 			}
 			c.notices = nil
 			body, marker := c.render(p, DefaultMaxChars)
+			c.noteTitle(p.title)
 			out += "\n" + c.pageResult("page snapshot", p.url, p.title, "outline", body, marker, true)
 		case unkept:
 			// Still that document (a step that navigated has nothing to
@@ -562,6 +593,24 @@ func (c *call) describeFrame(ctx context.Context, obj string) (what string, fram
 	return fence.Wrap("page element", what), frame
 }
 
+// iframeTargets lists every out-of-process iframe target's URL by its
+// target (frame) ID, using one Target.getTargets call.
+func (c *call) iframeTargets(ctx context.Context) map[string]string {
+	var r struct {
+		TargetInfos []targetInfo `json:"targetInfos"`
+	}
+	if c.browser(ctx, "Target.getTargets", nil, &r) != nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, ti := range r.TargetInfos {
+		if ti.Type == "iframe" {
+			out[ti.TargetID] = ti.URL
+		}
+	}
+	return out
+}
+
 // frameURL is the address of the document an out-of-process frame (one
 // from another site) shows: its target's, which has the frame's ID. Not
 // its src: the page sets that, and can send the frame elsewhere after.
@@ -569,18 +618,7 @@ func (c *call) frameURL(ctx context.Context, frameID string) string {
 	if frameID == "" {
 		return ""
 	}
-	var r struct {
-		TargetInfos []targetInfo `json:"targetInfos"`
-	}
-	if c.browser(ctx, "Target.getTargets", nil, &r) != nil {
-		return ""
-	}
-	for _, ti := range r.TargetInfos {
-		if ti.TargetID == frameID && ti.Type == "iframe" {
-			return ti.URL
-		}
-	}
-	return ""
+	return c.iframeTargets(ctx)[frameID]
 }
 
 // frameAddress is the origin of a frame's document address: scheme and
@@ -1486,8 +1524,8 @@ func (c *call) upload(ctx context.Context, n *node, names []string) (string, err
 		return "", err
 	}
 	if r.ObjectID == "" {
-		return "", &Error{Status: 422, Msg: n.ref + " isn't a file input (<input type=file>) or a label for one. A page's own button that opens a file chooser can't be handled: the chooser waits for a person. " +
-			"Target the <input type=file> itself, which is often styled out of sight; if the snapshot doesn't list it, target the <label> that controls it (find its text); otherwise request a file_upload handoff."}
+		return "", &Error{Status: 422, Msg: n.ref + " isn't a file input (<input type=file>) or a label for one. " +
+			"Target the <input type=file> itself, which is often styled out of sight; if the snapshot doesn't list it, target the <label> that controls it (find its text). For a page's own button that opens a file chooser, click it, then answer the chooser with choose_files (POST /api/sessions/{id}/chooser)."}
 	}
 	var in struct {
 		Multiple bool `json:"multiple"`
