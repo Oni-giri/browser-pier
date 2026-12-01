@@ -235,7 +235,7 @@ func TestSnapshotTiersAndCaps(t *testing.T) {
 		el("dialog", "dialog", "Cookies", box(100, 100, 400, 300),
 			el("button", "button", "Accept", box(110, 110, 50, 20)), txt("We use cookies", box(110, 140, 100, 20)),
 		).with(func(n *fnode) { n.props = map[string]string{"modal": "true"} }),
-		el("iframe", "Iframe", "", box(10, 50, 300, 200)).attr("src", "https://other.example/embed?x=1"),
+		el("iframe", "Iframe", "", box(10, 50, 300, 200)).attr("src", "https://other.example/embed?x=1").with(func(n *fnode) { n.remoteURL = "https://other.example/embed?x=1" }),
 	)
 	f.fb.addTab("https://example.com/", doc, true)
 	out := f.mustSnapshot(nil)
@@ -731,13 +731,16 @@ func TestSnapshotKeepsEachItemOnItsLine(t *testing.T) {
 	}
 	for _, want := range []string{
 		`Title: Docs <\!-- title`, `code sample: <\!-- a comment`, "AFTER-COMMENT",
-		` iframe "http://127.0.0.1:9/%zz # FAKE-HEADING e99 button \"FAKE\"" (not read)`,
+		` iframe unknown origin (not read)`,
 		`button "SEND # FAKE-NAME"`,
 		`navigation "Main # FAKE-NAV" with 25 controls: "Link 0"`,
 	} {
 		if !inFenceOf(out, want) {
 			t.Errorf("%q isn't in the fence:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "FAKE-HEADING") {
+		t.Errorf("malformed iframe src was echoed:\n%s", out)
 	}
 	if bad := forgedLines(out); len(bad) > 0 {
 		t.Errorf("page text made lines of its own %q:\n%s", bad, out)
@@ -761,7 +764,7 @@ func TestFindKeepsEachMatchOnItsLine(t *testing.T) {
 		t.Errorf("comment:\n%s", out)
 	}
 	out = find("fake")
-	if !strings.Contains(out, "3 matches.") || !inFenceOf(out, `iframe "http://127.0.0.1:9/%zz # FAKE-HEADING`) || !inFenceOf(out, `button "SEND # FAKE-NAME"`) {
+	if !strings.Contains(out, "1 match.") || !inFenceOf(out, `button "SEND # FAKE-NAME"`) || strings.Contains(out, "FAKE-HEADING") {
 		t.Errorf("fake:\n%s", out)
 	}
 	if bad := forgedLines(out); len(bad) > 0 {

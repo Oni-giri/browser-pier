@@ -623,7 +623,59 @@ func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 	}
 	p.axRead = true
 	p.items, p.groups, p.textCut, err = join(ctx, nodes, d, view)
+	if err == nil {
+		c.resolveFrameOrigins(ctx, p.items)
+	}
 	return p, err
+}
+
+// maxDescribeFrames caps DOM.describeNode calls for out-of-process
+// iframes in one page read so a page with many iframes can't turn a
+// snapshot into hundreds of CDP round-trips.
+const maxDescribeFrames = 32
+
+// resolveFrameOrigins resolves the document origin of out-of-process
+// iframes (whose documents aren't in DOMSnapshot.captureSnapshot) using
+// one Target.getTargets call and DOM.describeNode per unresolved frame,
+// up to maxDescribeFrames (#197). Unresolved frames keep name == "" and
+// render as "unknown origin", never falling back to src.
+func (c *call) resolveFrameOrigins(ctx context.Context, items []item) {
+	var unresolved []int
+	for i := range items {
+		if items[i].iframe && items[i].name == "" {
+			unresolved = append(unresolved, i)
+		}
+	}
+	if len(unresolved) == 0 {
+		return
+	}
+	targets := c.iframeTargets(ctx)
+	described := 0
+	for _, idx := range unresolved {
+		if ctx.Err() != nil || described >= maxDescribeFrames {
+			return
+		}
+		described++
+		var d struct {
+			Node struct {
+				FrameID         string `json:"frameId"`
+				ContentDocument *struct {
+					DocumentURL string `json:"documentURL"`
+				} `json:"contentDocument"`
+			} `json:"node"`
+		}
+		if c.renderer(ctx, c.t.quick, "DOM.describeNode", map[string]any{"backendNodeId": items[idx].backend}, &d) != nil {
+			continue
+		}
+		raw := ""
+		if cd := d.Node.ContentDocument; cd != nil {
+			raw = cd.DocumentURL
+		}
+		if raw == "" && d.Node.FrameID != "" {
+			raw = targets[d.Node.FrameID]
+		}
+		items[idx].name = frameAddress(raw)
+	}
 }
 
 func intersects(box, view [4]float64) bool {
@@ -720,7 +772,7 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 		case n.Ignored || !hasDOM:
 		case role == "Iframe" || role == "iframe":
 			if box, ok := d.shown(ni); ok {
-				out = append(out, item{iframe: true, backend: n.Backend, role: "iframe", name: frameOrigin(d, ni), tier: tierOf(box)})
+				out = append(out, item{iframe: true, backend: n.Backend, role: "iframe", name: docFrameOrigin(d, ni), tier: tierOf(box)})
 			}
 			return // its document isn't read
 		case controlRoles[role] && !inControl:
@@ -998,7 +1050,17 @@ func control(n *axNode, role string, d *dom, ni int, tier int) item {
 	return it
 }
 
-// frameOrigin is an iframe's origin: its document's, else its src's.
+// docFrameOrigin is an in-process iframe's document origin from the DOM
+// snapshot, or "" when its document isn't in d.sub (out of process or
+// unknown). Never falls back to the page-controlled src attribute (#197).
+func docFrameOrigin(d *dom, ni int) string {
+	if di, ok := d.sub[ni]; ok && di < len(d.s.Documents) {
+		return frameAddress(d.str(d.s.Documents[di].DocumentURL))
+	}
+	return ""
+}
+
+// frameOrigin is an iframe's origin for page_content: its document's, else its src's.
 func frameOrigin(d *dom, ni int) string {
 	raw := ""
 	if di, ok := d.sub[ni]; ok && di < len(d.s.Documents) {

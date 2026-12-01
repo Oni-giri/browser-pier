@@ -163,3 +163,81 @@ func TestActNamesAFrameByItsDocument(t *testing.T) {
 		})
 	}
 }
+
+// snapshot names every iframe by its real document (DOMSnapshot for
+// in-process frames, DOM.describeNode + Target.getTargets for
+// out-of-process frames), or "unknown origin", never its page-controlled
+// src (#197).
+func TestSnapshotNamesAFrameByItsDocument(t *testing.T) {
+	cases := []struct {
+		name              string
+		src               string
+		docURL, remoteURL string
+		want, notWant     string
+	}{
+		{name: "navigated away, out of process", src: "https://accounts.google.com/signin?x=1",
+			remoteURL: "https://evil.example/landing?y=2", want: "iframe https://evil.example (not read)\n", notWant: "google"},
+		{name: "navigated away, in process", src: "https://accounts.google.com/signin",
+			docURL: "https://news.example/frame?y=2", want: "iframe https://news.example (not read)\n", notWant: "google"},
+		{name: "relative src, document unknown", src: "/embed?session=abc", want: "iframe unknown origin (not read)\n", notWant: "session=abc"},
+		{name: "spoofed src, document unknown", src: "https://accounts.google.com/signin", want: "iframe unknown origin (not read)\n", notWant: "google"},
+		{name: "about:blank", src: "/embed?session=abc", docURL: "about:blank", want: "iframe about:blank (not read)\n", notWant: "session=abc"},
+		{name: "a data: document", docURL: "data:text/html,<p>secret</p>", want: "iframe data: (not read)\n", notWant: "secret"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			p := newConsentPage(f.fb)
+			p.frame.attrs = nil
+			if tc.src != "" {
+				p.frame.attr("src", tc.src)
+			}
+			p.frame.docURL, p.frame.remoteURL = tc.docURL, tc.remoteURL
+			f.fb.addTab("https://news.example/", p.doc, true)
+			snap := f.mustSnapshot(nil)
+			if !strings.Contains(snap, tc.want) {
+				t.Errorf("missing %q in\n%s", tc.want, snap)
+			}
+			if strings.Contains(snap, tc.notWant) {
+				t.Errorf("%q is shown:\n%s", tc.notWant, snap)
+			}
+			checkSent(t, f.fb)
+		})
+	}
+
+	t.Run("one Target.getTargets and capped DOM.describeNode for many iframes", func(t *testing.T) {
+		f := newFixture(t)
+		var frames []*fnode
+		for i := range maxDescribeFrames + 8 {
+			fr := el("iframe", "Iframe", "", box(0, float64(i*10), 100, 10)).attr("src", "https://spoof.example/")
+			fr.remoteURL = "https://real.example/embed"
+			frames = append(frames, fr)
+		}
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Many", box(0, 0, 1280, 800), frames...), true)
+		before := len(f.fb.Received())
+		snap := f.mustSnapshot(nil)
+		if strings.Contains(snap, "spoof.example") {
+			t.Fatalf("spoofed src leaked:\n%s", snap)
+		}
+		if !strings.Contains(snap, "iframe https://real.example (not read)") {
+			t.Fatalf("resolved origin missing:\n%s", snap)
+		}
+		targets, describes := 0, 0
+		for _, m := range f.fb.Received()[before:] {
+			switch m.Method {
+			case "Target.getTargets":
+				targets++
+			case "DOM.describeNode":
+				describes++
+			}
+		}
+		// One Target.getTargets to find the active tab, plus one for resolveFrameOrigins.
+		if targets > 2 {
+			t.Errorf("Target.getTargets called %d times, want at most 2", targets)
+		}
+		if describes != maxDescribeFrames {
+			t.Errorf("DOM.describeNode called %d times, want cap %d", describes, maxDescribeFrames)
+		}
+		checkSent(t, f.fb)
+	})
+}

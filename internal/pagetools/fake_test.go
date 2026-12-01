@@ -459,6 +459,8 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 	var back []int64
 	var attrs [][]int
 	inputIdx, inputVal := []int{}, []int{}
+	subIdx, subVal := []int{}, []int{}
+	var subDocs []any
 	var lnode []int
 	var styles [][]int
 	var bounds [][4]float64
@@ -493,6 +495,12 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 		if n.value != nil {
 			inputIdx = append(inputIdx, i)
 			inputVal = append(inputVal, s(*n.value))
+		}
+		if n.docURL != "" {
+			// An in-process iframe's document lives in documents[1..].
+			subIdx = append(subIdx, i)
+			subVal = append(subVal, 1+len(subDocs))
+			subDocs = append(subDocs, map[string]any{"documentURL": s(n.docURL)})
 		}
 		if n.box != nil {
 			lnode = append(lnode, i)
@@ -529,15 +537,18 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 			back = append(back, 0)
 		}
 	}
+	docs := append([]any{map[string]any{
+		"documentURL": s(tb.url), "title": s(tb.title), "frameId": s("F-" + tb.id),
+		"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
+			"backendNodeId": back, "attributes": attrs,
+			"inputValue":           map[string]any{"index": inputIdx, "value": inputVal},
+			"contentDocumentIndex": map[string]any{"index": subIdx, "value": subVal}},
+		"layout":        layout,
+		"scrollOffsetX": tb.scroll[0], "scrollOffsetY": tb.scroll[1],
+	}}, subDocs...)
 	return map[string]any{
-		"documents": []any{map[string]any{
-			"documentURL": s(tb.url), "title": s(tb.title), "frameId": s("F-" + tb.id),
-			"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
-				"backendNodeId": back, "attributes": attrs, "inputValue": map[string]any{"index": inputIdx, "value": inputVal}},
-			"layout":        layout,
-			"scrollOffsetX": tb.scroll[0], "scrollOffsetY": tb.scroll[1],
-		}},
-		"strings": strs,
+		"documents": docs,
+		"strings":   strs,
 	}
 }
 
