@@ -234,3 +234,30 @@ func TestRecordSessionsIsOffUntilTheAdminSetsIt(t *testing.T) {
 		t.Fatalf("list: %+v", list)
 	}
 }
+
+func TestImportState(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	if _, err := s.Create(ctx, New("seed")); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.Get(ctx, "seed")
+	if err != nil || p.ImportState != ImportNone {
+		t.Fatalf("initial import state = %q, err=%v", p.ImportState, err)
+	}
+	for _, st := range []ImportState{ImportNew, ImportExisting, ImportInterrupted, ImportNone} {
+		if err := s.SetImportState(ctx, "seed", st); err != nil {
+			t.Fatalf("SetImportState(%q): %v", st, err)
+		}
+		p, err = s.Get(ctx, "seed")
+		if err != nil || p.ImportState != st {
+			t.Fatalf("got %q, want %q (err=%v)", p.ImportState, st, err)
+		}
+	}
+	if err := s.SetImportState(ctx, "seed", "bogus"); err == nil {
+		t.Fatal("accepted invalid import state")
+	}
+	if err := s.SetImportState(ctx, "missing", ImportInterrupted); err != ErrNotFound {
+		t.Fatalf("missing profile = %v, want ErrNotFound", err)
+	}
+}
