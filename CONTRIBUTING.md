@@ -9,7 +9,7 @@ You need four tools. CI runs on Ubuntu, so Linux is the reference platform; macO
 | Tool | Version | Why |
 |---|---|---|
 | [Go](https://go.dev/dl/) | the `go` line in `go.mod` | builds and tests the orchestrator and the browser image's entrypoint |
-| [golangci-lint](https://golangci-lint.run) | v2.15.0, as in `.github/workflows/ci.yml` | `make lint` |
+| [golangci-lint](https://golangci-lint.run) | v2.15.0, as in `.github/workflows/pr.yml` and `ci.yml` | `make lint` |
 | Docker (or rootless Podman, below) | a recent Engine; Docker Desktop on macOS | the browser image and the `docker`-tagged tests |
 | [GitHub CLI](https://cli.github.com) (`gh`) | any recent | pull requests and CI status |
 
@@ -56,7 +56,7 @@ make lint
 make image        # the orchestrator image, ghcr.io/oni-giri/browser-pier
 ```
 
-Tests that need Docker sit behind the `docker` build tag, so `go test ./...` stays fast. `BROWSERPIER_TEST_RECORD=1` runs the API package's Docker tests with every session recorded (PROJ-23), to check recording changes nothing a page or an agent sees; `BROWSERPIER_MEASURE=1` runs `TestMeasureRecordingCost` in `internal/sessions`, which logs the recording pipeline's CPU, memory and bytes per hour (`BROWSERPIER_MEASURE_SECONDS`, default 60, per scene). Before calling a change done, run it for real: start a browser, sign in to a test site, stop it, start it again and check that the login survived.
+Tests that need Docker sit behind the `docker` build tag, so `go test ./...` stays fast. Pull requests run them in four groups; `make test-docker DOCKER_TEST_GROUP=2 DOCKER_TEST_GROUPS=4` runs what the `chromium (2)` check does (groups count from 0), and `DOCKER_TEST_RUN=TestContent` runs the tests that match a pattern. `BROWSERPIER_TEST_RECORD=1` runs the API package's Docker tests with every session recorded (PROJ-23), to check recording changes nothing a page or an agent sees; `BROWSERPIER_MEASURE=1` runs `TestMeasureRecordingCost` in `internal/sessions`, which logs the recording pipeline's CPU, memory and bytes per hour (`BROWSERPIER_MEASURE_SECONDS`, default 60, per scene). Before calling a change done, run it for real: start a browser, sign in to a test site, stop it, start it again and check that the login survived.
 
 After a change to the browser image, set `BROWSERPIER_TEST_OLD_IMAGE` to the last released one (`ghcr.io/oni-giri/browser-pier-chromium:0.2.1`, say): `TestLoginSurvivesImageUpgrade` then checks a profile it made keeps its login on the new image. Measurements that aren't checks, such as `TestMeasureWebGLCost` (what WebGL's renderer costs, PROJ-148), `TestMeasureMemoryFlags` (what the back/forward cache and the spare renderer cost, PROJ-160; about 40 minutes, one browser holding a 200 MB page at a time) and `TestMeasureWindowAtLoad`, also need the `measure` tag: `go test -tags 'docker measure' -run TestMeasureWebGLCost -v ./images/chromium/`.
 

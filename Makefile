@@ -14,7 +14,9 @@ DOCKER_TEST_ALL   = $(sort $(shell LC_ALL=C awk -F'[ \050]' '/^func (Test|Fuzz|E
 # out in turn by name, so each is in exactly one group. By default, all of them.
 DOCKER_TEST_GROUP  ?= 0
 DOCKER_TEST_GROUPS ?= 1
-DOCKER_TEST_NAMES   = $(shell printf '%s\n' $(DOCKER_TEST_ALL) | awk 'NF && (NR - 1) % $(DOCKER_TEST_GROUPS) == $(DOCKER_TEST_GROUP)')
+DOCKER_TEST_NAMES   = $(shell printf '%s\n' $(DOCKER_TEST_ALL) | \
+	awk -v g='$(DOCKER_TEST_GROUP)' -v n='$(DOCKER_TEST_GROUPS)' \
+	'g ~ /^[0-9]+$$/ && n ~ /^[0-9]+$$/ && n > 0 && NF && (NR - 1) % n == g')
 empty :=
 space := $(empty) $(empty)
 
@@ -47,7 +49,7 @@ DOCKER_TEST_TIMEOUT ?= 45m
 DOCKER_TEST_RUN     ?= ^($(subst $(space),|,$(DOCKER_TEST_NAMES)))$$
 test-docker-only:
 	$(if $(DOCKER_TEST_NAMES),,$(error no Docker tests found for group $(DOCKER_TEST_GROUP) of $(DOCKER_TEST_GROUPS) (groups count from 0)))
-	@$(GO) test -race -count=1 -tags docker -p $(DOCKER_TEST_P) -timeout $(DOCKER_TEST_TIMEOUT) -v -run '$(DOCKER_TEST_RUN)' $(DOCKER_TEST_PKGS)
+	$(GO) test -race -count=1 -tags docker -p $(DOCKER_TEST_P) -timeout $(DOCKER_TEST_TIMEOUT) -v -run '$(DOCKER_TEST_RUN)' $(DOCKER_TEST_PKGS)
 
 # The files a release of CHANGELOG.md's newest version would attach, in
 # dist/, checked as a compose file when Docker Compose is here.

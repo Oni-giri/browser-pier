@@ -48,14 +48,15 @@ jobs:
 
   # The tests that need Docker, in groups that each have their own runner. The
   # group and the number of groups come from the matrix, so changing its list
-  # is enough and no test is left out. Inside a group, packages run one at a time.
+  # (which counts from 0, like the groups) is enough and no test is left out.
+  # Inside a group, packages run one at a time.
   chromium:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        group: [1, 2, 3, 4]
+        group: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
