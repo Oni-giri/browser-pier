@@ -76,6 +76,10 @@ func TestNavigateFollowsRedirectChains(t *testing.T) {
 	if !strings.Contains(out, "still redirecting after 15 s") || !strings.Contains(out, "URL: "+site.URL+"/loop?n=") {
 		t.Errorf("the loop:\n%s", out)
 	}
+	// Stop the loop and wait for the replacement page to settle before
+	// navigating away, so a scheduled location.replace cannot supersede
+	// /landed on a slow runner.
+	site.StopLoop(t)
 	if out, _ := nav("/landed"); !strings.Contains(out, "Title: Landed") || strings.Contains(out, "still") {
 		t.Errorf("after the loop:\n%s", out)
 	}

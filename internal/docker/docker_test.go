@@ -379,7 +379,8 @@ func TestOutdated(t *testing.T) {
 		{settled, "9;apparmor=browserpier", true},  // before PROJ-150
 		{settled, "10;apparmor=browserpier", true}, // before PROJ-195
 		{settled, "11;apparmor=browserpier", true}, // before PROJ-196's takeover fence
-		{settled, "12;apparmor=browserpier", true}, // before #127's offline import mode
+		{settled, "12;apparmor=browserpier", true}, // before #210's tab cap at stop
+		{settled, "13;apparmor=browserpier", true}, // before #127's offline import mode
 		{settled, "", true},
 		// Until the choice is known, a browser under any choice runs on;
 		// not an older definition, though.

@@ -1001,3 +1001,50 @@ func TestHandBackNotYetIsNoError(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (w writerFunc) Write(b []byte) (int, error) { return w(b) }
+
+func TestStartCleanFromUI(t *testing.T) {
+	f := newFixture(t)
+	f.profile("google")
+	chrome := filepath.Join(f.m.Layout().ProfileDir("google"), "chrome")
+	tabFile := filepath.Join(chrome, "Default", "Sessions", "Session_1")
+	cookieFile := filepath.Join(chrome, "Default", "Cookies")
+	if err := os.MkdirAll(filepath.Dir(tabFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tabFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cookieFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stopped: the ⋯ menu offers "Start clean" on Profiles (grid and table) and the profile page.
+	want(t, f.get("/profiles"), http.StatusOK, `<input type="hidden" name="fresh" value="1">`, `Start clean</button>`)
+	want(t, f.get("/profiles?view=table"), http.StatusOK, `<input type="hidden" name="fresh" value="1">`, `Start clean</button>`)
+	want(t, f.get("/profiles/google"), http.StatusOK, `<input type="hidden" name="back" value="/profiles/google"><input type="hidden" name="fresh" value="1">`, `Start clean</button>`)
+
+	// Submitting Start clean forgets saved tabs, keeps cookies, and flashes.
+	r := f.post("/profiles/google/start", url.Values{"back": {"/profiles/google"}, "fresh": {"1"}})
+	if r.code != http.StatusSeeOther || r.location != "/profiles/google" {
+		t.Fatalf("start clean: %d %s", r.code, r.location)
+	}
+	if _, err := os.Stat(tabFile); !os.IsNotExist(err) {
+		t.Fatalf("start clean kept saved tabs: %v", err)
+	}
+	if _, err := os.Stat(cookieFile); err != nil {
+		t.Fatalf("start clean removed cookies: %v", err)
+	}
+	s, ok := f.m.Live("google")
+	if !ok || s.State != sessions.Running {
+		t.Fatalf("not running after start clean: %+v", s)
+	}
+	want(t, f.get("/profiles/google"), http.StatusOK, "google started clean", `<button type="button" disabled title="Stop the browser first">Start clean</button>`)
+	want(t, f.get("/profiles"), http.StatusOK, `<button type="button" disabled title="Stop the browser first">Start clean</button>`)
+
+	// Posting fresh=1 while already running attaches and explains to stop it first.
+	r = f.post("/profiles/google/start", url.Values{"back": {"/profiles"}, "fresh": {"1"}})
+	if r.code != http.StatusSeeOther || r.location != "/profiles" {
+		t.Fatalf("start clean while running: %d %s", r.code, r.location)
+	}
+	want(t, f.get("/profiles"), http.StatusOK, "google is already running; stop it first to start clean")
+}
