@@ -193,6 +193,10 @@ type live struct {
 	// as the stop began, or what a handoff ending, or one refused as it
 	// opened, left it meanwhile (EndHandoff, SetNeedsHelp).
 	stopPrev State
+	// helpOpening is the help epoch of a Needs help that is still waiting
+	// for what was under way to end (setNeedsHelpLocked), 0 for none. It
+	// may yet be refused, so no one is told of it.
+	helpOpening uint64
 	// opCtx is for this session's calls on its profile's control socket
 	// that run without m.mu: the person's input (HumanInput) and a
 	// hand-back's lift and clipboard emptying. It ends as the session
@@ -1167,8 +1171,9 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) 
 	// its secrets are gone: scrubbed now (PROJ-125), and its proxy's
 	// parts hidden from them too (PROJ-205).
 	sc := scrub.Union(m.lockScrubber(l.sess.ID), l.proxyHide)
-	// A handoff was open: it is cancelled once the session has ended.
-	inHelp := l.sess.State == NeedsHelp || (l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp)
+	// A handoff was open (one still opening is refused): it is cancelled
+	// once the session has ended.
+	inHelp := l.helpOpening == 0 && (l.sess.State == NeedsHelp || (l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp))
 	why := final(&l.sess)
 	l.sess.LastLog = scrubLogLine(sc, lastLog)
 	l.sess.Error = sc.String(l.sess.Error)
@@ -1559,11 +1564,14 @@ func (m *Manager) runStop(l *live, attempt *stopAttempt, cid string) {
 				l.sess.State = l.stopPrev
 				l.sess.UpdatedAt = m.now()
 				m.regateLocked(l)
-				// Session watches were told it was stopping.
-				if l.sess.State == NeedsHelp {
-					m.tellLocked(l, BrowserNeedsHelp)
-				} else {
+				// Session watches were told it was stopping. Help still
+				// opening is refused, and tells them it is running again
+				// (setNeedsHelpLocked).
+				switch {
+				case l.sess.State != NeedsHelp:
 					m.tellLocked(l, BrowserRunning)
+				case l.helpOpening == 0:
+					m.tellLocked(l, BrowserNeedsHelp)
 				}
 				if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 					m.log.Error("saving session state", "session", l.sess.ID, "err", err)
@@ -1709,7 +1717,11 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 			l.cancelAllLocked(ErrHandedOver)
 			stops := l.stops
 			epoch := l.sess.helpEpoch
+			l.helpOpening = epoch
 			m.waitLeasesLocked(l)
+			if l.helpOpening == epoch { // else a later help is opening
+				l.helpOpening = 0
+			}
 			// The wait let go of the lock, so everything is checked again.
 			if m.findLocked(l.sess.ID) != l || l.sess.State != NeedsHelp || l.sess.helpEpoch != epoch || l.stops != stops {
 				// The session ended, or is ending, its final state set but
@@ -1727,8 +1739,10 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 							m.log.Error("saving session state", "session", l.sess.ID, "err", err)
 						}
 						m.regateLocked(l)
+						// The stop failed, and left this to say so (runStop).
+						m.tellLocked(l, BrowserRunning)
 					case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
-						l.stopPrev = Running
+						l.stopPrev = Running // runStop says so, if it fails
 					}
 				}
 				return l.sess, ErrNotRunning

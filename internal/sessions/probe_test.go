@@ -3,10 +3,13 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/recording"
 )
 
@@ -855,5 +858,232 @@ func TestHelpOnASessionThatIsEndingIsRefused(t *testing.T) {
 	}
 	if got, _ := f.m.Live("google"); got.State != Running {
 		t.Errorf("after the stop failed: %s", got.State)
+	}
+}
+
+// A stop that begins while OpenHelp waits for a look to let go refuses the
+// help, whether the stop works or fails, and whichever of the two goes on
+// first once it has. Help that never opened is in no event and not in the
+// log. A browser put back is the agents' and their watches' again, as
+// after any stop that fails.
+func TestAStopRefusesHelpThatWaitsForALook(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		fails, stopFirst bool
+	}{
+		{"the stop works", false, false},
+		{"the stop works, over before OpenHelp wakes", false, true},
+		{"the stop fails", true, false},
+		{"the stop fails, over before OpenHelp wakes", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newWatchFixture(t)
+			ctx := context.Background()
+			f.set("sess", WatchSpec{Kind: WatchSession})
+			f.set("tok", WatchSpec{Kind: WatchTabs, Cooldown: cool(0)})
+			f.look(tabsSource, seconds(2)) // its baseline
+			told := func(when string, want ...SessionEvent) {
+				t.Helper()
+				var got []SessionEvent
+				for _, e := range f.poll("sess", 0).Events {
+					got = append(got, e.Event)
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: told %v, want %v", when, got, want)
+				}
+			}
+			inState := func(want State) func() bool {
+				return func() bool { got, _ := f.m.Live("google"); return got.State == want }
+			}
+			p := f.slowProbe(f.s.ID)
+
+			// OpenHelp waits for inputs too, and a stop doesn't: one held in
+			// its token check has the stop go first.
+			checked := make(chan struct{})
+			endCheck := sync.OnceFunc(func() { close(checked) })
+			defer endCheck()
+			input := make(chan error, 1)
+			if c.stopFirst {
+				checking := make(chan struct{})
+				f.m.SetTokenCheck(func(_ context.Context, tokenID string) error {
+					if tokenID == "held" {
+						close(checking)
+						<-checked
+					}
+					return nil
+				})
+				go func() {
+					_, done, err := f.m.AgentInput(ctx, f.s.ID, "held")
+					if err == nil {
+						done()
+					}
+					input <- err
+				}()
+				within(t, "the input's token check", checking)
+			}
+
+			help := make(chan error, 1)
+			go func() { _, err := f.m.OpenHelp(f.s.ID); help <- err }()
+			// Each holds the lock from its change of state until it waits.
+			eventually(t, "OpenHelp to wait", inState(NeedsHelp))
+			within(t, "the look is cancelled", p.cancelled)
+
+			asked, answer := make(chan int, 1), make(chan struct{})
+			letStop := sync.OnceFunc(func() { close(answer) })
+			defer letStop()
+			f.rt.Mu.Lock()
+			if c.fails {
+				f.rt.StopErr = errors.New("docker is down")
+			}
+			f.rt.BeforeStop = func(string) { asked <- f.probes(f.s.ID); <-answer }
+			f.rt.Mu.Unlock()
+			stopped := make(chan error, 1)
+			go func() { _, err := f.m.Stop(ctx, f.s.ID); stopped <- err }()
+			eventually(t, "the stop to wait", inState(Stopping))
+			told("as both wait", BrowserStopping)
+			if np, err := f.m.ProbeLease(ctx, f.s.ID); err == nil {
+				np.Release()
+				t.Error("a look started as both wait")
+			}
+			if _, done, err := f.m.AgentInput(ctx, f.s.ID, "tok"); err == nil {
+				done()
+				t.Error("an input started as both wait")
+			}
+			select {
+			case <-asked:
+				t.Error("Docker was asked to stop a browser that a look was reading")
+			case err := <-help:
+				t.Fatalf("OpenHelp returned with a look still there: %v", err)
+			default:
+			}
+
+			p.letGo()
+			if n := within(t, "Docker is asked to stop it", asked); n != 0 {
+				t.Errorf("%d looks left as the browser closes", n)
+			}
+			refused := func() {
+				t.Helper()
+				if err := within(t, "OpenHelp", help); !errors.Is(err, ErrNotRunning) {
+					t.Errorf("OpenHelp = %v, want ErrNotRunning", err)
+				}
+			}
+			stopOver := func() {
+				t.Helper()
+				letStop()
+				if err := within(t, "the stop", stopped); (err != nil) != c.fails {
+					t.Errorf("the stop = %v", err)
+				}
+			}
+			if c.stopFirst {
+				stopOver()
+				if c.fails {
+					told("put back, OpenHelp still waiting", BrowserStopping)
+					if np, err := f.m.ProbeLease(ctx, f.s.ID); err == nil {
+						np.Release()
+						t.Error("a look started before OpenHelp gave up")
+					}
+				}
+				select {
+				case err := <-help:
+					t.Fatalf("OpenHelp returned with an input still there: %v", err)
+				default:
+				}
+				endCheck()
+				if err := within(t, "the input", input); err == nil {
+					t.Error("the input that was cancelled went ahead")
+				}
+				refused()
+			} else {
+				refused()
+				told("refused, still stopping", BrowserStopping)
+				if !inState(Stopping)() {
+					t.Error("OpenHelp's refusal ended the stop")
+				}
+				stopOver()
+			}
+			f.rt.Mu.Lock()
+			f.rt.StopErr, f.rt.BeforeStop = nil, nil
+			f.rt.Mu.Unlock()
+
+			if !c.fails {
+				out := f.poll("sess", 0)
+				if !out.Ended || len(out.Events) != 1 || out.Events[0].Event != BrowserStopped || out.Events[0].Unread != 1 {
+					t.Errorf("once stopped: %+v", out)
+				}
+				for _, e := range f.m.Runs("google")[0].Entries {
+					if e.Kind == KindHandoff {
+						t.Errorf("the log tells of help that never opened: %q", e.What)
+					}
+				}
+				// The profile's next browser takes looks and inputs.
+				if f.s, _, _ = f.m.Start(ctx, "google", profiles.ModeVisual); f.s.State != Running {
+					t.Fatalf("started again: %s", f.s.State)
+				}
+				f.advance(agentQuiet + time.Second)
+				f.set("tok", WatchSpec{Kind: WatchTabs, Cooldown: cool(0)})
+			} else {
+				told("running again", BrowserStopping, BrowserRunning)
+				if got, _ := f.m.Live("google"); got.State != Running || f.stored(f.s.ID).State != Running {
+					t.Errorf("after the stop failed: %s, stored %s", got.State, f.stored(f.s.ID).State)
+				}
+			}
+
+			// Its watches begin afresh, then tell of the next change.
+			f.src.set(func(s *fakeSources) { s.tabs = append(s.tabs, Tab{ID: "b"}) })
+			if f.look(tabsSource, seconds(2)).refused {
+				t.Error("the first look afterwards was refused")
+			}
+			f.wantFired("what changed meanwhile", 0)
+			f.src.set(func(s *fakeSources) { s.tabs = s.tabs[:1] })
+			f.look(tabsSource, seconds(2))
+			f.wantFired("a change afterwards", 1)
+			if _, done, err := f.m.AgentInput(ctx, f.s.ID, "tok"); err != nil {
+				t.Errorf("an input afterwards: %v", err)
+			} else {
+				done()
+			}
+			if c.fails {
+				// Help that has opened is told of as before.
+				if _, err := f.m.OpenHelp(f.s.ID); err != nil {
+					t.Fatalf("help afterwards: %v", err)
+				}
+				f.rt.Mu.Lock()
+				f.rt.StopErr = errors.New("docker is down")
+				f.rt.Mu.Unlock()
+				if _, err := f.m.Stop(ctx, f.s.ID); err == nil {
+					t.Fatal("the second stop worked")
+				}
+				told("with help open", BrowserStopping, BrowserRunning, BrowserStopping, BrowserNeedsHelp)
+				f.rt.Mu.Lock()
+				f.rt.StopErr = nil
+				f.rt.Mu.Unlock()
+			}
+		})
+	}
+}
+
+// Nor does the log tell of help that never opened when the browser exits
+// as OpenHelp waits for a look.
+func TestHelpThatNeverOpenedIsNotLoggedAsCancelled(t *testing.T) {
+	f := newFixture(t)
+	s := f.start(f.m)
+	ending, release := f.holdEnd()
+	defer release()
+	p := f.slowProbe(s.ID)
+	help := make(chan error, 1)
+	go func() { _, err := f.m.OpenHelp(s.ID); help <- err }()
+	within(t, "the look is cancelled", p.cancelled)
+	f.rt.Exit(s.ContainerID, 1)
+	eventually(t, "the session to be ending", ending)
+	p.letGo()
+	if err := within(t, "OpenHelp", help); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("OpenHelp = %v, want ErrNotRunning", err)
+	}
+	release()
+	eventually(t, "the session to end", func() bool { _, ok := f.m.Live("google"); return !ok })
+	for _, e := range f.m.Runs("google")[0].Entries {
+		if e.Kind == KindHandoff {
+			t.Errorf("the log tells of it: %q", e.What)
+		}
 	}
 }
