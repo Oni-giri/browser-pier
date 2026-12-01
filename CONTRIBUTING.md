@@ -51,7 +51,7 @@ make test-docker       # builds the browser image and runs the Docker tests (sev
 ```sh
 make build        # bin/browserpier
 make test         # fast tests, no Docker needed
-make test-docker  # builds the browser image, then also runs the tests tagged `//go:build docker`
+make test-docker  # builds the browser image, then runs only the tests tagged `//go:build docker`
 make lint
 make image        # the orchestrator image, ghcr.io/oni-giri/browser-pier
 ```
