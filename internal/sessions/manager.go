@@ -193,10 +193,10 @@ type live struct {
 	// as the stop began, or what a handoff ending, or one refused as it
 	// opened, left it meanwhile (EndHandoff, SetNeedsHelp).
 	stopPrev State
-	// helpOpening is the help epoch of a Needs help that is still waiting
-	// for what was under way to end (setNeedsHelpLocked), 0 for none. It
-	// may yet be refused, so no one is told of it.
-	helpOpening uint64
+	// helpOpening: Needs help is still waiting for what was under way to
+	// end (setNeedsHelpLocked). It may yet be refused, so no one is told
+	// of it.
+	helpOpening bool
 	// opCtx is for this session's calls on its profile's control socket
 	// that run without m.mu: the person's input (HumanInput) and a
 	// hand-back's lift and clipboard emptying. It ends as the session
@@ -1173,7 +1173,7 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) 
 	sc := scrub.Union(m.lockScrubber(l.sess.ID), l.proxyHide)
 	// A handoff was open (one still opening is refused): it is cancelled
 	// once the session has ended.
-	inHelp := l.helpOpening == 0 && (l.sess.State == NeedsHelp || (l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp))
+	inHelp := !l.helpOpening && (l.sess.State == NeedsHelp || (l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp))
 	why := final(&l.sess)
 	l.sess.LastLog = scrubLogLine(sc, lastLog)
 	l.sess.Error = sc.String(l.sess.Error)
@@ -1570,7 +1570,7 @@ func (m *Manager) runStop(l *live, attempt *stopAttempt, cid string) {
 				switch {
 				case l.sess.State != NeedsHelp:
 					m.tellLocked(l, BrowserRunning)
-				case l.helpOpening == 0:
+				case !l.helpOpening:
 					m.tellLocked(l, BrowserNeedsHelp)
 				}
 				if err := updateSession(context.Background(), m.db, l.sess); err != nil {
@@ -1717,11 +1717,9 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 			l.cancelAllLocked(ErrHandedOver)
 			stops := l.stops
 			epoch := l.sess.helpEpoch
-			l.helpOpening = epoch
+			l.helpOpening = true
 			m.waitLeasesLocked(l)
-			if l.helpOpening == epoch { // else a later help is opening
-				l.helpOpening = 0
-			}
+			l.helpOpening = false
 			// The wait let go of the lock, so everything is checked again.
 			if m.findLocked(l.sess.ID) != l || l.sess.State != NeedsHelp || l.sess.helpEpoch != epoch || l.stops != stops {
 				// The session ended, or is ending, its final state set but
