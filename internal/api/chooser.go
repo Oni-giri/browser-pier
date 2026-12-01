@@ -98,12 +98,14 @@ func cleanAccept(in []string) []string {
 		if len(out) == maxAcceptPatterns {
 			break
 		}
-		p = strings.Map(func(r rune) rune {
+		// Strip control characters (including \n and \t, which fence.Clean
+		// keeps) first so "<\n!x>" or "<\t/1>" can't re-form raw markup.
+		p = fence.Clean(strings.Map(func(r rune) rune {
 			if unicode.IsControl(r) {
 				return -1
 			}
 			return r
-		}, fence.Clean(strings.ToValidUTF8(p, "")))
+		}, strings.ToValidUTF8(p, "")))
 		for len(p) > maxAcceptLen {
 			_, n := utf8.DecodeLastRuneInString(p)
 			p = p[:len(p)-n]

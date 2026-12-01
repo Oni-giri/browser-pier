@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/Oni-giri/browser-pier/internal/scrub"
 )
 
 const shown = 1<<stateVisible | 1<<stateShowing | 1<<stateEnabled | 1<<stateSensitive
@@ -427,5 +429,42 @@ func TestFormatEscapedNamesKeepTheBudget(t *testing.T) {
 		if n := utf8.RuneCountInString(rest); n > budget+len("\n-- in view --\n") {
 			t.Errorf("max_chars %d gave %d characters:\n%s", budget, n, rest)
 		}
+	}
+}
+
+// TestFormatDefusesMarkupOnceAndPreservesScrubbing (#196): hidden-markup
+// openers in quoted Visual-mode control names/values are defused once
+// (single backslash, after quoting) so filled secrets containing "<!" or
+// "<?" still match the scrubber.
+func TestFormatDefusesMarkupOnceAndPreservesScrubbing(t *testing.T) {
+	tr := tree(
+		Node{Parent: -1, Role: rolePushButton, States: shown, Name: "<!x decl> <?pi?> </1 bogus> <![CDATA[cd]]>", X: 1, Y: 100, W: 10, H: 10},
+		Node{Parent: -1, Role: roleEntry, States: shown, Name: "Note", Text: "p@ss<!123 and p@ss<?123", AttrsRead: true, X: 1, Y: 140, W: 100, H: 20},
+	)
+	body, _ := renderAll(t, tr, 4000, "")
+	out := wrap("page elements", body)
+	for _, want := range []string{`<\!x decl>`, `<\?pi?>`, `<\/1 bogus>`, `<\![CDATA[cd]]>`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing single-escaped %q in:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{`<\\!`, `<\\?`, `<\\/`} {
+		if strings.Contains(out, bad) {
+			t.Errorf("double-escaped %q in:\n%s", bad, out)
+		}
+	}
+	// Strip outer fence wrapper and verify no raw opener survived.
+	firstNL := strings.Index(out, "\n")
+	secondNL := strings.Index(out[firstNL+1:], "\n") + firstNL + 1
+	end := strings.LastIndex(out, "\n</untrusted-content-")
+	inner := out[secondNL+1 : end]
+	for _, bad := range []string{"<!", "<?", "</"} {
+		if strings.Contains(inner, bad) {
+			t.Errorf("raw %q survived in visual snapshot:\n%s", bad, inner)
+		}
+	}
+	scrubbed := scrub.New([]string{"p@ss<!123", "p@ss<?123"}).String(out)
+	if strings.Contains(scrubbed, "123") || strings.Count(scrubbed, scrub.Hidden) != 2 {
+		t.Fatalf("filled secrets containing <! or <? were not scrubbed:\n%s", scrubbed)
 	}
 }
