@@ -225,3 +225,66 @@ func TestParseURLs(t *testing.T) {
 		t.Error("a file: URL was taken")
 	}
 }
+
+// TestAllowlistNeverCompiledFromLists verifies that every host on
+// domainset.Allowlist() and the audited subdomains found in the default lists
+// are dropped when compiling blocklists, while trackers stay blocked (#211).
+func TestAllowlistNeverCompiledFromLists(t *testing.T) {
+	var hostsList, abpList strings.Builder
+	for _, h := range domainset.Allowlist() {
+		hostsList.WriteString("127.0.0.1 " + h + "\n")
+		abpList.WriteString("||sub." + h + "^\n")
+	}
+	// Exact rules observed in Peter Lowe / EasyPrivacy during the #211 audit.
+	hostsList.WriteString("127.0.0.1 akstat.io\n")
+	hostsList.WriteString("127.0.0.1 go-mpulse.net\n")
+	hostsList.WriteString("127.0.0.1 cloudflareinsights.com\n")
+	hostsList.WriteString("127.0.0.1 pxf.io\n")
+	hostsList.WriteString("127.0.0.1 fpjs.io\n")
+	abpList.WriteString("||a.hcaptcha.com^\n")
+	abpList.WriteString("||client.perimeterx.net^\n")
+	abpList.WriteString("||fst-ec.perimeterx.net^\n")
+	abpList.WriteString("||fpt.microsoft.com^\n")
+	abpList.WriteString("||telemetry.stytch.com^\n")
+	abpList.WriteString("||client-analytics.braintreegateway.com^\n")
+	abpList.WriteString("||monorail-edge.shopifysvc.com^\n")
+
+	pgl := newListServer(t, hostsList.String())
+	ep := newListServer(t, abpList.String())
+	l, _, _ := newLists(t, t.TempDir(), pgl.URL, ep.URL)
+	l.Refresh(context.Background(), false)
+
+	set := l.Set()
+	for _, h := range domainset.Allowlist() {
+		if set.Matches(h) || set.Matches("sub."+h) {
+			t.Errorf("allowlisted host %q was compiled into the blocklist set", h)
+		}
+	}
+	for _, probe := range []string{
+		"a.hcaptcha.com",
+		"client.perimeterx.net",
+		"fst-ec.perimeterx.net",
+		"fpt.microsoft.com",
+		"telemetry.stytch.com",
+		"h.online-metrix.net",
+		"mpsnare.iesnare.com",
+		"js.datadome.co",
+	} {
+		if set.Matches(probe) {
+			t.Errorf("allowlisted subdomain %q was compiled into the blocklist set", probe)
+		}
+	}
+	for _, tracker := range []string{
+		"akstat.io",
+		"c.go-mpulse.net",
+		"static.cloudflareinsights.com",
+		"pxf.io",
+		"api.fpjs.io",
+		"client-analytics.braintreegateway.com",
+		"monorail-edge.shopifysvc.com",
+	} {
+		if !set.Matches(tracker) {
+			t.Errorf("tracker %q was unexpectedly dropped from the blocklist set", tracker)
+		}
+	}
+}

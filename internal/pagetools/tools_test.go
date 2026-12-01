@@ -931,7 +931,7 @@ func TestQuotedNamesAndValuesEscapeQuotesAndBackslashes(t *testing.T) {
 			t.Errorf("snapshot allowed unescaped %q:\n%s", bad, snap)
 		}
 	}
-	if scrubbed := scrub.New([]string{`p@ss"12\34`}).String(snap); strings.Contains(scrubbed, "12") || !strings.Contains(scrubbed, scrub.Hidden) {
+	if scrubbed := scrub.New([]string{`p@ss"12\34`}).String(snap); !inFenceOf(scrubbed, `textbox "Echo" = "`+scrub.Hidden+`"`) || strings.Contains(scrubbed, "p@ss") {
 		t.Errorf("filled secret with quote/backslash wasn't scrubbed from escaped value:\n%s", scrubbed)
 	}
 

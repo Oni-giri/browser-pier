@@ -193,7 +193,8 @@ func scanLines(r io.Reader, maxLen int, line func([]byte)) (long int, err error)
 }
 
 // compiler gathers names from several lists into one set: the first
-// domainset.MaxNames distinct names, in the order the lists give them.
+// domainset.MaxNames distinct names, in the order the lists give them,
+// dropping names covered by domainset.Allowed.
 type compiler struct {
 	seen map[string]struct{}
 	over int // distinct names past the cap, dropped
@@ -202,6 +203,9 @@ type compiler struct {
 func newCompiler() *compiler { return &compiler{seen: map[string]struct{}{}} }
 
 func (c *compiler) add(name string) {
+	if domainset.Allowed(name) {
+		return
+	}
 	if _, ok := c.seen[name]; ok {
 		return
 	}

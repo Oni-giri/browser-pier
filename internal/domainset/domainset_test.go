@@ -136,19 +136,153 @@ func TestBuildCapsNames(t *testing.T) {
 
 func TestAllowed(t *testing.T) {
 	for host, want := range map[string]bool{
-		"challenges.cloudflare.com":   true,
-		"x.challenges.cloudflare.com": true,
-		"cloudflare.com":              false,
-		"js.hcaptcha.com":             true,
-		"www.recaptcha.net":           true,
-		"www.gstatic.com":             true,
-		"ssl.gstatic.com":             false,
-		"www.google.com":              true,
-		"ads.google.com":              false,
-		"nothcaptcha.com":             false,
+		"challenges.cloudflare.com":             true,
+		"x.challenges.cloudflare.com":           true,
+		"cloudflare.com":                        false,
+		"cloudflareinsights.com":                false,
+		"js.hcaptcha.com":                       true,
+		"a.hcaptcha.com":                        true,
+		"www.recaptcha.net":                     true,
+		"www.gstatic.com":                       true,
+		"ssl.gstatic.com":                       false,
+		"www.google.com":                        true,
+		"ads.google.com":                        false,
+		"nothcaptcha.com":                       false,
+		"geo.captcha-delivery.com":              true,
+		"js.datadome.co":                        true,
+		"api-js.datadome.co":                    true,
+		"client-api.arkoselabs.com":             true,
+		"api.funcaptcha.com":                    true,
+		"token.awswaf.com":                      true,
+		"static.geetest.com":                    true,
+		"api.friendlycaptcha.com":               true,
+		"eu-api.friendlycaptcha.eu":             true,
+		"global.frcapi.com":                     true,
+		"client.perimeterx.net":                 true,
+		"fst-ec.perimeterx.net":                 true,
+		"captcha.px-cdn.net":                    true,
+		"collector.px-cloud.net":                true,
+		"b.pxchk.net":                           true,
+		"pxf.io":                                false,
+		"fpt.microsoft.com":                     true,
+		"sub.fpt.microsoft.com":                 true,
+		"microsoft.com":                         false,
+		"smetric.ads.microsoft.com":             false,
+		"telemetry.stytch.com":                  true,
+		"stytch.com":                            false,
+		"h.online-metrix.net":                   true,
+		"h-sdk.online-metrix.net":               true,
+		"mpsnare.iesnare.com":                   true,
+		"akstat.io":                             false,
+		"go-mpulse.net":                         false,
+		"fpjs.io":                               false,
+		"monorail-edge.shopifysvc.com":          false,
+		"client-analytics.braintreegateway.com": false,
 	} {
 		if got := Allowed(host); got != want {
 			t.Errorf("Allowed(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+// TestAllowlistHostsNeverBlocked pins every built-in allowlisted host (#211)
+// and verifies that none is ever blocked even when present in a blocklist set
+// (directly or via a parent domain).
+func TestAllowlistHostsNeverBlocked(t *testing.T) {
+	want := []string{
+		"challenges.cloudflare.com",
+		"hcaptcha.com",
+		"recaptcha.net",
+		"www.gstatic.com",
+		"www.google.com",
+		"captcha-delivery.com",
+		"datadome.co",
+		"arkoselabs.com",
+		"funcaptcha.com",
+		"awswaf.com",
+		"geetest.com",
+		"friendlycaptcha.com",
+		"friendlycaptcha.eu",
+		"frcapi.com",
+		"perimeterx.net",
+		"px-cdn.net",
+		"px-cloud.net",
+		"pxchk.net",
+		"fpt.microsoft.com",
+		"telemetry.stytch.com",
+		"online-metrix.net",
+		"iesnare.com",
+	}
+	got := Allowlist()
+	if len(got) != len(want) {
+		t.Fatalf("Allowlist() has %d entries, want %d:\ngot:  %v\nwant: %v", len(got), len(want), got, want)
+	}
+	seen := make(map[string]bool, len(got))
+	for i, host := range got {
+		if host != want[i] {
+			t.Errorf("Allowlist()[%d] = %q, want %q", i, host, want[i])
+		}
+		if norm, ok := Normalize(host); !ok || norm != host {
+			t.Errorf("Allowlist() entry %q is not normalised", host)
+		}
+		if PublicSuffix(host) {
+			t.Errorf("Allowlist() entry %q is a public suffix", host)
+		}
+		if seen[host] {
+			t.Errorf("Allowlist() has duplicate entry %q", host)
+		}
+		seen[host] = true
+	}
+
+	// Build a set containing every allowlisted host, parent domains of
+	// narrow subdomain entries, and pure trackers that must stay blocked.
+	listed := append([]string{
+		"cloudflare.com",
+		"gstatic.com",
+		"google.com",
+		"microsoft.com",
+		"stytch.com",
+		"akstat.io",
+		"go-mpulse.net",
+		"pxf.io",
+		"cloudflareinsights.com",
+		"fpjs.io",
+	}, want...)
+	set := Build(listed)
+
+	blocked := func(raw string) bool {
+		h, ok := Normalize(raw)
+		if !ok || Allowed(h) {
+			return false
+		}
+		return set.Matches(h)
+	}
+
+	for _, host := range want {
+		t.Run(host, func(t *testing.T) {
+			for _, probe := range []string{host, "sub." + host, strings.ToUpper(host) + "."} {
+				if !set.Matches(probe) {
+					t.Fatalf("set didn't match %q (test setup bug)", probe)
+				}
+				if blocked(probe) {
+					t.Errorf("%q was blocked despite being on the built-in allowlist", probe)
+				}
+			}
+		})
+	}
+
+	// Trackers and non-allowlisted siblings stay blocked.
+	for _, tracker := range []string{
+		"akstat.io",
+		"c.go-mpulse.net",
+		"pxf.io",
+		"static.cloudflareinsights.com",
+		"api.fpjs.io",
+		"smetric.ads.microsoft.com",
+		"ads.google.com",
+	} {
+		if !blocked(tracker) {
+			t.Errorf("tracker %q was not blocked", tracker)
 		}
 	}
 }
