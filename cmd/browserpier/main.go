@@ -447,6 +447,14 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler, onShutdown func
 	defer endReqs(nil)
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return reqs }}
+	var shutdownDone chan struct{}
+	if onShutdown != nil {
+		shutdownDone = make(chan struct{})
+		srv.RegisterOnShutdown(func() {
+			defer close(shutdownDone)
+			onShutdown()
+		})
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 
@@ -456,14 +464,16 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler, onShutdown func
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
-	// Stop handoffs first so long-polling waits (including MCP's
-	// wait_for_handoff over /mcp) wake with ErrClosing and flush their
-	// error while their HTTP request context is still open (#278).
+	// srv.Shutdown closes ln first and starts onShutdown (handoffs.Close)
+	// concurrently so long-polling waits (including MCP's wait_for_handoff
+	// over /mcp) wake with ErrClosing and flush their error while their
+	// HTTP request context is still open for shutdownGrace (#278).
 	if onShutdown != nil {
-		onShutdown()
+		grace := time.AfterFunc(shutdownGrace, func() { endReqs(handoff.ErrClosing) })
+		defer grace.Stop()
+	} else {
+		endReqs(handoff.ErrClosing)
 	}
-	grace := time.AfterFunc(shutdownGrace, func() { endReqs(handoff.ErrClosing) })
-	defer grace.Stop()
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
@@ -471,6 +481,9 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler, onShutdown func
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	if shutdownDone != nil {
+		<-shutdownDone
 	}
 	return nil
 }

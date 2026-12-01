@@ -289,6 +289,10 @@ func (w *Web) show(rw http.ResponseWriter, r *http.Request) {
 		}
 	case profiles.PolicySignIn:
 		if !w.web.SignedIn(r) {
+			if ShuttingDown(r.Context()) {
+				http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+				return
+			}
 			http.Redirect(rw, r, "/login?next="+url.QueryEscape("/h/"+url.PathEscape(token)), http.StatusSeeOther)
 			return
 		}
@@ -378,6 +382,10 @@ func (w *Web) enterPIN(rw http.ResponseWriter, r *http.Request) {
 		all.Fail()
 		left, err := w.svc.PINWrong(r.Context(), h)
 		if err != nil {
+			if errors.Is(err, ErrClosing) || ShuttingDown(r.Context()) {
+				http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(rw, "something went wrong", http.StatusInternalServerError)
 			return
 		}

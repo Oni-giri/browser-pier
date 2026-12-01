@@ -1804,6 +1804,7 @@ func TestHandoffWebReturns503WhenHolderCheckHitsShutdown(t *testing.T) {
 	// Every handoff route answers 503, never 403 or 500.
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/h/" + token},
+		{http.MethodPost, "/h/" + token + "/pin"},
 		{http.MethodPost, "/h/" + token + "/finish"},
 		{http.MethodGet, "/h/" + token + "/status"},
 		{http.MethodGet, "/h/" + token + "/ice"},
@@ -1817,5 +1818,48 @@ func TestHandoffWebReturns503WhenHolderCheckHitsShutdown(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable {
 			t.Errorf("%s %s at shutdown = %d %s, want 503", tc.method, tc.path, w.Code, w.Body)
 		}
+	}
+
+	// PolicySignIn: an unopened sign-in link at shutdown returns 503 rather
+	// than redirecting to /login when SignedIn sees the cancelled context.
+	fSignIn := newFixture(t, profiles.PolicySignIn, auth.WebOptions{})
+	_, signInToken := fSignIn.open("")
+	webSignIn := auth.NewWeb(fSignIn.admin, nil, log, auth.WebOptions{CookieSecure: "auto"})
+	hwSignIn := NewWeb(fSignIn.svc, webSignIn, nil, fSignIn.m, log)
+	muxSignIn := http.NewServeMux()
+	hwSignIn.Register(muxSignIn)
+	// Bypass load's DB check by passing a fresh context for load vs shutdown
+	// is covered by load itself returning 503; also verify SignedIn's guard
+	// directly with a live service and cancelled request context.
+	rSignIn := httptest.NewRequestWithContext(ctx, http.MethodGet, "/h/"+signInToken, nil)
+	rSignIn.RemoteAddr = "127.0.0.1:1234"
+	wSignIn := httptest.NewRecorder()
+	muxSignIn.ServeHTTP(wSignIn, rSignIn)
+	if wSignIn.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET /h/%s (PolicySignIn) at shutdown = %d %s, want 503", signInToken, wSignIn.Code, wSignIn.Body)
+	}
+
+	// enterPIN: on the 5th wrong PIN when the service is closing, PINWrong
+	// returns ErrClosing and enterPIN answers 503 instead of 500.
+	fPIN := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	hPIN, pinToken := fPIN.open("")
+	for range MaxPINFailures - 1 {
+		if _, err := fPIN.svc.PINWrong(context.Background(), hPIN); err != nil {
+			t.Fatalf("seed wrong PIN: %v", err)
+		}
+	}
+	fPIN.svc.Close()
+	webPIN := auth.NewWeb(fPIN.admin, nil, log, auth.WebOptions{CookieSecure: "auto"})
+	hwPIN := NewWeb(fPIN.svc, webPIN, nil, fPIN.m, log)
+	muxPIN := http.NewServeMux()
+	hwPIN.Register(muxPIN)
+	form := url.Values{"pin": {"000000"}}.Encode()
+	rPIN := httptest.NewRequest(http.MethodPost, "/h/"+pinToken+"/pin", strings.NewReader(form))
+	rPIN.RemoteAddr = "127.0.0.1:1234"
+	rPIN.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wPIN := httptest.NewRecorder()
+	muxPIN.ServeHTTP(wPIN, rPIN)
+	if wPIN.Code != http.StatusServiceUnavailable {
+		t.Errorf("POST /h/%s/pin (5th wrong PIN while closing) = %d %s, want 503", pinToken, wPIN.Code, wPIN.Body)
 	}
 }

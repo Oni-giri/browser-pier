@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -372,7 +374,22 @@ func TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown(t *testing.T) {
 	}
 	agentAPI := api.New(mgr, web, files.New(mgr.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, "")
 	agentAPI.SetHandoffs(handoffs)
-	handler := newHandler(web, agentAPI, nil, nil, nil, log)
+	baseHandler := newHandler(web, agentAPI, nil, nil, nil, log)
+	waitEntered := make(chan struct{})
+	var markWait sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/mcp" && r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err == nil {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if bytes.Contains(body, []byte("wait_for_handoff")) {
+					markWait.Do(func() { close(waitEntered) })
+				}
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -405,8 +422,13 @@ func TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown(t *testing.T) {
 		called <- callOut{res, err}
 	}()
 
-	// Give the tool call time to enter handoffs.Wait, then trigger shutdown.
-	time.Sleep(150 * time.Millisecond)
+	// Wait deterministically for the wait_for_handoff POST /mcp request to
+	// enter the server before triggering shutdown.
+	select {
+	case <-waitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait_for_handoff request never reached /mcp")
+	}
 	stopSrv()
 
 	select {

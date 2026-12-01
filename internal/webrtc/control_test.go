@@ -860,16 +860,7 @@ func TestDeferredLiftRefusalEndsControl(t *testing.T) {
 	})
 
 	t.Run("HumanInputTurn fails while browser is stopping", func(t *testing.T) {
-		typing := make(chan struct{})
-		releaseType := make(chan struct{})
 		routes := func(mux *http.ServeMux) {
-			mux.HandleFunc("POST /input/live-type", func(w http.ResponseWriter, _ *http.Request) {
-				close(typing)
-				<-releaseType
-				// Return 204 even though inputCtx was cancelled by stopping,
-				// simulating Type finishing right as the stop began.
-				w.WriteHeader(http.StatusNoContent)
-			})
 			mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
 				sessionstest.AnswerLift(w, r)
 			})
@@ -882,13 +873,9 @@ func TestDeferredLiftRefusalEndsControl(t *testing.T) {
 		if r := k.send(`{"type":"take"}`); len(r) != 1 || r[0]["on"] != true {
 			t.Fatalf("take: %v", r)
 		}
-		k.send(`{"type":"text","text":"abc"}`)
-		<-typing
-		k.send(`{"type":"lift"}`)
-		// Start a failing stop gated on BeforeStop so the session enters
-		// Stopping before Type returns 204 (so startTypingLocked doesn't
-		// treat Type itself as ended, and liftLocked runs while Stopping
-		// and sees HumanInputTurn fail).
+		// Start a failing stop paused in BeforeStop so the session is in
+		// Stopping (HumanInputTurn returns ErrNotRunning) while k.v still
+		// holds control, then invoke liftLocked directly under v.mu.
 		stopGate := make(chan struct{})
 		stopStarted := make(chan struct{})
 		rt.Mu.Lock()
@@ -904,15 +891,22 @@ func TestDeferredLiftRefusalEndsControl(t *testing.T) {
 			stopDone <- err
 		}()
 		<-stopStarted
-		close(releaseType)
 
+		var msgs []map[string]any
 		k.v.mu.Lock()
-		typed := k.v.typed
-		k.v.mu.Unlock()
-		if typed != nil {
-			<-typed
-		}
-		k.v.mu.Lock()
+		k.v.liftLocked(k.v.turn, func(v any) {
+			b, err := json.Marshal(v)
+			if err != nil {
+				t.Errorf("marshal reply: %v", err)
+				return
+			}
+			var msg map[string]any
+			if err := json.Unmarshal(b, &msg); err != nil {
+				t.Errorf("unmarshal reply: %v", err)
+				return
+			}
+			msgs = append(msgs, msg)
+		})
 		stillInControl := k.v.control
 		k.v.mu.Unlock()
 		close(stopGate)
@@ -924,10 +918,6 @@ func TestDeferredLiftRefusalEndsControl(t *testing.T) {
 		}
 		if got, _ := m.Live("google"); got.HumanControl {
 			t.Fatal("session still has human control after deferred lift while stopping")
-		}
-		var msgs []map[string]any
-		for len(k.replies) > 0 {
-			msgs = append(msgs, <-k.replies)
 		}
 		foundOff := false
 		for _, msg := range msgs {

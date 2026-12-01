@@ -173,6 +173,7 @@
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         who.textContent = "Disconnected"; who.className = "pill";
+        poll();
         if (!("handingBack" in document.body.dataset) && !status.ending) {
           setTimeout(() => {
             if (!("handingBack" in document.body.dataset) && !status.ending) location.reload();
