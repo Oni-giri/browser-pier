@@ -111,7 +111,7 @@ func (c *call) line(p *page, it item) string {
 	}
 	ref := c.ref(p, it.backend)
 	if it.iframe {
-		return ref + " iframe " + quoteOdd(it.name) + " (not read)"
+		return ref + " iframe " + iframeOrigin(it.name) + " (not read)"
 	}
 	var b strings.Builder
 	b.WriteString(ref + " " + it.role + " " + quote(capText(strings.Join(strings.Fields(it.name), " "), maxField)))
@@ -122,6 +122,15 @@ func (c *call) line(p *page, it item) string {
 		b.WriteString(" [" + st + "]")
 	}
 	return b.String()
+}
+
+// iframeOrigin formats an iframe's resolved document origin, or
+// "unknown origin" when its document isn't known (#197).
+func iframeOrigin(name string) string {
+	if name == "" {
+		return "unknown origin"
+	}
+	return quoteOdd(name)
 }
 
 // quote quotes s, escaping backslashes and quotes, so a name can't seem
