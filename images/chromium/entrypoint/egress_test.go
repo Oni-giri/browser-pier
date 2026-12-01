@@ -70,6 +70,29 @@ func TestEgressPolicy(t *testing.T) {
 		if got := (egressPolicy{localNetwork: true, host: host}).allows(ip); got != c.local {
 			t.Errorf("%s with the local network: allowed %t, want %t", c.ip, got, c.local)
 		}
+		if (egressPolicy{blockAll: true, localNetwork: true}).allows(ip) {
+			t.Errorf("%s with blockAll: allowed, want refused", c.ip)
+		}
+	}
+}
+
+func TestForwarderBlockAllRefusesEverything(t *testing.T) {
+	lookedUp := false
+	fwd, err := newForwarder(nil, egressPolicy{blockAll: true, localNetwork: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwd.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		lookedUp = true
+		return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
+	}
+	for _, addr := range []string{"example.com:443", "93.184.215.14:443", "127.0.0.1:8080", "localhost:80"} {
+		if _, err := fwd.dial(context.Background(), addr); !errors.Is(err, errRefused) {
+			t.Errorf("dial(%s) = %v, want errRefused", addr, err)
+		}
+	}
+	if lookedUp {
+		t.Fatal("DNS lookup ran despite blockAll")
 	}
 }
 

@@ -86,7 +86,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	fwd, err := newForwarder(upstream, egressPolicy{localNetwork: cfg.LocalNetwork, host: cfg.HostIPs}, log)
+	fwd, err := newForwarder(upstream, egressPolicy{blockAll: cfg.NoNetwork, localNetwork: cfg.LocalNetwork, host: cfg.HostIPs}, log)
 	if err != nil {
 		return err
 	}

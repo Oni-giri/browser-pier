@@ -214,6 +214,9 @@ func (f *forwarder) splice(client, up net.Conn) {
 // dial opens a connection for Chromium to addr (host:port), unless the
 // profile may not reach it.
 func (f *forwarder) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if f.policy.blockAll {
+		return nil, fmt.Errorf("%w: offline mode", errRefused)
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
