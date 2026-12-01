@@ -59,7 +59,8 @@ th{font-weight:500}
       </div>
       <sc-if value="{{notEmpty}}" hint-placeholder-val="{{true}}">
         <div style="display: flex; gap: 8px">
-          <a href="profiles.html" style="min-height: 36px; display: flex; align-items: center; padding: 0 14px; background: #111A2E; border-radius: 8px; font-size: 14px; font-weight: 500; text-decoration: none; box-shadow: 0 0 0 1px #283449, 0 1px 2px rgba(0,0,0,0.13)">Import</a>
+          <a href="profiles.html" style="min-height: 36px; display: flex; align-items: center; padding: 0 14px; background: #111A2E; border-radius: 8px; font-size: 14px; font-weight: 500; text-decoration: none; box-shadow: 0 0 0 1px #283449, 0 1px 2px rgba(0,0,0,0.13)">Import profile</a>
+          <button type="button" onClick="{{openCookieImport}}" style="min-height: 36px; display: flex; align-items: center; padding: 0 14px; background: #111A2E; border: 0; border-radius: 8px; color: #E8EDF5; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #283449, 0 1px 2px rgba(0,0,0,0.13)">Import cookies</button>
           <a href="new-profile.html" style="min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 14px; background: #E8EDF5; color: #111A2E; border-radius: 8px; font-size: 14px; font-weight: 500; text-decoration: none; box-shadow: 0 1px 2px rgba(0,0,0,0.52), inset 0 1px 0 rgba(15,23,42,0.12)">New profile<span aria-hidden="true" style="font-family: 'Geist Mono', monospace; font-size: 11px; padding: 0 5px; border-radius: 4px; background: rgba(15,23,42,0.14)">N</span></a>
         </div>
       </sc-if>
@@ -247,12 +248,80 @@ th{font-weight:500}
     </div>
   </sc-if>
 
+  <sc-if value="{{cookieDialogOpen}}" hint-placeholder-val="{{false}}">
+    <div style="position: fixed; inset: 0; z-index: 20; background: rgba(2,6,15,0.64); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; padding: 16px">
+      <section role="dialog" aria-modal="true" aria-labelledby="bp-ci-title" style="width: 100%; max-width: 560px; max-height: calc(100vh - 48px); overflow: auto; background: #111A2E; border-radius: 16px; box-shadow: 0 0 0 1px #283449, 0 24px 60px rgba(0,0,0,0.52); display: flex; flex-direction: column">
+        <div style="display: flex; justify-content: space-between; gap: 16px; padding: 22px 24px 16px; border-bottom: 1px solid #1E2A40">
+          <div>
+            <h2 id="bp-ci-title" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.4px">Import cookies</h2>
+            <p style="margin: 4px 0 0; font-size: 14px; color: #A7B3C6">Seed a profile from Playwright storageState, Cookie-Editor JSON, or Netscape cookies.txt.</p>
+          </div>
+          <button type="button" onClick="{{closeCookieImport}}" aria-label="Close" style="width: 34px; height: 34px; flex: none; border: 0; border-radius: 8px; background: #111A2E; box-shadow: 0 0 0 1px #283449; color: #E8EDF5; cursor: pointer">✕</button>
+        </div>
+        <sc-if value="{{ciUpload}}" hint-placeholder-val="{{false}}">
+          <div style="padding: 20px 24px 4px; display: flex; flex-direction: column; gap: 14px">
+            <label style="display: flex; flex-direction: column; gap: 8px; font-size: 14px">
+              <span style="font-weight: 500">Cookie export file</span>
+              <input type="file" style="padding: 8px 10px; border-radius: 8px; background: #111A2E; color: #E8EDF5; box-shadow: 0 0 0 1px #283449">
+              <span style="font-size: 13px; color: #8A99B0">Up to 5 MiB. Parsed in memory, never written to disk. You choose which domains to keep in the next step.</span>
+            </label>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding: 16px 24px 20px; border-top: 1px solid #1E2A40; margin-top: 16px">
+            <button type="button" onClick="{{closeCookieImport}}" style="min-height: 36px; padding: 0 14px; background: #111A2E; border: 0; border-radius: 8px; color: #E8EDF5; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #283449">Cancel</button>
+            <button type="button" onClick="{{toCookieReview}}" style="min-height: 36px; padding: 0 14px; background: #E8EDF5; border: 0; border-radius: 8px; color: #111A2E; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Review domains</button>
+          </div>
+        </sc-if>
+        <sc-if value="{{ciReview}}" hint-placeholder-val="{{false}}">
+          <div style="padding: 20px 24px 4px; display: flex; flex-direction: column; gap: 16px; font-size: 14px">
+            <p style="margin: 0; padding: 10px 12px; border-radius: 8px; background: #0A1222; color: #A7B3C6; font-size: 13px; line-height: 1.55">Only import a file you exported yourself. A file from someone else signs this profile into their account. Cookies moved from another device and network can trigger a new sign-in, a security alert or a locked account, and sessions bound to the device they were made on won't work here. This profile's location and language follow its proxy or your server, not your computer.</p>
+            <div style="font-size: 13px; color: #A7B3C6">Detected <b>Playwright storageState</b> · 2 session cookies dropped (session cookies can't be imported)</div>
+            <div style="display: flex; flex-direction: column; gap: 8px">
+              <span style="font-weight: 500">Domains to import</span>
+              <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; box-shadow: 0 0 0 1px #283449">
+                <input type="checkbox" style="margin-top: 3px">
+                <span><b>github.com</b><span style="display: block; font-size: 12px; color: #8A99B0">14 cookies (8 HttpOnly, 12 Secure) · 2 session dropped · latest expiry 2027-06-01 · localStorage</span></span>
+              </label>
+              <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; box-shadow: 0 0 0 1px #283449">
+                <input type="checkbox" style="margin-top: 3px">
+                <span><b>linear.app</b><span style="display: block; font-size: 12px; color: #8A99B0">5 cookies (3 HttpOnly, 5 Secure) · latest expiry 2027-02-14</span></span>
+              </label>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 8px">
+              <span style="font-weight: 500">Destination</span>
+              <label style="display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 10px; box-shadow: 0 0 0 1.5px #2F6BFF; background: #16233D">
+                <input type="radio" name="ci-target" checked style="margin-top: 3px">
+                <span style="flex: 1"><b>New profile</b> <span style="margin-left: 6px; font-size: 11px; font-weight: 500; color: #9EBDFD; background: #262F47; padding: 1px 6px; border-radius: 999px">Recommended</span><span style="display: block; font-size: 13px; color: #A7B3C6; margin-top: 2px">Creates a fresh profile using your default settings.</span></span>
+              </label>
+              <label style="display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 10px; box-shadow: 0 0 0 1px #283449">
+                <input type="radio" name="ci-target" style="margin-top: 3px">
+                <span><b>Existing stopped profile</b><span style="display: block; font-size: 13px; color: #A7B3C6; margin-top: 2px">Merges in: same name, domain and path replaces; other cookies and localStorage keys stay.</span></span>
+              </label>
+            </div>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding: 16px 24px 20px; border-top: 1px solid #1E2A40; margin-top: 16px">
+            <button type="button" onClick="{{closeCookieImport}}" style="min-height: 36px; padding: 0 14px; background: #111A2E; border: 0; border-radius: 8px; color: #E8EDF5; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #283449">Cancel</button>
+            <button type="button" onClick="{{toCookieProgress}}" style="min-height: 36px; padding: 0 14px; background: #E8EDF5; border: 0; border-radius: 8px; color: #111A2E; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Import selected</button>
+          </div>
+        </sc-if>
+        <sc-if value="{{ciProgress}}" hint-placeholder-val="{{false}}">
+          <div style="padding: 28px 24px; display: flex; align-items: center; gap: 12px; font-size: 14px; color: #A7B3C6">
+            <svg class="bp-spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2F6BFF" stroke-width="3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9"></path></svg>
+            <span>Writing cookies into the profile offline (no network)…</span>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding: 16px 24px 20px; border-top: 1px solid #1E2A40">
+            <button type="button" onClick="{{closeCookieImport}}" style="min-height: 36px; padding: 0 14px; background: #111A2E; border: 0; border-radius: 8px; color: #E8EDF5; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #283449">Close</button>
+          </div>
+        </sc-if>
+      </section>
+    </div>
+  </sc-if>
+
   <sc-if value="{{toastOn}}" hint-placeholder-val="{{false}}">
     <div role="status" style="position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 30; padding: 10px 14px; display: flex; align-items: center; gap: 8px; background: #0A1020; color: #F8FAFC; border-radius: 10px; font-size: 13px; box-shadow: 0 12px 32px rgba(15,23,42,0.25)"><span aria-hidden="true" style="color: #4ADE80">✓</span>{{toast}}</div>
   </sc-if>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"empty":{"editor":"boolean","default":false},"layout":{"editor":"enum","options":["grid","table"],"default":"grid"},"$preview":{"width":1440,"height":960}}'>
+<script type="text/x-dc" data-dc-script data-props='{"empty":{"editor":"boolean","default":false},"layout":{"editor":"enum","options":["grid","table"],"default":"grid"},"cookieImport":{"editor":"enum","options":["none","upload","review","progress"],"default":"none"},"$preview":{"width":1440,"height":960}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
@@ -260,6 +329,7 @@ class Component extends DCLogic {
       st: { google: 'help', linkedin: 'running', github: 'starting', 'x-com': 'stopped', notion: 'failed' },
       menu: null,
       dialog: null,
+      cookieStep: null,
       toast: null,
       view: null
     };
@@ -348,6 +418,14 @@ class Component extends DCLogic {
       hasHelp: !empty && helpCount > 0, helpCount,
       summary: rows.length + ' profiles · ' + runningCount + ' running · 2.9 GB in use · room for about 4 more',
       dialogOpen: !!d, dlg,
+      cookieDialogOpen: (this.state.cookieStep || this.props.cookieImport || 'none') !== 'none',
+      ciUpload: (this.state.cookieStep || this.props.cookieImport) === 'upload',
+      ciReview: (this.state.cookieStep || this.props.cookieImport) === 'review',
+      ciProgress: (this.state.cookieStep || this.props.cookieImport) === 'progress',
+      openCookieImport: () => this.setState({ cookieStep: 'upload', menu: null }),
+      toCookieReview: () => this.setState({ cookieStep: 'review' }),
+      toCookieProgress: () => this.setState({ cookieStep: 'progress' }),
+      closeCookieImport: () => this.setState({ cookieStep: 'none' }),
       closeDialog: () => this.setState({ dialog: null }),
       confirmDialog: () => {
         if (d.kind === 'stop') this.set(d.name, 'stopped');

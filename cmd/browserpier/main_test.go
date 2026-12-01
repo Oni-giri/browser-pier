@@ -372,3 +372,57 @@ func TestShutdownStopsImportBrowsers(t *testing.T) {
 		})
 	}
 }
+
+func TestNoAgentOrMCPRouteImportsCookies(t *testing.T) {
+	h, _, tokens := testServer(t)
+	ctx := context.Background()
+	_, token, err := tokens.Create(ctx, "agent", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/profiles/import-cookies"},
+		{http.MethodPost, "/api/profiles/import"},
+		{http.MethodPost, "/api/cookies"},
+		{http.MethodPost, "/api/profiles/google/cookies"},
+		{http.MethodPost, "/api/profiles/google/import-cookies"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 404/405", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Verify no MCP tool imports cookies.
+	mcpInit := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(mcpInit))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("MCP initialize = %d: %s", rec.Code, rec.Body.String())
+	}
+	sid := rec.Header().Get("Mcp-Session-Id")
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("MCP tools/list = %d: %s", rec.Code, rec.Body.String())
+	}
+	low := strings.ToLower(rec.Body.String())
+	if strings.Contains(low, "import_cookie") || strings.Contains(low, "import-cookie") || strings.Contains(low, "seed_profile") {
+		t.Fatalf("unexpected MCP cookie import tool in tools/list: %s", rec.Body.String())
+	}
+}
