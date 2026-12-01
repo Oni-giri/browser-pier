@@ -74,8 +74,12 @@ const (
 // the browser answers 200 with the fence, having refused whatever of
 // that takeover is still on its way and run the live input it had
 // queued; each cleanup (the lift, the clipboard's emptying) names its
-// takeover, leaving a later one alone (PROJ-196).
-const Spec = "12"
+// takeover, leaving a later one alone (PROJ-196); 13 reads the screen as
+// a small grid (GET /grid) for an agent's screen watches, and has /tree
+// say, when asked, whether it read the whole of one document, for its
+// text watches (PROJ-214): an older one answers neither, so those watches
+// would never fire.
+const Spec = "13"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
