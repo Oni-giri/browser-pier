@@ -163,6 +163,12 @@ var migrations = []string{
 	`ALTER TABLE sessions ADD COLUMN takeover_gen INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE sessions ADD COLUMN help_epoch INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE handoffs ADD COLUMN help_epoch INTEGER NOT NULL DEFAULT 0;`,
+
+	// PROJ-214: the screen each session's browser was started with, to
+	// turn a screenshot's coordinates into the screen's without taking
+	// one. 0 for sessions from before.
+	`ALTER TABLE sessions ADD COLUMN screen_width INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE sessions ADD COLUMN screen_height INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

@@ -90,12 +90,16 @@ func inputRefusal(l *live, gen *uint64) error {
 	return nil
 }
 
-// registerInput registers an agent's input, so a revocation, a handoff or
-// a stop cancels it from now on, and another is refused (ErrInputBusy).
+// registerInput registers an agent's input: from now on a revocation, a
+// handoff or a stop cancels it, another is refused (ErrInputBusy) and
+// watches' probes are kept off, those under way cancelled, until its done.
 // As for a page call (grantLease), until admit it is not yet the agent
 // acting: it stamps no activity, keeps no recording going and admits no
-// call, and neither does a done before then. admit fails if the input was
-// cancelled meanwhile.
+// call, and neither does a done before then. Its token is checked in
+// between (agentInput), without the lock. admit then waits until no probe
+// is under way, so the input does nothing before they have let go, and
+// checks everything again, the lock having been let go: it fails if the
+// input was cancelled meanwhile, or could no longer start.
 func (m *Manager) registerInput(ctx context.Context, id, tokenID string, gen *uint64) (cctx context.Context, admit func() error, done func(), err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -113,15 +117,18 @@ func (m *Manager) registerInput(ctx context.Context, id, tokenID string, gen *ui
 	}
 	cctx, cancel := context.WithCancelCause(ctx)
 	// tokenID: DisconnectToken cancels it with ErrRevoked. started counts
-	// from here, so a person can't take control during the check either.
+	// from here, so a person can't take control during the check, or while
+	// it waits for probes, either.
 	in := &lease{cancel: cancel, started: m.now(), tokenID: tokenID}
 	if l.inputs == nil {
 		l.inputs = map[*lease]struct{}{}
 	}
 	l.inputs[in] = struct{}{}
+	l.cancelProbesLocked(ErrProbeYields)
 	admit = func() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		m.waitProbesLocked(cctx, l)
 		if cctx.Err() != nil { // the specific cause first
 			if err := ctx.Err(); err != nil {
 				return err
@@ -181,7 +188,9 @@ func (m *Manager) registerInput(ctx context.Context, id, tokenID string, gen *ui
 // timeouts) is never broken off: Take control is refused while it runs.
 // A read lease (ReadLease, Visual mode's tree) is broken off at once, but
 // only once the agent's quiet time is over: a read neither starts,
-// extends nor cuts short those seconds. Meanwhile agents can only watch:
+// extends nor cuts short those seconds. A watch's probe (ProbeLease)
+// never refuses it: it is cancelled, and TakeControl waits for it to let
+// go. Meanwhile agents can only watch:
 // their input and new CDP connections are refused. During a handoff
 // (Needs help) the agent is paused, so it always succeeds. If the
 // browser begins to stop while it waits, it gives up with ErrNotRunning,
@@ -314,6 +323,7 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	l.lastActivity = now
 	m.restartChoosers(l.sess.Profile)
 	l.noteLocked(now, KindControl, entry)
+	m.tellLocked(l, ControlTaken)
 	if breakOff || breakReads {
 		// New agent input and page calls are refused from now on
 		// (l.human); what is under way breaks off. Every lease left here
@@ -324,10 +334,13 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 		}
 		l.cancelLeasesLocked(ErrTookControl)
 	}
-	// What is still under way (that one, or during a handoff what the
-	// handoff cancelled and is itself waiting for) ends before the person
-	// gets the browser.
-	if len(l.inputs) > 0 || len(l.leases) > 0 {
+	// Watches' probes always let go: they never keep a person out, so
+	// they are cancelled whatever else is under way, or nothing.
+	l.cancelProbesLocked(ErrTookControl)
+	// What is still under way (that one, a probe, or during a handoff
+	// what the handoff cancelled and is itself waiting for) ends before
+	// the person gets the browser.
+	if len(l.inputs) > 0 || len(l.leases) > 0 || len(l.probes) > 0 {
 		stops := l.stops
 		m.waitLeasesLocked(l)
 		if m.findLocked(id) != l || (l.sess.State != Running && l.sess.State != NeedsHelp) || l.stops != stops {
@@ -380,6 +393,9 @@ func (m *Manager) untakeLocked(l *live, turn uint64) {
 	m.restartChoosers(l.sess.Profile)
 	if m.live[l.sess.Profile] == l {
 		l.noteLocked(m.now(), KindControl, controlHandedBack)
+		if l.sess.State.Live() { // else its final event is next
+			m.tellLocked(l, ControlReturned)
+		}
 		m.regateLocked(l)
 	}
 }
@@ -646,6 +662,7 @@ func (m *Manager) endReleaseLocked(l *live, id string) {
 	// The log says so (PROJ-158).
 	if m.findLocked(id) == l {
 		l.noteLocked(l.lastActivity, KindControl, controlHandedBack)
+		m.tellLocked(l, ControlReturned)
 		m.regateLocked(l)
 	}
 	close(l.released)

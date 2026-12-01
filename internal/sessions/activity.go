@@ -57,6 +57,9 @@ const (
 	KindWatch Kind = "watch"
 	// KindPage: the active tab's title, as a page tool read it (Title).
 	KindPage Kind = "page"
+	// KindTrigger: an agent's watch fired, or ended by itself (PROJ-214).
+	// Setting and cancelling one are the agent's calls (KindAction).
+	KindTrigger Kind = "trigger"
 )
 
 // BrowserPier's own words for the entries it writes itself.

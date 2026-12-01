@@ -38,6 +38,7 @@ import (
 type fixture struct {
 	t     *testing.T
 	m     *sessions.Manager
+	rt    *sessionstest.FakeRuntime
 	svc   *Service
 	admin *auth.Admin
 	srv   *httptest.Server
@@ -151,7 +152,7 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 	srv := httptest.NewServer(new(http.CrossOriginProtection).Handler(hmux))
 	t.Cleanup(srv.Close)
 	t.Cleanup(svc.Close)
-	return &fixture{t: t, m: m, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs}
+	return &fixture{t: t, m: m, rt: rt, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs}
 }
 
 func (f *fixture) running() sessions.Session {
@@ -581,6 +582,84 @@ func TestSweepCancelsAHandoffWhoseBrowserStopped(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the long-poll didn't wake when the browser stopped")
+	}
+}
+
+// A browser that crashes while a handoff's opening waits for a probe
+// (PROJ-214) opens none: the session's final state is set, though it is
+// kept until the probe lets go. Letting go wakes both, in no set order,
+// so this runs several times: only an opening that goes first finds the
+// session still kept.
+func TestACrashAsAHandoffWaitsForAProbeOpensNone(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	ctx := context.Background()
+	for range 20 {
+		sess := f.running()
+		p, err := f.m.ProbeLease(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened := make(chan error, 1)
+		go func() {
+			_, _, err := f.svc.Create(ctx, sess.ID, "research-bot", SensitiveInput, "", "")
+			opened <- err
+		}()
+		select {
+		case <-p.Ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the opening didn't cancel the probe")
+		}
+		f.rt.Exit(sess.ContainerID, 1)
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			if got, err := f.m.Get(ctx, sess.ID); err == nil && got.State == sessions.Failed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the crash wasn't seen")
+			}
+		}
+		p.Release()
+		select {
+		case err := <-opened:
+			if !errors.Is(err, sessions.ErrNotRunning) {
+				t.Fatalf("opened on a browser that crashed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the opening didn't answer")
+		}
+		var rows int
+		if err := f.svc.db.QueryRow(`SELECT count(*) FROM handoffs`).Scan(&rows); err != nil || rows != 0 {
+			t.Fatalf("%d handoffs stored, %v", rows, err)
+		}
+	}
+}
+
+// A pending handoff whose browser has crashed, as one is if the crash
+// comes just before its row is stored, is never shown as open: the first
+// read of it starts cancelling it.
+func TestAPendingHandoffOfACrashedBrowserIsCancelledAsItIsRead(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	ctx := context.Background()
+	h, _ := f.open("")
+	sess, err := f.m.Get(ctx, h.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rt.Exit(sess.ContainerID, 1)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, ok := f.m.Live("google"); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the crash wasn't seen")
+		}
+	}
+	var status Status
+	if err := f.svc.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, h.ID).Scan(&status); err != nil || status != Pending {
+		t.Fatalf("before it is read: %s, %v", status, err)
+	}
+	if got, err := f.settled(h.ID); err != nil || got.Status != Cancelled {
+		t.Errorf("read after the crash: %s, %v", got.Status, err)
 	}
 }
 

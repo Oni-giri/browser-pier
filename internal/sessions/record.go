@@ -114,7 +114,13 @@ func (m *Manager) personTookLocked(l *live) {
 
 // PauseRecording holds recording of a running session off until resume
 // is called, for work whose screen mustn't be kept, such as typing a
-// secret into a visible field (PROJ-57 decides). Pauses nest.
+// secret into a visible field (PROJ-57 decides). Pauses nest. Watches'
+// probes (ProbeLease) read the screen too, so none may run meanwhile:
+// those under way are cancelled, and it returns once they have let go. It
+// doesn't wait for page calls, which don't keep what they read, as its
+// caller may hold one itself. A session that ends while it waits is
+// ErrNotRunning. It waits without the lock: don't call it with one held
+// that a probe needs.
 func (m *Manager) PauseRecording(id string) (resume func(), err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -124,6 +130,12 @@ func (m *Manager) PauseRecording(id string) (resume func(), err error) {
 	}
 	l.recPauses++
 	m.regateLocked(l)
+	l.cancelProbesLocked(ErrProbePaused)
+	m.waitProbesLocked(context.Background(), l)
+	if m.findLocked(id) != l || !l.sess.State.Live() {
+		l.recPauses-- // it ended as the wait let go of the lock
+		return nil, ErrNotRunning
+	}
 	done := false
 	return func() {
 		m.mu.Lock()

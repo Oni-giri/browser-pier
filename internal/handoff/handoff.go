@@ -274,10 +274,23 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 		return Handoff{}, "", err
 	}
 	h.helpEpoch = epoch
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch)
+	// Stored and told in one step under s.mu, as its end is saved and told
+	// (runEnd), which frees the browser for the next handoff: agents are
+	// told of them in order.
+	s.mu.Lock()
+	_, err = s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.ID, h.SessionID, h.Profile, h.Agent, h.Reason, h.Detail, h.Origin, h.Policy, h.Status, hash(token),
-		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch); err != nil {
+		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch)
+	if err == nil {
+		s.m.TellHandoff(sessionID, sessions.HandoffOpened)
+	} else {
+		// The insert may have gone through all the same: it fails if its
+		// caller leaves just as it ends.
+		_, _ = s.db.Exec(`DELETE FROM handoffs WHERE id = ?`, h.ID)
+	}
+	s.mu.Unlock()
+	if err != nil {
 		// No handoff, so no help: the browser is the agent's again.
 		_, _ = s.m.EndHandoff(sessionID, epoch)
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: handoffs.session_id") {
@@ -804,12 +817,17 @@ func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
 	}
 	now := s.now()
 	auto := as.how == endAuto
+	s.mu.Lock() // saved and told in one step (Open)
 	res, err := s.db.Exec(`UPDATE handoffs SET status = ?, note = ?, finished_at = ?, auto_done = ? WHERE id = ? AND status = 'pending'`,
 		as.status, as.note, now.UnixMilli(), auto, h.ID)
 	var n int64
 	if err == nil {
 		n, _ = res.RowsAffected()
 	}
+	if n == 1 {
+		s.m.TellHandoff(h.SessionID, sessions.HandoffEnded)
+	}
+	s.mu.Unlock()
 	switch {
 	case err != nil:
 		// The next look at it ends it (checkLive): its browser no longer

@@ -136,13 +136,14 @@ type Manager struct {
 	held map[string]bool  // profiles whose folder is being exported or imported (Hold)
 	// draining is set by StopAll: no browser starts any more.
 	draining bool
-	// inputsDone is signalled, with mu, when an agent input action ends,
-	// and when a person's input or hand-back does.
+	// inputsDone is signalled, with mu, when an agent input action, a
+	// page call or a probe ends, and when a person's input or hand-back
+	// does.
 	inputsDone *sync.Cond
 	// onEnd is called with a session's ID once it has ended (OnEnd).
 	onEnd []func(id string)
-	// tokenCheck, if set, looks the token of a page call or an agent
-	// input up again once its lease is registered (SetTokenCheck).
+	// tokenCheck, if set, looks the token of a page call, an agent input
+	// or a watch call up again once it is registered (SetTokenCheck).
 	tokenCheck func(ctx context.Context, tokenID string) error
 	// onFailed is called with each session that failed, and how (OnFailed).
 	onFailed []func(s Session, how EndReason)
@@ -156,6 +157,14 @@ type Manager struct {
 	// kept are the runs whose sessions ended, by profile, oldest first
 	// (Runs); in memory only.
 	kept map[string][]*keptRun
+	// watchSources reads browsers for watches (SetWatchSources), and
+	// keptEnds are the final events of sessions that ended
+	// (endWatchesLocked). watchBytes is what every session's watches
+	// hold. watchByHand, set by tests, starts no loops: they call look.
+	watchSources WatchSources
+	keptEnds     map[keptKey]*keptEnd
+	watchBytes   int
+	watchByHand  bool
 
 	// rec records screens and recStore keeps the recordings
 	// (SetRecorder); nil for none.
@@ -220,6 +229,23 @@ type live struct {
 	// queued are page calls waiting for their turn, which a token's
 	// revocation ends as it ends leases.
 	queued map[*lease]struct{}
+	// probes are the watches' looks under way (ProbeLease). They never
+	// hold the turn and aren't the agent acting; whatever needs the
+	// browser cancels them and waits until there are none.
+	probes map[*lease]struct{}
+	// watches are the session's watches, oldest first (PROJ-214), and
+	// queues what they queued, by token (watchevents.go). watchEpoch
+	// changes each time something other than an agent's call interrupts
+	// their looks, watchLoops are the goroutines making them
+	// (watchrun.go), and watchBytes is what queues hold.
+	watches    []*watch
+	queues     map[string]*watchQueue
+	watchEpoch uint64
+	watchLoops map[watchSource]*watchLoop
+	watchBytes int
+	// firedRun is how many firings the last entry of the log counts, if
+	// it is one ("Watch fired (×12)").
+	firedRun int
 	// holds counts HoldSession holds: page calls wait while there is one.
 	holds int
 	// generation changes each time a person takes the browser.
@@ -537,7 +563,8 @@ func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) 
 		WHERE profile = ? AND state IN ('starting', 'running', 'needs_help', 'stopping')`, now.UnixMilli(), profile); err != nil {
 		return nil, p, err
 	}
-	s := Session{ID: newID(), Profile: profile, Mode: mode, State: Starting, CreatedAt: now, UpdatedAt: now, BlockAds: p.BlockAds && !opts.AllowAds}
+	s := Session{ID: newID(), Profile: profile, Mode: mode, State: Starting, CreatedAt: now, UpdatedAt: now, BlockAds: p.BlockAds && !opts.AllowAds,
+		Width: p.Width, Height: p.Height} // the profile launch starts it with
 	if err := insertSession(ctx, m.db, s); err != nil {
 		return nil, p, err
 	}
@@ -1177,6 +1204,9 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) 
 	// Scrubbed with them before they are forgotten: after that, nothing
 	// could hide them in the kept log (PROJ-158).
 	m.keepRunLocked(l, s, why, inHelp, sc)
+	// Nothing a watch queued outlives the session's secrets, but its
+	// final event, which has nothing to scrub.
+	m.endWatchesLocked(l, s, why)
 	m.secrets.Forget(s.ID)
 	l.calls = nil
 	l.disconnectLocked()
@@ -1228,10 +1258,10 @@ func (m *Manager) update(l *live, change func(*Session)) error {
 func (m *Manager) snapshot(l *live) Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return l.snapshotLocked()
+	return l.snapshotLocked(m.now())
 }
 
-func (l *live) snapshotLocked() Session {
+func (l *live) snapshotLocked(now time.Time) Session {
 	s := l.sess
 	s.InUseBy = nil
 	seen := map[string]bool{}
@@ -1243,6 +1273,10 @@ func (l *live) snapshotLocked() Session {
 	}
 	sort.Strings(s.InUseBy)
 	s.HumanControl, s.Viewers = l.human, l.viewers
+	s.HeldByWatch = nil
+	if len(s.InUseBy) == 0 && !l.human {
+		s.HeldByWatch = l.heldByLocked(now)
+	}
 	s.Record, s.Recording = l.record, l.recAllow
 	return s
 }
@@ -1293,8 +1327,10 @@ func (l *live) disconnectLocked() {
 }
 
 // DisconnectToken closes every connection opened with a token, for when
-// it is revoked, and cancels its page calls (PageLease) and input actions
-// (AgentInput) under way with ErrRevoked.
+// it is revoked, cancels its page calls (PageLease) and input actions
+// (AgentInput) under way with ErrRevoked, and drops its watches, what
+// they queued and the final events kept for it: its polls (WatchEvents)
+// wake with ErrRevoked.
 func (m *Manager) DisconnectToken(tokenID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1319,12 +1355,18 @@ func (m *Manager) DisconnectToken(tokenID string) {
 				in.cancel(ErrRevoked)
 			}
 		}
+		// Its watches, what they queued and its polls (PROJ-214).
+		m.dropQueueLocked(l, tokenID, ErrRevoked)
 	}
+	m.forgetKeptEndsLocked(func(k keptKey, _ *keptEnd) bool { return k.tokenID == tokenID })
 }
 
 // ConnectedTokens lists the tokens with an open connection to any
 // browser, or a page call (PageLease) under way or waiting for its turn,
-// or an input action (AgentInput) under way.
+// or an input action (AgentInput) under way, or anything left of its
+// watches (PROJ-214): a watch, a poll, unread events and screenshots, or a
+// final event of a session that has ended. Those are what a revocation
+// has to reach (DisconnectToken).
 func (m *Manager) ConnectedTokens() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1349,6 +1391,13 @@ func (m *Manager) ConnectedTokens() []string {
 		for in := range l.inputs {
 			add(in.tokenID)
 		}
+		for id := range l.queues {
+			add(id) // each watch's token has one
+		}
+	}
+	m.expireKeptEndsLocked(m.now())
+	for k := range m.keptEnds {
+		add(k.tokenID)
 	}
 	return out
 }
@@ -1402,7 +1451,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, 
 	attempt := l.stop
 	if attempt == nil && (l.sess.State == Running || l.sess.State == NeedsHelp) {
 		if cond != nil && !cond(l) {
-			snap := l.snapshotLocked()
+			snap := l.snapshotLocked(m.now())
 			m.mu.Unlock()
 			return snap, errStillInUse
 		}
@@ -1411,6 +1460,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, 
 		l.stops++
 		l.sess.UpdatedAt = m.now()
 		m.regateLocked(l)
+		m.tellLocked(l, BrowserStopping)
 		if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 			// Stopping anyway beats refusing; the final state is saved with retries.
 			m.log.Error("saving session state", "session", id, "err", err)
@@ -1427,7 +1477,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, 
 		if l.human && !l.releasing {
 			l.takeCancel()
 		}
-		for len(l.leases) > 0 {
+		for len(l.leases) > 0 || len(l.probes) > 0 {
 			m.inputsDone.Wait()
 		}
 		// The wait let go of the lock: the browser may have exited and
@@ -1509,6 +1559,12 @@ func (m *Manager) runStop(l *live, attempt *stopAttempt, cid string) {
 				l.sess.State = l.stopPrev
 				l.sess.UpdatedAt = m.now()
 				m.regateLocked(l)
+				// Session watches were told it was stopping.
+				if l.sess.State == NeedsHelp {
+					m.tellLocked(l, BrowserNeedsHelp)
+				} else {
+					m.tellLocked(l, BrowserRunning)
+				}
 				if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 					m.log.Error("saving session state", "session", l.sess.ID, "err", err)
 				}
@@ -1544,6 +1600,8 @@ func (m *Manager) OpenHelp(id string) (epoch uint64, err error) {
 	if _, err := m.setNeedsHelpLocked(l, true); err != nil {
 		return 0, err
 	}
+	// It may have waited without the lock, but no one else can have moved
+	// the epoch on: they don't know it.
 	return l.sess.helpEpoch, nil
 }
 
@@ -1650,6 +1708,13 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 			// on.
 			l.cancelAllLocked(ErrHandedOver)
 			m.waitLeasesLocked(l)
+			// The wait let go of the lock: the session may have ended, or
+			// be ending, its final state set but not yet out of the map
+			// (end). One that is stopping keeps its help: should the stop
+			// fail, it is put back waiting for it.
+			if m.findLocked(l.sess.ID) != l || !l.sess.State.Live() {
+				return l.sess, ErrNotRunning
+			}
 		}
 		if to == Running {
 			l.lastActivity = m.now() // idle time starts at hand-back
@@ -1676,7 +1741,7 @@ func (m *Manager) Live(profile string) (Session, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if l, ok := m.live[profile]; ok {
-		return l.snapshotLocked(), true
+		return l.snapshotLocked(m.now()), true
 	}
 	return Session{}, false
 }
@@ -1686,7 +1751,7 @@ func (m *Manager) List() []Session {
 	m.mu.Lock()
 	out := make([]Session, 0, len(m.live))
 	for _, l := range m.live {
-		out = append(out, l.snapshotLocked())
+		out = append(out, l.snapshotLocked(m.now()))
 	}
 	m.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Profile < out[j].Profile })
@@ -1747,6 +1812,7 @@ func (m *Manager) DeleteProfile(ctx context.Context, name string) error {
 		}
 	}
 	delete(m.kept, name)
+	m.forgetKeptEndsLocked(func(_ keptKey, e *keptEnd) bool { return e.profile == name })
 	return nil
 }
 

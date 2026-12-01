@@ -23,7 +23,9 @@ func (m *Manager) Touch(id string) {
 // idleLocked is how long the browser has gone unused. A browser with an
 // agent connected, a page call or an agent input action under way (a long
 // human-paced type), someone in live view, or one that is starting,
-// stopping or with a person during a handoff, is never idle.
+// stopping or with a person during a handoff, is never idle. Nor is one
+// an agent's keep_alive watches hold (heldByLocked): other watches, their
+// looks and polls never keep it.
 //
 // But one whose person's control is ending (a hand-back) counts as idle
 // from when that began, whoever watches: agents are kept out meanwhile,
@@ -35,6 +37,9 @@ func (l *live) idleLocked(now time.Time) time.Duration {
 		return now.Sub(l.releaseStarted)
 	}
 	if len(l.conns) > 0 || len(l.leases) > 0 || len(l.inputs) > 0 || l.viewers > 0 || l.human || l.sess.State != Running {
+		return 0
+	}
+	if len(l.heldByLocked(now)) > 0 {
 		return 0
 	}
 	return now.Sub(l.lastActivity)
@@ -162,7 +167,7 @@ type NoRoomError struct {
 type Usage struct {
 	Profile string
 	Bytes   int64
-	Why     string // "in use by claude", "a person has it", "starting"…
+	Why     string // "in use by claude", "held by a watch (its token)", "a person has it", "starting"…
 }
 
 func (u Usage) String() string { return fmt.Sprintf("%s (%s, %s)", u.Profile, gb(u.Bytes), u.Why) }
@@ -248,13 +253,13 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 	type entry struct {
 		profile, cid string
 		state        State
-		agents       []string
+		agents, held []string
 	}
 	m.mu.Lock()
 	var entries []entry
 	for _, l := range m.live {
-		s := l.snapshotLocked()
-		entries = append(entries, entry{s.Profile, s.ContainerID, s.State, s.InUseBy})
+		s := l.snapshotLocked(m.now())
+		entries = append(entries, entry{s.Profile, s.ContainerID, s.State, s.InUseBy, s.HeldByWatch})
 	}
 	m.mu.Unlock()
 	sort.Slice(entries, func(i, j int) bool { return entries[i].profile < entries[j].profile })
@@ -279,6 +284,8 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 			why = "in use by " + strings.Join(e.agents, ", ")
 		} else if e.state == NeedsHelp {
 			why = "a person has it"
+		} else if len(e.held) > 0 {
+			why = "held by a watch (" + strings.Join(e.held, ", ") + ")"
 		}
 		running = append(running, Usage{e.profile, used, why})
 	}
