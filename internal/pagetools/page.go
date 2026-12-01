@@ -971,7 +971,7 @@ func control(n *axNode, role string, d *dom, ni int, tier int) item {
 				it.value = "[filled]"
 			}
 		} else if v != "" || ok {
-			it.value = `"` + capText(shown, maxField) + `"`
+			it.value = quote(capText(shown, maxField))
 		}
 	}
 	switch n.prop("checked") {
