@@ -34,6 +34,13 @@ const takeOverAfter = 3 * time.Second
 // person gets it at most tens of milliseconds after the break. A person can take control from the live view once one has run
 // for takeOverAfter, which breaks it off the same way; not before, nor
 // for agentQuiet after it ends.
+//
+// Once the input is registered, its token is looked up again
+// (SetTokenCheck), as a page call's is (PageLease): a token revoked since
+// the request came in gets ErrRevoked, and a lookup that fails refuses
+// the input with its own error. One cancelled during the lookup gets the
+// cause (ErrHandedOver, ErrStopping, ErrRevoked...). A refused input
+// counts as no activity, and its call isn't admitted (PROJ-212).
 func (m *Manager) AgentInput(ctx context.Context, id, tokenID string) (context.Context, func(), error) {
 	return m.agentInput(ctx, id, tokenID, nil)
 }
@@ -48,41 +55,98 @@ func (m *Manager) AgentInputAt(ctx context.Context, id, tokenID string, gen uint
 }
 
 func (m *Manager) agentInput(ctx context.Context, id, tokenID string, gen *uint64) (context.Context, func(), error) {
+	cctx, admit, done, err := m.registerInput(ctx, id, tokenID, gen)
+	if err != nil {
+		return nil, nil, err
+	}
+	admitted := false
+	defer func() {
+		if !admitted { // refused, or the check panicked
+			done()
+		}
+	}()
+	if err := m.checkToken(ctx, tokenID); err != nil {
+		return nil, nil, err
+	}
+	if err := admit(); err != nil {
+		return nil, nil, err
+	}
+	admitted = true
+	return cctx, done, nil
+}
+
+// inputRefusal says why no agent input may start now, if one may not:
+// gen, if set, is the lease generation it was aimed under. m.mu must be
+// held.
+func inputRefusal(l *live, gen *uint64) error {
+	switch {
+	case l == nil || (l.sess.State != Running && l.sess.State != NeedsHelp):
+		return ErrNotRunning
+	case l.human || l.sess.State == NeedsHelp:
+		return ErrHumanDriving
+	case gen != nil && *gen != l.generation:
+		return ErrPersonHadIt
+	}
+	return nil
+}
+
+// registerInput registers an agent's input, so a revocation, a handoff or
+// a stop cancels it from now on, and another is refused (ErrInputBusy).
+// As for a page call (grantLease), until admit it is not yet the agent
+// acting: it stamps no activity, keeps no recording going and admits no
+// call, and neither does a done before then. admit fails if the input was
+// cancelled meanwhile.
+func (m *Manager) registerInput(ctx context.Context, id, tokenID string, gen *uint64) (cctx context.Context, admit func() error, done func(), err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l := m.findLocked(id)
-	if l == nil || (l.sess.State != Running && l.sess.State != NeedsHelp) {
-		return nil, nil, ErrNotRunning
-	}
-	if l.human || l.sess.State == NeedsHelp {
-		return nil, nil, ErrHumanDriving
-	}
-	if gen != nil && *gen != l.generation {
-		return nil, nil, ErrPersonHadIt
+	if err := inputRefusal(l, gen); err != nil {
+		return nil, nil, nil, err
 	}
 	if len(l.inputs) > 0 {
-		return nil, nil, ErrInputBusy
+		return nil, nil, nil, ErrInputBusy
 	}
 	if err := ctx.Err(); err != nil {
 		// The caller went away before its turn: it never began, so it
 		// isn't admitted.
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	now := m.now()
-	l.lastActivity, l.lastAgentInput = now, now
 	cctx, cancel := context.WithCancelCause(ctx)
-	// tokenID: DisconnectToken cancels it with ErrRevoked.
-	in := &lease{cancel: cancel, started: now, call: CallFrom(ctx), tokenID: tokenID}
-	if in.call != nil {
-		// Granted: the call is admitted (its receipt stays, PROJ-156).
-		in.call.admitLocked()
-	}
+	// tokenID: DisconnectToken cancels it with ErrRevoked. started counts
+	// from here, so a person can't take control during the check either.
+	in := &lease{cancel: cancel, started: m.now(), tokenID: tokenID}
 	if l.inputs == nil {
 		l.inputs = map[*lease]struct{}{}
 	}
 	l.inputs[in] = struct{}{}
-	m.agentActedLocked(l)
-	return cctx, sync.OnceFunc(func() {
+	admit = func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if cctx.Err() != nil { // the specific cause first
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.Cause(cctx)
+		}
+		// A session that ended meanwhile, before it cancelled its inputs
+		// (end saves the final state without the lock first).
+		if m.findLocked(id) != l {
+			return ErrNotRunning
+		}
+		if err := inputRefusal(l, gen); err != nil {
+			return err
+		}
+		in.admitted = true
+		if in.call = CallFrom(ctx); in.call != nil {
+			// Granted: the call is admitted (its receipt stays, PROJ-156).
+			in.call.admitLocked()
+		}
+		now := m.now()
+		l.lastActivity, l.lastAgentInput = now, now
+		m.agentActedLocked(l)
+		return nil
+	}
+	return cctx, admit, sync.OnceFunc(func() {
 		// Ended before done: a handoff, Take control, a stop or the
 		// caller going away cut it short.
 		// (A cut that comes after the browser answered, just before this,
@@ -94,11 +158,13 @@ func (m *Manager) agentInput(ctx context.Context, id, tokenID string, gen *uint6
 			in.call.cut = true
 		}
 		delete(l.inputs, in)
-		// The agent counts as driving for agentQuiet after its last
-		// event, not after the action began.
-		now := m.now()
-		l.lastActivity, l.lastAgentInput = now, now
-		m.agentActedLocked(l)
+		if in.admitted {
+			// The agent counts as driving for agentQuiet after its last
+			// event, not after the action began.
+			now := m.now()
+			l.lastActivity, l.lastAgentInput = now, now
+			m.agentActedLocked(l)
+		}
 		m.inputsDone.Broadcast()
 		m.mu.Unlock()
 	}), nil
