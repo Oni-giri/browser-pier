@@ -14,11 +14,14 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/Oni-giri/browser-pier/internal/api"
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
 	"github.com/Oni-giri/browser-pier/internal/settings"
@@ -123,7 +126,7 @@ func TestServeStopsOnCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ln, testHandler(t), slog.New(slog.DiscardHandler)) }()
+	go func() { done <- serve(ctx, ln, testHandler(t), nil, slog.New(slog.DiscardHandler)) }()
 
 	resp, err := http.Get("http://" + ln.Addr().String() + "/healthz")
 	if err != nil {
@@ -167,7 +170,7 @@ func TestServeEndsRequestsAsItShutsDown(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ln, h, slog.New(slog.DiscardHandler)) }()
+	go func() { done <- serve(ctx, ln, h, nil, slog.New(slog.DiscardHandler)) }()
 	go func() {
 		resp, err := http.Get("http://" + ln.Addr().String() + "/api/handoffs/x?wait=900")
 		if err == nil {
@@ -310,5 +313,129 @@ func TestAgentsUnaffectedByTwoStep(t *testing.T) {
 		if code := call(c.method, c.path, c.body, append(mcpHeaders, "Cookie", auth.CookieName+"="+cookie)...); code != http.StatusUnauthorized {
 			t.Errorf("%s with the admin cookie: %d, want 401", c.path, code)
 		}
+	}
+}
+
+type bearerTransport struct {
+	token string
+}
+
+func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown (#278): a real MCP
+// client waiting on wait_for_handoff over POST /mcp receives a tool error
+// saying BrowserPier is shutting down, rather than an empty 200 flushed
+// when the HTTP request context cancels before the tool returns.
+func TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown(t *testing.T) {
+	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	log := slog.New(slog.DiscardHandler)
+	admin, err := auth.NewAdmin(context.Background(), d, "the-admin-password", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := auth.NewTokens(d)
+	_, token, err := tokens.Create(context.Background(), "claude", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := auth.NewWeb(admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
+	dir, err := os.MkdirTemp("", "bp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	mgr, err := sessions.NewManager(d, sessionstest.New(dir), sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+	if _, err := mgr.Profiles().Create(context.Background(), profiles.New("google")); err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := mgr.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffs := handoff.New(d, mgr, log)
+	t.Cleanup(handoffs.Close)
+	h, _, err := handoffs.Create(context.Background(), sess.ID, "claude", handoff.Captcha, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentAPI := api.New(mgr, web, files.New(mgr.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, "")
+	agentAPI.SetHandoffs(handoffs)
+	handler := newHandler(web, agentAPI, nil, nil, nil, log)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- serve(srvCtx, ln, handler, handoffs.Close, log) }()
+
+	client := sdk.NewClient(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := client.Connect(context.Background(), &sdk.StreamableClientTransport{
+		Endpoint:   "http://" + ln.Addr().String() + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: token}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	type callOut struct {
+		res *sdk.CallToolResult
+		err error
+	}
+	called := make(chan callOut, 1)
+	go func() {
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{
+			Name:      "wait_for_handoff",
+			Arguments: map[string]any{"handoff_id": h.ID},
+		})
+		called <- callOut{res, err}
+	}()
+
+	// Give the tool call time to enter handoffs.Wait, then trigger shutdown.
+	time.Sleep(150 * time.Millisecond)
+	stopSrv()
+
+	select {
+	case out := <-called:
+		if out.err != nil {
+			t.Fatalf("CallTool over /mcp failed with transport/protocol error: %v", out.err)
+		}
+		if out.res == nil || !out.res.IsError {
+			t.Fatalf("CallTool result = %+v, want IsError=true", out.res)
+		}
+		var sb strings.Builder
+		for _, c := range out.res.Content {
+			if tc, ok := c.(*sdk.TextContent); ok {
+				sb.WriteString(tc.Text)
+			}
+		}
+		if !strings.Contains(strings.ToLower(sb.String()), "shutting down") {
+			t.Fatalf("tool error = %q, want 'shutting down'", sb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool hung across shutdown")
+	}
+
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not finish shutdown")
 	}
 }

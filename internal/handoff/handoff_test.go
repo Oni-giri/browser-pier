@@ -1758,3 +1758,64 @@ func TestHandoffPageWhileHandingBack(t *testing.T) {
 		ending(t, f.do(browser(), "GET", "/h/"+token, nil, nil), "the link opened")
 	})
 }
+
+// TestHandoffWebReturns503WhenHolderCheckHitsShutdown (#278): when a
+// request context is cancelled with ErrClosing during shutdown, handoff
+// web endpoints answer 503 instead of 403 ("open on another device") or
+// 500.
+func TestHandoffWebReturns503WhenHolderCheckHitsShutdown(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	h, token := f.open("")
+	phone := browser()
+	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusSeeOther {
+		t.Fatalf("unlock: %d %s", r.code, r.body)
+	}
+	u, _ := url.Parse(f.srv.URL + "/h/" + token)
+	var cookie *http.Cookie
+	for _, c := range phone.Jar.Cookies(u) {
+		if c.Name == browserCookie {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("missing browser cookie")
+	}
+
+	// Build a Web handler directly so we can pass a request whose context
+	// is already cancelled with ErrClosing.
+	log := slog.New(slog.DiscardHandler)
+	web := auth.NewWeb(f.admin, nil, log, auth.WebOptions{CookieSecure: "auto"})
+	hw := NewWeb(f.svc, web, nil, f.m, log)
+	mux := http.NewServeMux()
+	hw.Register(mux)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrClosing)
+
+	// checkHolder itself returns 503 instead of false/403.
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/h/"+token, nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	isHolder, ok := hw.checkHolder(rec, req, h)
+	if isHolder || ok || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("checkHolder at shutdown = (%v, %v) code=%d, want (false, false) 503", isHolder, ok, rec.Code)
+	}
+
+	// Every handoff route answers 503, never 403 or 500.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/h/" + token},
+		{http.MethodPost, "/h/" + token + "/finish"},
+		{http.MethodGet, "/h/" + token + "/status"},
+		{http.MethodGet, "/h/" + token + "/ice"},
+		{http.MethodPost, "/h/" + token + "/offer"},
+		{http.MethodGet, "/h/" + token + "/chooser"},
+	} {
+		r := httptest.NewRequestWithContext(ctx, tc.method, tc.path, nil)
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s at shutdown = %d %s, want 503", tc.method, tc.path, w.Code, w.Body)
+		}
+	}
+}

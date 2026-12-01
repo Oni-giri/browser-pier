@@ -277,7 +277,7 @@ func run(log *slog.Logger) error {
 	})
 	handoffWeb := handoff.NewWeb(handoffs, web, live, mgr, log)
 	handoffWeb.SetPicker(people)
-	err = serve(ctx, ln, newHandler(web, agentAPI, live, handoffWeb, app, log), log)
+	err = serve(ctx, ln, newHandler(web, agentAPI, live, handoffWeb, app, log), handoffs.Close, log)
 	if cfg.StopBrowsersOnExit {
 		// After serve: no request can start another browser meanwhile.
 		stopBrowsers(mgr, log)
@@ -429,8 +429,14 @@ func newHandler(web *auth.Web, agentAPI *api.API, live *webrtc.Handler, handoffs
 	return new(http.CrossOriginProtection).Handler(mux)
 }
 
+// shutdownGrace gives handlers woken by onShutdown (such as MCP's
+// wait_for_handoff over /mcp, whose tool context doesn't follow the HTTP
+// request context) a moment to flush their response before remaining
+// request contexts are cancelled (#278).
+var shutdownGrace = 500 * time.Millisecond
+
 // serve runs the HTTP server on ln until ctx is done, then shuts it down gracefully.
-func serve(ctx context.Context, ln net.Listener, h http.Handler, log *slog.Logger) error {
+func serve(ctx context.Context, ln net.Listener, h http.Handler, onShutdown func(), log *slog.Logger) error {
 	// Every request's context ends as shutdown begins: a long-poll (a
 	// handoff's ?wait=, MCP's wait) or an explicit end waiting for a
 	// hand-back answers then, rather than outlive the shutdown's time and
@@ -450,7 +456,14 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler, log *slog.Logge
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
-	endReqs(handoff.ErrClosing)
+	// Stop handoffs first so long-polling waits (including MCP's
+	// wait_for_handoff over /mcp) wake with ErrClosing and flush their
+	// error while their HTTP request context is still open (#278).
+	if onShutdown != nil {
+		onShutdown()
+	}
+	grace := time.AfterFunc(shutdownGrace, func() { endReqs(handoff.ErrClosing) })
+	defer grace.Stop()
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
