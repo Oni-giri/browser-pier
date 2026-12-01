@@ -554,7 +554,7 @@ func (v *viewer) startTypingLocked(inputCtx context.Context, done func(), text s
 		}
 		if v.liftAfter {
 			v.liftAfter = false
-			v.liftLocked(turn)
+			v.liftLocked(turn, say)
 		}
 		v.mu.Unlock()
 		close(typed)
@@ -567,17 +567,24 @@ func (v *viewer) startTypingLocked(inputCtx context.Context, done func(), text s
 // liftLocked runs a lift that waited for a Type of turn: as that turn's
 // input, so it never lifts a later takeover's keys, and only while this
 // viewer still holds that turn (a hand-back lets go of the keys itself).
-// v.mu must be held.
-func (v *viewer) liftLocked(turn uint64) {
+// If the takeover or session has ended, or the browser refuses the lift,
+// control ends just as for a direct lift (#278). v.mu must be held.
+func (v *viewer) liftLocked(turn uint64, say func(any)) {
 	if !v.control || v.turn != turn {
 		return
 	}
 	ctx, done, err := v.h.m.HumanInputTurn(v.session, v.holder, turn)
 	if err != nil {
+		_ = v.releaseLocked(viewerHandBackWait)
+		say(map[string]any{"type": "control", "on": false})
 		return
 	}
-	defer done()
-	_ = v.post(ctx, "/input/release", nil)
+	err = v.post(ctx, "/input/release", nil)
+	done()
+	if refusedOrCut(ctx, err) {
+		_ = v.releaseLocked(viewerHandBackWait)
+		say(map[string]any{"type": "control", "on": false})
+	}
 }
 
 // refusedOrCut reports whether a person's call failed because their

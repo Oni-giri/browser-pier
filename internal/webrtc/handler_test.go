@@ -364,3 +364,27 @@ func TestAdminOfferTakesControlAsTheAdmin(t *testing.T) {
 		t.Fatal("the admin's live view doesn't hold control as AdminHolder")
 	}
 }
+
+// TestLiveJSRechecksHandingBackBeforeReload (#278): when the server closes
+// the live view as a handoff begins ending, the 3 s reload timer must
+// re-check handingBack / status.ending inside its callback so it doesn't
+// reload a page that has transitioned to "Handing back…" meanwhile.
+func TestLiveJSRechecksHandingBackBeforeReload(t *testing.T) {
+	src := string(liveJS)
+	idx := strings.Index(src, "pc.onconnectionstatechange =")
+	if idx < 0 {
+		t.Fatal("pc.onconnectionstatechange missing in live.js")
+	}
+	block := src[idx:]
+	if end := strings.Index(block, "await pc.setLocalDescription"); end > 0 {
+		block = block[:end]
+	}
+	tIdx := strings.Index(block, "setTimeout(")
+	if tIdx < 0 {
+		t.Fatal("setTimeout missing in pc.onconnectionstatechange")
+	}
+	cb := block[tIdx:]
+	if !strings.Contains(cb, `"handingBack" in document.body.dataset`) || !strings.Contains(cb, "status.ending") {
+		t.Fatalf("reload timer callback doesn't re-check handingBack and status.ending:\n%s", cb)
+	}
+}

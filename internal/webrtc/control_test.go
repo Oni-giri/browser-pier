@@ -784,3 +784,149 @@ func TestRefusedViewerHandsBackAtOnce(t *testing.T) {
 		t.Error("told control off with the browser not yet handed back")
 	}
 }
+
+// TestDeferredLiftRefusalEndsControl (#278): a blur lift deferred until a
+// Type finishes ends the viewer's control (just as a direct lift does)
+// when the browser refuses the lift (409) or HumanInputTurn fails because
+// the browser is stopping.
+func TestDeferredLiftRefusalEndsControl(t *testing.T) {
+	t.Run("browser refuses deferred lift with 409", func(t *testing.T) {
+		typing := make(chan struct{})
+		releaseType := make(chan struct{})
+		refuseLift := false
+		var mu sync.Mutex
+		routes := func(mux *http.ServeMux) {
+			mux.HandleFunc("POST /input/live-type", func(w http.ResponseWriter, _ *http.Request) {
+				close(typing)
+				<-releaseType
+				w.WriteHeader(http.StatusNoContent)
+			})
+			mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				refuse := refuseLift
+				mu.Unlock()
+				if refuse && r.Header.Get(sessions.FenceHeader) == "" {
+					http.Error(w, "fenced", http.StatusConflict)
+					return
+				}
+				sessionstest.AnswerLift(w, r)
+			})
+			mux.HandleFunc("DELETE /input/clipboard", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			})
+		}
+		h, m, s := offerFixtureWith(t, routes, slog.New(slog.DiscardHandler))
+		k := newTalk(t, &viewer{h: h, session: s.ID, holder: sessions.AdminHolder, sock: m.Layout().ControlSocket("google")})
+		if r := k.send(`{"type":"take"}`); len(r) != 1 || r[0]["on"] != true {
+			t.Fatalf("take: %v", r)
+		}
+		k.send(`{"type":"text","text":"abc"}`)
+		<-typing
+		// Send blur lift while Type is running -> sets liftAfter = true.
+		k.send(`{"type":"lift"}`)
+		mu.Lock()
+		refuseLift = true
+		mu.Unlock()
+		close(releaseType)
+
+		k.v.mu.Lock()
+		typed := k.v.typed
+		k.v.mu.Unlock()
+		if typed != nil {
+			<-typed
+		}
+		k.v.mu.Lock()
+		stillInControl := k.v.control
+		k.v.mu.Unlock()
+		if stillInControl {
+			t.Fatal("viewer stayed in control after deferred lift was refused with 409")
+		}
+		if got, _ := m.Live("google"); got.HumanControl {
+			t.Fatal("session still has human control after deferred lift refusal")
+		}
+		var msgs []map[string]any
+		for len(k.replies) > 0 {
+			msgs = append(msgs, <-k.replies)
+		}
+		foundOff := false
+		for _, msg := range msgs {
+			if msg["type"] == "control" && msg["on"] == false {
+				foundOff = true
+			}
+		}
+		if !foundOff {
+			t.Fatalf("viewer wasn't told control:false after deferred lift refusal: %v", msgs)
+		}
+	})
+
+	t.Run("HumanInputTurn fails while browser is stopping", func(t *testing.T) {
+		routes := func(mux *http.ServeMux) {
+			mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
+				sessionstest.AnswerLift(w, r)
+			})
+			mux.HandleFunc("DELETE /input/clipboard", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			})
+		}
+		h, m, s, rt := offerFixtureRuntime(t, routes, slog.New(slog.DiscardHandler))
+		k := newTalk(t, &viewer{h: h, session: s.ID, holder: sessions.AdminHolder, sock: m.Layout().ControlSocket("google")})
+		if r := k.send(`{"type":"take"}`); len(r) != 1 || r[0]["on"] != true {
+			t.Fatalf("take: %v", r)
+		}
+		// Start a failing stop paused in BeforeStop so the session is in
+		// Stopping (HumanInputTurn returns ErrNotRunning) while k.v still
+		// holds control, then invoke liftLocked directly under v.mu.
+		stopGate := make(chan struct{})
+		stopStarted := make(chan struct{})
+		rt.Mu.Lock()
+		rt.StopErr = errors.New("refused")
+		rt.BeforeStop = func(string) {
+			close(stopStarted)
+			<-stopGate
+		}
+		rt.Mu.Unlock()
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := m.Stop(context.Background(), s.ID)
+			stopDone <- err
+		}()
+		<-stopStarted
+
+		var msgs []map[string]any
+		k.v.mu.Lock()
+		k.v.liftLocked(k.v.turn, func(v any) {
+			b, err := json.Marshal(v)
+			if err != nil {
+				t.Errorf("marshal reply: %v", err)
+				return
+			}
+			var msg map[string]any
+			if err := json.Unmarshal(b, &msg); err != nil {
+				t.Errorf("unmarshal reply: %v", err)
+				return
+			}
+			msgs = append(msgs, msg)
+		})
+		stillInControl := k.v.control
+		k.v.mu.Unlock()
+		close(stopGate)
+		if err := <-stopDone; err == nil {
+			t.Fatal("expected failed stop")
+		}
+		if stillInControl {
+			t.Fatal("viewer stayed in control after deferred lift saw HumanInputTurn error while stopping")
+		}
+		if got, _ := m.Live("google"); got.HumanControl {
+			t.Fatal("session still has human control after deferred lift while stopping")
+		}
+		foundOff := false
+		for _, msg := range msgs {
+			if msg["type"] == "control" && msg["on"] == false {
+				foundOff = true
+			}
+		}
+		if !foundOff {
+			t.Fatalf("viewer wasn't told control:false after HumanInputTurn failure: %v", msgs)
+		}
+	})
+}

@@ -187,7 +187,12 @@
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         if (stopped) return;
         who.textContent = "Disconnected"; who.className = "pill";
-        if (!("handingBack" in document.body.dataset)) setTimeout(() => location.reload(), 3000);
+        poll();
+        if (!("handingBack" in document.body.dataset) && !status.ending) {
+          setTimeout(() => {
+            if (!stopped && !("handingBack" in document.body.dataset) && !status.ending) location.reload();
+          }, 3000);
+        }
       }
     };
     await pc.setLocalDescription(await pc.createOffer());

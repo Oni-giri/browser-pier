@@ -1384,3 +1384,49 @@ func TestLockoutSavesInOrder(t *testing.T) {
 		t.Fatalf("last save holds %d failures", len(last))
 	}
 }
+
+// TestAuthMiddlewareReturns503AtShutdown (#278): when a request context is
+// cancelled with ErrClosing during shutdown, RequireToken and RequireAdmin
+// answer 503 instead of 500 or redirecting to /login.
+func TestAuthMiddlewareReturns503AtShutdown(t *testing.T) {
+	d := openDB(t)
+	log := slog.New(slog.DiscardHandler)
+	admin, err := NewAdmin(context.Background(), d, "the-admin-password", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := NewTokens(d)
+	_, tok, err := tokens.Create(context.Background(), "claude", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, _, err := admin.NewSession(context.Background(), false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := NewWeb(admin, tokens, log, WebOptions{CookieSecure: "auto"})
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrClosing)
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("next handler should not run during shutdown")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/profiles", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	web.RequireToken(next).ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("RequireToken at shutdown = %d %s, want 503", rec.Code, rec.Body)
+	}
+
+	req2 := httptest.NewRequestWithContext(ctx, http.MethodGet, "/profiles", nil)
+	req2.AddCookie(&http.Cookie{Name: CookieName, Value: cookie})
+	rec2 := httptest.NewRecorder()
+	web.RequireAdmin(next).ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("RequireAdmin at shutdown = %d %s, want 503", rec2.Code, rec2.Body)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/notify"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
@@ -788,13 +789,13 @@ func (s *Service) startEnd(h Handoff, as endAs) (*ending, Handoff, error) {
 // it as its cause as shutdown begins (cmd/browserpier's serve), so a
 // handler can tell a shutdown from a client that went away
 // (ShuttingDown).
-var ErrClosing = errors.New("BrowserPier is shutting down")
+var ErrClosing = auth.ErrClosing
 
 // ShuttingDown reports whether ctx, a request's, ended because
 // BrowserPier is shutting down, not because its client went away: the
 // client is still there, and is answered 503.
 func ShuttingDown(ctx context.Context) bool {
-	return errors.Is(context.Cause(ctx), ErrClosing)
+	return auth.ShuttingDown(ctx)
 }
 
 // ending reports whether an end of handoff id is under way.

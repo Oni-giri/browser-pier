@@ -110,7 +110,29 @@ type Mark struct {
 	ended            time.Time       // when the action ended (Ended)
 	poll, gracePoll  time.Duration
 	grace            time.Duration
-	beforeSettle     func() // tests: runs before the look again for a vanished download
+	beforeSettle     func()                               // tests: runs before the look again for a vanished download
+	now              func() time.Time                     // tests: clock; nil means time.Now
+	sleep            func(context.Context, time.Duration) // tests: wait d (or until ctx is done); nil uses a timer
+}
+
+func (m *Mark) clockNow() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+func (m *Mark) pause(ctx context.Context, d time.Duration) {
+	if m.sleep != nil {
+		m.sleep(ctx, d)
+		return
+	}
+	t := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		t.Stop()
+	case <-t.C:
+	}
 }
 
 // Mark lists the profile's downloads folder before an action of the
@@ -159,7 +181,7 @@ func (m *Mark) Expect(wait time.Duration) {
 // Without it, it counts from Downloads.
 func (m *Mark) Ended() {
 	if m != nil {
-		m.ended = time.Now()
+		m.ended = m.clockNow()
 	}
 }
 
@@ -254,7 +276,7 @@ func (m *Mark) Downloads(ctx context.Context, wait time.Duration) []Download {
 	if m == nil || m.before == nil {
 		return nil
 	}
-	now := time.Now()
+	now := m.clockNow()
 	deadline := now.Add(wait)
 	graceEnd := m.ended
 	if graceEnd.IsZero() {
@@ -289,8 +311,8 @@ func (m *Mark) Downloads(ctx context.Context, wait time.Duration) []Download {
 		active := scan(cur)
 		poll := m.poll
 		switch {
-		case active > 0 && time.Now().Add(m.poll).Before(deadline):
-		case len(finished) == 0 && len(started) == 0 && time.Now().Before(graceEnd):
+		case active > 0 && m.clockNow().Add(m.poll).Before(deadline):
+		case len(finished) == 0 && len(started) == 0 && m.clockNow().Before(graceEnd):
 			poll = m.gracePoll
 		default:
 			poll = 0
@@ -298,12 +320,7 @@ func (m *Mark) Downloads(ctx context.Context, wait time.Duration) []Download {
 		if poll == 0 {
 			break
 		}
-		t := time.NewTimer(poll)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-		case <-t.C:
-		}
+		m.pause(ctx, poll)
 		if ctx.Err() != nil {
 			break
 		}
@@ -319,12 +336,7 @@ func (m *Mark) Downloads(ctx context.Context, wait time.Duration) []Download {
 		if m.beforeSettle != nil {
 			m.beforeSettle()
 		}
-		t := time.NewTimer(settle)
-		select {
-		case <-ctx.Done():
-		case <-t.C:
-		}
-		t.Stop()
+		m.pause(ctx, settle)
 		if cur, err := m.s.downloads(m.profile); err == nil {
 			scan(cur)
 			ds = report(last, finished, started)

@@ -201,6 +201,20 @@ func (w *Web) holder(r *http.Request, h Handoff) bool {
 	return err == nil && w.svc.Unlocked(r.Context(), h, c.Value)
 }
 
+// checkHolder reports whether r's browser holds h; if the check failed
+// because BrowserPier is shutting down, it writes 503 and returns ok=false
+// so the handler stops instead of answering 403 (#278).
+func (w *Web) checkHolder(rw http.ResponseWriter, r *http.Request, h Handoff) (isHolder, ok bool) {
+	if w.holder(r, h) {
+		return true, true
+	}
+	if ShuttingDown(r.Context()) {
+		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+		return false, false
+	}
+	return false, true
+}
+
 // insecure reports whether the link was opened over plain HTTP from
 // outside the LAN or Tailscale. Such a request is asked for nothing and
 // unlocks nothing: a PIN or password would travel in the clear, and so
@@ -229,6 +243,10 @@ func private(ip string) bool {
 func (w *Web) unlock(rw http.ResponseWriter, r *http.Request, h Handoff, token string) bool {
 	secret := randomToken()
 	if err := w.svc.Unlock(r.Context(), h, secret); err != nil {
+		if ShuttingDown(r.Context()) {
+			http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+			return false
+		}
 		if w.ending(h) || w.svc.isEnding(h.ID) {
 			// Its end began meanwhile (a withdrawal, a fifth wrong PIN).
 			w.renderEnding(rw, r, http.StatusOK, h, token)
@@ -248,7 +266,11 @@ func (w *Web) show(rw http.ResponseWriter, r *http.Request) {
 	if !ok || w.insecure(rw, r, h) {
 		return
 	}
-	if w.holder(r, h) {
+	isHolder, ok := w.checkHolder(rw, r, h)
+	if !ok {
+		return
+	}
+	if isHolder {
 		v := view{Step: "control", H: h, Token: token, Width: 16, Height: 10}
 		if p, err := w.m.Profiles().Get(r.Context(), h.Profile); err == nil {
 			v.Width, v.Height, v.Records = p.Width, p.Height, p.Record
@@ -267,6 +289,10 @@ func (w *Web) show(rw http.ResponseWriter, r *http.Request) {
 		}
 	case profiles.PolicySignIn:
 		if !w.web.SignedIn(r) {
+			if ShuttingDown(r.Context()) {
+				http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+				return
+			}
 			http.Redirect(rw, r, "/login?next="+url.QueryEscape("/h/"+url.PathEscape(token)), http.StatusSeeOther)
 			return
 		}
@@ -325,6 +351,8 @@ func (w *Web) enterPIN(rw http.ResponseWriter, r *http.Request) {
 			h, err = w.svc.Get(r.Context(), h.ID)
 		}
 		switch {
+		case errors.Is(err, ErrClosing) || ShuttingDown(r.Context()):
+			http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
 		case err != nil:
 			http.Error(rw, "something went wrong", http.StatusInternalServerError)
 		case h.Status.Final():
@@ -342,6 +370,10 @@ func (w *Web) enterPIN(rw http.ResponseWriter, r *http.Request) {
 		mine.Cancel()
 		all.Cancel()
 		w.svc.PINRight(h) // not a guess: give the try back
+		if ShuttingDown(r.Context()) {
+			http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(rw, "something went wrong", http.StatusInternalServerError)
 		return
 	}
@@ -350,6 +382,10 @@ func (w *Web) enterPIN(rw http.ResponseWriter, r *http.Request) {
 		all.Fail()
 		left, err := w.svc.PINWrong(r.Context(), h)
 		if err != nil {
+			if errors.Is(err, ErrClosing) || ShuttingDown(r.Context()) {
+				http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(rw, "something went wrong", http.StatusInternalServerError)
 			return
 		}
@@ -375,7 +411,19 @@ func (w *Web) enterPIN(rw http.ResponseWriter, r *http.Request) {
 // server than its quota.
 func (w *Web) ice(rw http.ResponseWriter, r *http.Request) {
 	h, err := w.svc.ByToken(r.Context(), r.PathValue("token"))
-	if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) || !w.holder(r, h) {
+	if errors.Is(err, ErrClosing) || ShuttingDown(r.Context()) {
+		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) {
+		http.Error(rw, "this link isn't open here", http.StatusForbidden)
+		return
+	}
+	isHolder, ok := w.checkHolder(rw, r, h)
+	if !ok {
+		return
+	}
+	if !isHolder {
 		http.Error(rw, "this link isn't open here", http.StatusForbidden)
 		return
 	}
@@ -385,7 +433,19 @@ func (w *Web) ice(rw http.ResponseWriter, r *http.Request) {
 // offer connects the live view; the holder has control from the start.
 func (w *Web) offer(rw http.ResponseWriter, r *http.Request) {
 	h, err := w.svc.ByToken(r.Context(), r.PathValue("token"))
-	if err != nil || h.Status.Final() || !w.holder(r, h) {
+	if errors.Is(err, ErrClosing) || ShuttingDown(r.Context()) {
+		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil || h.Status.Final() {
+		http.Error(rw, "this link isn't open here", http.StatusForbidden)
+		return
+	}
+	isHolder, ok := w.checkHolder(rw, r, h)
+	if !ok {
+		return
+	}
+	if !isHolder {
 		http.Error(rw, "this link isn't open here", http.StatusForbidden)
 		return
 	}
@@ -396,7 +456,10 @@ func (w *Web) offer(rw http.ResponseWriter, r *http.Request) {
 	// waits for that help: a handoff ending while this offer is under
 	// way takes nothing back from the agent (PROJ-196).
 	epoch, ok := w.m.HelpEpoch(h.SessionID)
-	if cur, err := w.svc.Get(r.Context(), h.ID); !ok || err != nil || cur.Status != Pending || w.svc.isEnding(h.ID) {
+	if cur, err := w.svc.Get(r.Context(), h.ID); errors.Is(err, ErrClosing) || ShuttingDown(r.Context()) {
+		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+		return
+	} else if !ok || err != nil || cur.Status != Pending || w.svc.isEnding(h.ID) {
 		http.Error(rw, "this link isn't open here", http.StatusForbidden)
 		return
 	}
@@ -436,7 +499,19 @@ type chooserRoute = func(http.ResponseWriter, *http.Request, sessions.Session, s
 func (w *Web) chooser(route func(*picker.Picker) chooserRoute) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
 		h, err := w.svc.ByToken(r.Context(), r.PathValue("token"))
-		if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) || !w.holder(r, h) {
+		if errors.Is(err, ErrClosing) || ShuttingDown(r.Context()) {
+			http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) {
+			http.Error(rw, "This link isn't open here.", http.StatusForbidden)
+			return
+		}
+		isHolder, ok := w.checkHolder(rw, r, h)
+		if !ok {
+			return
+		}
+		if !isHolder {
 			http.Error(rw, "This link isn't open here.", http.StatusForbidden)
 			return
 		}
@@ -468,9 +543,15 @@ func (w *Web) status(rw http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(rw).Encode(map[string]any{"handoff": h.Status, "ending": true})
 		return
 	}
-	if !h.Status.Final() && !w.holder(r, h) {
-		http.Error(rw, "this link isn't open here", http.StatusForbidden)
-		return
+	if !h.Status.Final() {
+		isHolder, ok := w.checkHolder(rw, r, h)
+		if !ok {
+			return
+		}
+		if !isHolder {
+			http.Error(rw, "this link isn't open here", http.StatusForbidden)
+			return
+		}
 	}
 	out := map[string]any{"handoff": h.Status, "state": string(sessions.Stopped), "expires_ms": h.ExpiresAt.UnixMilli()}
 	if s, ok := w.m.Live(h.Profile); ok && s.ID == h.SessionID {
@@ -486,7 +567,11 @@ func (w *Web) finish(rw http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !w.holder(r, h) {
+	isHolder, ok := w.checkHolder(rw, r, h)
+	if !ok {
+		return
+	}
+	if !isHolder {
 		w.render(rw, r, http.StatusForbidden, view{Step: "other", H: h})
 		return
 	}
