@@ -310,3 +310,28 @@ func TestSnapshotsDoNotAskForAVerifiedRead(t *testing.T) {
 		t.Errorf("asked for %v, %v", asked, err)
 	}
 }
+
+// Text that looks like markup is found as the page shows it, whole or in
+// part, though a "<!", "<?" or "</" is written otherwise for agents to
+// read (fence.DefuseMarkup): Find only compares the text.
+func TestFindsTextThatLooksLikeMarkup(t *testing.T) {
+	const seen = 1<<stateVisible | 1<<stateShowing
+	tree := &Tree{Whole: true, Doc: Doc{App: ":1.0", ID: "/doc/7"}, Nodes: []Node{
+		{Parent: -1, Role: roleParagraph, States: seen, Kids: 2, Display: "block"},
+		{Parent: 0, Role: roleStatic, States: seen, Name: "Wait <"},
+		{Parent: 0, Role: roleStatic, States: seen, Name: "!-- now --> <\u200b?go?> </b>"},
+	}}
+	sock := cdptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(tree)
+	}))
+	texts := []string{"Wait <!-- now", "!-- now -->", "<!", "<?go", "?go?>", "</b>", "/b>", "<\u200b/b>"}
+	got, err := Find(context.Background(), sock, texts)
+	if err != nil || len(got.Texts) != len(texts) || !got.Complete {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	for i, text := range texts {
+		if !got.Texts[i] {
+			t.Errorf("%q wasn't found", text)
+		}
+	}
+}
