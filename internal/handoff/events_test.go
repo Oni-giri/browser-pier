@@ -494,3 +494,140 @@ func TestAHandoffThatEndsAsItsBrowserStopsIsTold(t *testing.T) {
 	f.rt.StopErr, f.rt.BeforeStop = nil, nil
 	f.rt.Mu.Unlock()
 }
+
+// A handoff that waits for a look as a stop begins never opens, whether
+// the stop works or fails, and even one that has failed before the
+// handoff's opening goes on. Nothing of it is stored, its agent is told
+// nothing of it, and after a stop that fails the agent can act and ask for
+// another.
+func TestAHandoffThatWaitsAsAStopBeginsNeverOpens(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		fails, stopFirst bool
+	}{
+		{"the stop works", false, false},
+		{"the stop fails", true, false},
+		{"the stop fails, over before the opening goes on", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+			ctx := context.Background()
+			s := f.running()
+			f.watchSession(s.ID)
+			state := func(want sessions.State) func() bool {
+				return func() bool { got, _ := f.m.Live("google"); return got.State == want }
+			}
+			p, err := f.m.ProbeLease(ctx, s.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Release()
+
+			// The opening waits for inputs too, and a stop doesn't: one
+			// held in its token check has the stop go first.
+			checked, input := make(chan struct{}), make(chan error, 1)
+			endCheck := sync.OnceFunc(func() { close(checked) })
+			defer endCheck()
+			if c.stopFirst {
+				checking := make(chan struct{})
+				f.m.SetTokenCheck(func(_ context.Context, tokenID string) error {
+					if tokenID == "held" {
+						close(checking)
+						<-checked
+					}
+					return nil
+				})
+				go func() {
+					_, done, err := f.m.AgentInput(ctx, s.ID, "held")
+					if err == nil {
+						done()
+					}
+					input <- err
+				}()
+				select {
+				case <-checking:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the input's token was never checked")
+				}
+			}
+
+			opened := make(chan error, 1)
+			go func() {
+				_, _, err := f.svc.Create(ctx, s.ID, "research-bot", SensitiveInput, "", "")
+				opened <- err
+			}()
+			// Each holds the lock from its change of state until it waits.
+			eventually(t, "the opening to wait", state(sessions.NeedsHelp))
+			answer := make(chan struct{})
+			letStop := sync.OnceFunc(func() { close(answer) })
+			defer letStop()
+			f.rt.Mu.Lock()
+			if c.fails {
+				f.rt.StopErr = errors.New("docker is down")
+			}
+			f.rt.BeforeStop = func(string) { <-answer }
+			f.rt.Mu.Unlock()
+			stopped := make(chan error, 1)
+			go func() { _, err := f.m.Stop(ctx, s.ID); stopped <- err }()
+			eventually(t, "the stop to wait", state(sessions.Stopping))
+			p.Release()
+
+			refused := func() {
+				t.Helper()
+				select {
+				case err := <-opened:
+					if !errors.Is(err, sessions.ErrNotRunning) {
+						t.Errorf("the handoff = %v, want ErrNotRunning", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the opening never gave up")
+				}
+			}
+			stopOver := func() {
+				t.Helper()
+				letStop()
+				select {
+				case err := <-stopped:
+					if (err != nil) != c.fails {
+						t.Errorf("the stop = %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the stop hung")
+				}
+			}
+			if c.stopFirst {
+				stopOver()
+				f.wantEvents(s.ID, "put back, the opening still waiting", sessions.BrowserStopping)
+				endCheck()
+				if err := <-input; err == nil {
+					t.Error("the input that was cancelled went ahead")
+				}
+				refused()
+			} else {
+				refused()
+				f.wantEvents(s.ID, "refused, still stopping", sessions.BrowserStopping)
+				stopOver()
+			}
+			f.rt.Mu.Lock()
+			f.rt.StopErr, f.rt.BeforeStop = nil, nil
+			f.rt.Mu.Unlock()
+
+			f.svc.sweep(ctx)
+			var n int
+			if err := f.svc.db.QueryRow(`SELECT count(*) FROM handoffs`).Scan(&n); err != nil || n != 0 {
+				t.Errorf("%d handoffs stored, %v", n, err)
+			}
+			if !c.fails {
+				out, err := f.m.WatchEvents(ctx, s.ID, "tok", "research-bot", 0, 0)
+				if err != nil || !out.Ended || len(out.Events) != 1 || out.Events[0].Event != sessions.BrowserStopped || out.Events[0].Unread != 1 {
+					t.Errorf("its end: %+v, %v", out, err)
+				}
+				return
+			}
+			f.wantEvents(s.ID, "running again", sessions.BrowserStopping, sessions.BrowserRunning)
+			f.agentActs(s.ID, "running again")
+			f.open("")
+			f.wantEvents(s.ID, "another opened", sessions.BrowserStopping, sessions.BrowserRunning, sessions.HandoffOpened)
+		})
+	}
+}
