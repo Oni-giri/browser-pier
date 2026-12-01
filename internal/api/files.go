@@ -148,6 +148,9 @@ func (a *API) uploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	case err != nil:
 		if r.Context().Err() != nil {
+			// Answer all the same: MCP calls this in-process, where no
+			// status leaves 200.
+			writeError(w, http.StatusConflict, "the caller went away before the upload finished")
 			return
 		}
 		var tooBig *http.MaxBytesError

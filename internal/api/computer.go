@@ -308,17 +308,21 @@ func (a *API) doneWith(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 	}
 	tok, _ := auth.TokenFromContext(r.Context())
 	if err := a.checkToken(r.Context(), tok.ID); err != nil {
-		switch {
-		case errors.Is(err, sessions.ErrRevoked):
+		if errors.Is(err, sessions.ErrRevoked) {
 			writeError(w, http.StatusUnauthorized, err.Error())
-		case r.Context().Err() != nil:
-		default:
-			// The action already ran: never return the screen when we
-			// can't verify the token, and answer 204 with an error
-			// header rather than 500 so a live caller doesn't retry.
-			w.Header().Set("X-Screenshot-Error", "checking the token failed")
-			w.WriteHeader(http.StatusNoContent)
+			return
 		}
+		// The action already ran: never return the screen when we can't
+		// verify the token (or the caller went away), and answer 204
+		// with an error header rather than 500 or an unwritten status so
+		// the receipt records ok, an in-process MCP call doesn't see a
+		// silent 200, and a live caller doesn't retry.
+		msg := "checking the token failed"
+		if cerr := r.Context().Err(); cerr != nil {
+			msg = cerr.Error()
+		}
+		w.Header().Set("X-Screenshot-Error", msg)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	target := "/screenshot"

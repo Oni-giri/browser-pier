@@ -71,8 +71,11 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 // PROJ-212). A token gone is sessions.ErrRevoked; a lookup that fails
 // refuses the call too.
 func (a *API) checkToken(ctx context.Context, tokenID string) error {
-	if a.web == nil || tokenID == "" {
+	if a.web == nil {
 		return nil
+	}
+	if tokenID == "" {
+		return sessions.ErrRevoked
 	}
 	_, err := a.web.Tokens().Get(ctx, tokenID)
 	switch {
