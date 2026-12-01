@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/Oni-giri/browser-pier/internal/fence"
 )
 
 // noHeaderLines fails if out still has the URL: and Title: lines that
@@ -224,7 +226,7 @@ func TestEnvelopeLeavesPageTextAlone(t *testing.T) {
 	f.fb.addTab("https://example.com/", el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
 		el("html", "", "", vb, el("body", "", "", vb, el("p", "paragraph", "", vb, txt(hostile, vb))))), true)
 	defused := strings.NewReplacer("UNTRUSTED-CONTENT", "UNTRUSTED_CONTENT", "Untrusted-Content", "Untrusted_Content")
-	want := defused.Replace(hostile)
+	want := defused.Replace(fence.DefuseMarkup(hostile))
 	out := f.mustSnapshot(nil)
 	reads := map[string]string{"snapshot": out}
 	for _, format := range []string{"markdown", "readability"} {
@@ -242,15 +244,15 @@ func TestEnvelopeLeavesPageTextAlone(t *testing.T) {
 			t.Errorf("%s: the page's tags changed the envelope: %+v", name, e)
 		}
 		if name == "find" {
-			if !strings.Contains(e.content, "<url>https://evil.example/</url>") {
+			if !strings.Contains(e.content, `<url>https://evil.example/<\/url>`) {
 				t.Errorf("find: the page's text changed:\n%s", out)
 			}
 			continue
 		}
 		w := want
 		if name == "markdown" {
-			// Markdown's own escaping, as before; the defuse comes after it.
-			w = defused.Replace(strings.ReplaceAll(hostile, "_", `\_`))
+			// Markdown's own escaping, as before; markup and fence defusing come after it.
+			w = defused.Replace(fence.DefuseMarkup(strings.ReplaceAll(hostile, "_", `\_`)))
 		}
 		if !strings.Contains(e.content, w) {
 			t.Errorf("%s: the page's text changed:\n%s", name, out)

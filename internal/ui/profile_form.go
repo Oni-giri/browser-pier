@@ -152,7 +152,11 @@ func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
 		u.formError(w, r, f, "Edit "+p.Name)
 		return
 	}
-	u.log.Info("profile settings changed from the UI", "profile", p.Name)
+	u.log.Info("profile settings changed from the UI", "profile", p.Name, "record_sessions", p.Record)
+	// Recording follows the setting at once, a running browser included.
+	if err := u.m.RefreshRecording(r.Context(), p.Name); err != nil {
+		u.log.Warn("applying the Record sessions setting", "profile", p.Name, "err", err)
+	}
 	// Asked again now that the site is saved: a browser stopping meanwhile
 	// reads its icon for the site saved.
 	if _, live := u.m.Live(p.Name); p.Site != oldSite && !live {
@@ -212,6 +216,9 @@ func readProfileForm(r *http.Request, p *profiles.Profile, keepProxy string) str
 	if r.PostFormValue("block_ads_field") == "1" {
 		p.BlockAds = r.PostFormValue("block_ads") == "1"
 	}
+	if r.PostFormValue("record_field") == "1" {
+		p.Record = r.PostFormValue("record") == "1"
+	}
 	// A form without the icon fields leaves them as they are.
 	if _, ok := r.PostForm["site"]; ok {
 		p.Site = profiles.NormalizeSite(r.PostFormValue("site"))
@@ -225,25 +232,36 @@ func readProfileForm(r *http.Request, p *profiles.Profile, keepProxy string) str
 	return ""
 }
 
-// maskProxy shows a proxy URL with its password hidden. Submitting it
-// unchanged keeps the stored one.
+// maskProxy shows a proxy URL with its password hidden; a template is
+// shown as one, its {sticky} never filled in. Submitting it unchanged
+// keeps the stored URL.
 func maskProxy(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	out, err := profiles.FormatProxy(raw, func(u *url.URL) string {
+		if u.Host == "" {
+			return ""
+		}
+		userinfo := ""
+		if u.User != nil {
+			// The user name is shown encoded as a URL holds it, so an edit
+			// of another part keeps it as it was: a literal brace (the
+			// placeholder is stood in by plain letters, see FormatProxy)
+			// stays literal, and an encoded colon or @ stays in the user
+			// name.
+			userinfo = url.User(u.User.Username()).String()
+			if _, ok := u.User.Password(); ok {
+				userinfo += ":••••"
+			}
+			userinfo += "@"
+		}
+		return u.Scheme + "://" + userinfo + u.Host
+	})
+	if err != nil || out == "" {
 		return "(hidden)"
 	}
-	userinfo := ""
-	if u.User != nil {
-		userinfo = u.User.Username()
-		if _, ok := u.User.Password(); ok {
-			userinfo += ":••••"
-		}
-		userinfo += "@"
-	}
-	return u.Scheme + "://" + userinfo + u.Host
+	return out
 }
 
 // withScreen offers the profile's own screen size too, if it isn't one of ours.

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
+	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/fence/fencetest"
 )
 
@@ -450,10 +451,10 @@ func TestPageEnvelopeOnAHostilePage(t *testing.T) {
 		if n := strings.Count(out, e.Marker); n != 5 {
 			t.Errorf("%s: the marker appears %d times, want 5:\n%s", name, n, out)
 		}
-		want := defuse.Replace(browsertest.HostileText)
+		want := defuse.Replace(fence.DefuseMarkup(browsertest.HostileText))
 		switch name {
 		case "markdown":
-			want = defuse.Replace(markdown.Replace(browsertest.HostileText))
+			want = defuse.Replace(fence.DefuseMarkup(markdown.Replace(browsertest.HostileText)))
 		case "find":
 			want = "HOSTILE-END" // with up to 80 characters of the text before it
 		}

@@ -338,3 +338,23 @@ func TestOnlyCloseEndsAConnection(t *testing.T) {
 		t.Error("dialled with a cancelled context")
 	}
 }
+
+func TestLargeReplyFastPath(t *testing.T) {
+	big := strings.Repeat("x", 100<<10)
+	_, sock := fake(t, func(m cdptest.Message) (any, error) {
+		if m.Method == "Accessibility.getFullAXTree" {
+			return map[string]any{"nodes": []string{big, "tail"}}, nil
+		}
+		return map[string]any{}, nil
+	})
+	c := dial(t, sock, cdp.Options{})
+	var out struct {
+		Nodes []string `json:"nodes"`
+	}
+	if err := c.Call(context.Background(), "", "Accessibility.getFullAXTree", nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Nodes) != 2 || out.Nodes[0] != big || out.Nodes[1] != "tail" {
+		t.Fatalf("unexpected decoded nodes: len=%d", len(out.Nodes))
+	}
+}

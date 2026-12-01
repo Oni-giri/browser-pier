@@ -325,3 +325,51 @@ func TestUploadIsCountedOnce(t *testing.T) {
 		t.Fatalf("Enforce removed %v, %v", removed, err)
 	}
 }
+
+// TestListUploads (PROJ-181): the person's picker lists what a chooser
+// can be answered with, newest first, and nothing else.
+func TestListUploads(t *testing.T) {
+	s, dir := setup(t, 0)
+	up := filepath.Join(dir, Uploads)
+	write(t, filepath.Join(up, "old.pdf"), "old", time.Hour)
+	write(t, filepath.Join(up, "new <b>.pdf"), "new", time.Minute)
+	write(t, filepath.Join(up, ".upload-123"), "partial", 0)
+	if err := os.Symlink("/etc/passwd", filepath.Join(up, "link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(up, "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListUploads("google")
+	if err != nil || len(got) != 2 || got[0].Name != "new <b>.pdf" || got[1].Name != "old.pdf" || got[1].Size != 3 {
+		t.Fatalf("ListUploads = %+v, %v", got, err)
+	}
+	if got, err := s.ListUploads("nobody"); err != nil || len(got) != 0 {
+		t.Fatalf("a profile with no files: %+v, %v", got, err)
+	}
+}
+
+func TestUploadCheckedRefusalLeavesNothing(t *testing.T) {
+	s, dir := setup(t, 10)
+	write(t, filepath.Join(dir, Uploads, "keep.txt"), "123456", time.Hour)
+	refused := errors.New("revoked")
+	_, _, err := s.UploadChecked("google", "blocked.txt", strings.NewReader("123456"), 100, func() error {
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("UploadChecked = %v, want %v", err, refused)
+	}
+	// Existing file wasn't evicted, blocked file wasn't published, and
+	// no temporary .upload-* file remains.
+	entries, err := os.ReadDir(filepath.Join(dir, Uploads))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keep.txt" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("uploads after refused UploadChecked = %v, want [keep.txt]", names)
+	}
+}
