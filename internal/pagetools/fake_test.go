@@ -65,12 +65,20 @@ func (n *fnode) with(f func(*fnode)) *fnode { f(n); return n }
 
 func (n *fnode) attr(k, v string) *fnode { n.attrs = append(n.attrs, k, v); return n }
 
+// fhist is one entry in a fake tab's navigation history. Entries with the
+// same doc belong to the same document (e.g. fragment-only navigations).
+type fhist struct {
+	url string
+	doc int
+}
+
 // ftab is a tab of the fake browser.
 type ftab struct {
 	id, url, title, opener string
 	loader                 string
 	doc                    *fnode
-	history                []string
+	docID                  int
+	history                []fhist
 	at                     int
 	// stuck tabs answer nothing the renderer handles, as with an alert open.
 	stuck bool
@@ -149,7 +157,7 @@ func (fb *fakeBrowser) addTab(url string, doc *fnode, front bool) *ftab {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	fb.nextID++
-	tb := &ftab{id: fmt.Sprintf("T%d", fb.nextID), url: url, title: "Page " + url, doc: doc, history: []string{url}}
+	tb := &ftab{id: fmt.Sprintf("T%d", fb.nextID), url: url, title: "Page " + url, doc: doc, docID: 1, history: []fhist{{url: url, doc: 1}}}
 	tb.loader = fmt.Sprintf("L%d-%d", fb.nextID, time.Now().UnixNano())
 	number(doc)
 	fb.tabs = append(fb.tabs, tb)
@@ -284,7 +292,7 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 			if tb.hopIn--; tb.hopIn == 0 && fb.scripted != nil {
 				// location.replace: the entry is replaced.
 				fb.go_(tb, fb.scripted(tb.url))
-				tb.history[tb.at] = tb.url
+				tb.history[tb.at] = fhist{url: tb.url, doc: tb.docID}
 			}
 		}
 		frame := map[string]any{"id": "F-" + tb.id, "loaderId": tb.loader, "url": strings.SplitN(tb.url, "#", 2)[0]}
@@ -316,31 +324,41 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 		return map[string]any{"nodes": axTree(tb.doc)}, nil
 	case "Page.navigate":
 		url, _ := p["url"].(string)
-		tb.history = append(tb.history[:tb.at+1], url)
-		tb.at = len(tb.history) - 1
 		if doc, frag, ok := strings.Cut(url, "#"); ok && frag != "" && doc == strings.SplitN(tb.url, "#", 2)[0] {
 			// Same document: no loader.
 			tb.url = url
+			tb.history = append(tb.history[:tb.at+1], fhist{url: url, doc: tb.docID})
+			tb.at = len(tb.history) - 1
 			return map[string]any{"frameId": "F-" + tb.id}, nil
 		}
 		fb.go_(tb, url)
+		tb.history = append(tb.history[:tb.at+1], fhist{url: url, doc: tb.docID})
+		tb.at = len(tb.history) - 1
 		if tb.unreachable != "" {
 			return map[string]any{"frameId": "F-" + tb.id, "loaderId": tb.loader, "errorText": fb.fails[tb.unreachable]}, nil
 		}
 		return map[string]any{"frameId": "F-" + tb.id, "loaderId": tb.loader}, nil
 	case "Page.reload":
 		fb.go_(tb, tb.url)
+		tb.history[tb.at].doc = tb.docID
 		return nil, nil
 	case "Page.getNavigationHistory":
 		var entries []map[string]any
-		for i, u := range tb.history {
-			entries = append(entries, map[string]any{"id": i + 1, "url": u})
+		for i, h := range tb.history {
+			entries = append(entries, map[string]any{"id": i + 1, "url": h.url})
 		}
 		return map[string]any{"currentIndex": tb.at, "entries": entries}, nil
 	case "Page.navigateToHistoryEntry":
 		i := int(p["entryId"].(float64)) - 1
+		prevDoc := tb.history[tb.at].doc
 		tb.at = i
-		fb.go_(tb, tb.history[i])
+		if tb.history[i].doc == prevDoc {
+			// Same-document history traversal (e.g. fragment change): no new loader.
+			tb.url = tb.history[i].url
+			return nil, nil
+		}
+		fb.go_(tb, tb.history[i].url)
+		tb.history[i].doc = tb.docID
 		return nil, nil
 	}
 	if fb.call != nil {
@@ -365,6 +383,7 @@ func (fb *fakeBrowser) go_(tb *ftab, url string) {
 	}
 	tb.url = url
 	tb.title = "Page " + url
+	tb.docID++
 	tb.loader = fmt.Sprintf("L-%d", time.Now().UnixNano())
 	tb.hopIn, tb.unreachable = 0, ""
 	if _, ok := fb.fails[url]; ok {
