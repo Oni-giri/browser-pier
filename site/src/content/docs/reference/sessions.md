@@ -103,7 +103,7 @@ curl -s https://pier.example.com/api/sessions \
 
 `GET /api/sessions/{id}`
 
-Returns one [session](#the-session-object). Use it to check `state`, for example after a handoff.
+Returns one [session](#the-session-object) together with this token's own calls on it: `running_calls` (calls currently waiting or running, each with `tool`, `call_id`, `state` and `started`) and `recent_calls` (up to 20 recent activity entries for this token, each with `what`, `at`, `tool`, `call_id` and `state`). Use it to check `state` or see how a call went, for example after a handoff or a reconnect.
 
 ```sh
 curl -s "https://pier.example.com/api/sessions/$SESSION" \

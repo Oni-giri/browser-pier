@@ -9,7 +9,7 @@ When your agent reaches a step only a person can do, such as a sign-in, a 2FA co
 
 - The agent has a running session, with its ID in `$SESSION`. See [Start or attach to a browser](/docs/reference/sessions/#start-or-attach-to-a-browser).
 - A handoff PIN is set in **Settings**. Profiles ask for it by default, and a handoff that needs it is refused while none is set.
-- You have a way to reach the person: a chat, Telegram, Slack. BrowserPier sends no notifications of its own.
+- You have a way to reach the person (a chat, Telegram, Slack), or the admin has set a webhook in **Settings → Notifications** for headless agents.
 
 ## 1. Ask for a handoff
 
@@ -54,7 +54,7 @@ Send `url` through your own channel, with the detail. The link:
 - works once, in the first browser that opens it,
 - lasts 15 minutes,
 - gives control of this one browser only,
-- asks for the handoff PIN, or the admin password, as the profile's policy says.
+- asks for the handoff PIN, or the admin sign-in (password, plus a two-step code when turned on), as the profile's policy says.
 
 :::caution
 The link opens a browser that's signed in to the person's accounts. Send it only to them, never to a shared channel.
@@ -109,7 +109,7 @@ Each profile has a handoff policy. An agent can raise it for one handoff with `r
 |---|---|
 | `link` | The link only |
 | `pin` | The link and the handoff PIN |
-| `signin` | The link and the admin password |
+| `signin` | The link and the admin sign-in |
 
 For email, banking or payments, ask for `signin`:
 

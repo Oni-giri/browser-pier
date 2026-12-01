@@ -94,6 +94,8 @@ While `status` is `pending`, call it again.
 |---|---|---|
 | 404 | `no such handoff` | Check the ID. A token sees only handoffs on its profiles. |
 | 400 | `wait: want seconds` | Give a whole number of seconds, 0 or more. |
+| 503 | `the browser is still being handed back; ask again shortly` | Wait a moment and call it again. |
+| 503 | `BrowserPier is shutting down` | Retry once it's back. |
 
 ## Withdraw a handoff
 
@@ -118,6 +120,8 @@ Returns the [handoff](#the-handoff-object), with `note` `the agent withdrew it: 
 | 404 | `no such handoff` | Check the ID. |
 | 409 | `a person has opened this link; wait for them to hand back` | Too late to withdraw: wait instead. |
 | 400 | `want {"note": "..."} or nothing` | Send only `note`, or no body. |
+| 503 | `the browser is still being handed back; ask again shortly` | Wait a moment and check the handoff status. |
+| 503 | `BrowserPier is shutting down` | Retry once it's back. |
 
 ## The handoff object
 
@@ -136,6 +140,7 @@ Returns the [handoff](#the-handoff-object), with `note` `the agent withdrew it: 
 | `note` | The person's note, or why the handoff was cancelled. Left out when empty. |
 | `until_url` | The agent's `until_url`, echoed. Left out when none. |
 | `until_url_reached` | `true` when the handoff ended because the tab reached `until_url`. Left out otherwise. |
+| `notified` | `true` when BrowserPier queued a webhook notification for this handoff. Only in the response that created it; left out otherwise. |
 | `message` | What the agent should do next, in plain words. |
 
 ### Statuses
