@@ -241,6 +241,73 @@ func TestWaitTimeoutSaysWhy(t *testing.T) {
 	checkSent(t, f.fb)
 }
 
+// TestWaitForURLChangeTimeout: url_change timeouts say the address hasn't
+// changed, or that the tab is loading another page when navigating, in
+// BrowserPier's own words without quoting the URL or page text (#236).
+func TestWaitForURLChangeTimeout(t *testing.T) {
+	f := newFixture(t)
+	p := newActPage(f.fb)
+	p.doc.kids = append(p.doc.kids, txt("TOP-SECRET-PAGE-TEXT", box(0, 500, 200, 20)))
+	const secretURL = "https://secret.example/callback?token=secret-token-123"
+	f.fb.addTab(secretURL, p.doc, true)
+
+	checkClean := func(t *testing.T, out string) {
+		t.Helper()
+		for _, bad := range []string{"secret.example", "secret-token-123", "TOP-SECRET-PAGE-TEXT", "<untrusted-content-"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("output leaked %q: %q", bad, out)
+			}
+		}
+	}
+
+	// Unchanged URL: says so, without quoting URL or page text.
+	out, err := f.waitIn(WaitIn{URLChange: true, TimeoutMS: 50})
+	if err != nil || out != "timed out after 0.05 s waiting for the URL to change; now: the address hasn't changed" {
+		t.Errorf("unchanged: %v %q", err, out)
+	}
+	checkClean(t, out)
+
+	// Text timeout intentionally omits ; now: so page text is never quoted.
+	out, err = f.waitIn(WaitIn{Text: "never-present", TimeoutMS: 50})
+	if err != nil || out != `timed out after 0.05 s waiting for text "never-present" to appear` {
+		t.Errorf("text: %v %q", err, out)
+	}
+	checkClean(t, out)
+
+	// Navigation under way (world gone on every check after reading startURL):
+	// says the tab is loading another page.
+	var mu sync.Mutex
+	hrefCalls := 0
+	f.fb.mu.Lock()
+	f.fb.call = func(_ *ftab, m cdptest.Message) (any, bool, error) {
+		if m.Method != "Runtime.callFunctionOn" {
+			return nil, false, nil
+		}
+		var params struct {
+			Fn string `json:"functionDeclaration"`
+		}
+		_ = json.Unmarshal(m.Params, &params)
+		if !strings.Contains(params.Fn, "/*bp:href*/") {
+			return nil, false, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		hrefCalls++
+		if hrefCalls == 1 {
+			return nil, false, nil // let WaitFor read startURL
+		}
+		return nil, true, cdptest.Error{Message: "Could not find object with given id"}
+	}
+	f.fb.mu.Unlock()
+
+	out, err = f.waitIn(WaitIn{URLChange: true, TimeoutMS: 50})
+	if err != nil || out != "timed out after 0.05 s waiting for the URL to change; now: the tab is loading another page" {
+		t.Errorf("navigating: %v %q", err, out)
+	}
+	checkClean(t, out)
+	checkSent(t, f.fb)
+}
+
 // TestObjectGoneIsNoRefusal: an element's object that dies with its
 // document between resolving a ref and the code run on it ("Could not
 // find object with given id") is a page that changed, never "the browser
