@@ -27,15 +27,22 @@ import (
 // transcript. A caller that ever fences raw HTML must drop its comments
 // itself, by parsing it.
 func Clean(s string) string {
-	s = strings.Map(func(r rune) rune {
+	// Defuse after invisible characters are gone, so "<\u200b!--",
+	// "<\u200b!x>", "<\u200b?…?>" or "<\u200b/…>" can't re-form markup.
+	return DefuseMarkup(StripInvisible(s))
+}
+
+// StripInvisible removes invisible Unicode (zero-width and format
+// characters, bidi controls, Unicode tags) while keeping '\n' and '\t'.
+// Callers that quote text before passing it to Wrap use this so markup
+// defusing happens once, after quoting, instead of being double-escaped.
+func StripInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
 		if invisible(r) {
 			return -1
 		}
 		return r
 	}, s)
-	// After the invisible characters are gone, so "<\u200b!--",
-	// "<\u200b!x>", "<\u200b?…?>" or "<\u200b/…>" can't re-form markup.
-	return DefuseMarkup(s)
 }
 
 var hiddenMarkup = strings.NewReplacer(

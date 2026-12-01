@@ -20,6 +20,10 @@ func TestCleanRemovesWhatPeopleDontSee(t *testing.T) {
 		"<?xml version='1.0'?> <? ignore ?>":             `<\?xml version='1.0'?> <\? ignore ?>`,
 		"</1 bogus> </ bogus> </div hidden>":             `<\/1 bogus> <\/ bogus> <\/div hidden>`,
 		"<\u200b!x> <\u200b?p?> <\u200b/1>":              `<\!x> <\?p?> <\/1>`,
+		"<<!x> <<<?p?> <</1>":                            `<<\!x> <<<\?p?> <<\/1>`,
+		"end<!":                                          `end<\!`,
+		"end<?":                                          `end<\?`,
+		"end</":                                          `end<\/`,
 		"a < b && x <= 5 <https://example.com> <hidden>": "a < b && x <= 5 <https://example.com> <hidden>",
 		"line one\nline two\tend":                        "line one\nline two\tend",
 		"\ufeffBOM and soft\u00adhyphen":                 "BOM and softhyphen",
@@ -86,6 +90,9 @@ func TestWrapCantBeClosedByThePage(t *testing.T) {
 	}
 	if strings.Contains(Wrap(`a" id="x`, "y"), `a" id`) {
 		t.Fatal("the source can break out of its attribute")
+	}
+	if src := Wrap("<!x> <?p?> </1>", "y"); !strings.Contains(src, `source="<\!x> <\?p?> <\/1>"`) {
+		t.Fatalf("source wasn't defused: %q", src)
 	}
 }
 

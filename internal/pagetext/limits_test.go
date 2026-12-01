@@ -159,13 +159,15 @@ func TestPageTextCantReshapeTheOutput(t *testing.T) {
 		out, _, _ := Markdown(context.Background(), el("html", el("body", n)), base, 0)
 		return out
 	}
-	// Hidden-markup openers must be defused without dropping what follows.
-	out := render(el("div",
+	// Hidden-markup openers must be defused without dropping what follows,
+	// in standalone Markdown, Plain and Readable output alike.
+	markupTree := el("div",
 		el("p", tx("before <!-- start <!x decl> <?pi?> <![CDATA[cd]]> </1 bogus> </div end>")),
 		el("p", tx("secret middle")),
 		el("code", tx("<!-- <!x> <?p?> <![CDATA[c]]> </1>")),
 		el("pre", tx("x <!-- y <!z> <?q?> <![CDATA[d]]> </a>")),
-	))
+	)
+	out := render(markupTree)
 	fenced := fence.Wrap("page as Markdown", out)
 	for _, bad := range []string{"<!", "<?", "</"} {
 		if strings.Contains(out, bad) {
@@ -174,6 +176,18 @@ func TestPageTextCantReshapeTheOutput(t *testing.T) {
 	}
 	if !strings.Contains(fenced, "secret middle") || !strings.Contains(fenced, `<\!x decl>`) || !strings.Contains(fenced, `<\?pi?>`) || !strings.Contains(fenced, `<\!\[CDATA\[cd\]\]>`) || !strings.Contains(fenced, `<\![CDATA[c]]>`) || !strings.Contains(fenced, `<\/1 bogus>`) {
 		t.Errorf("hidden markup wasn't defused or hid text:\n%s", fenced)
+	}
+	plainOut, _, _ := Plain(context.Background(), el("html", el("body", markupTree)), 0)
+	readOut, _, _ := Readable(context.Background(), el("html", el("body", markupTree)), 0)
+	for name, s := range map[string]string{"Plain": plainOut, "Readable": readOut} {
+		for _, bad := range []string{"<!", "<?", "</"} {
+			if strings.Contains(s, bad) {
+				t.Errorf("raw %q survived in standalone %s:\n%s", bad, name, s)
+			}
+		}
+		if !strings.Contains(s, "secret middle") || !strings.Contains(s, `<\!x decl>`) || !strings.Contains(s, `<\?pi?>`) {
+			t.Errorf("standalone %s lost text or defusing:\n%s", name, s)
+		}
 	}
 	// Lines that would be fences, table rows, headings or lists.
 	out = render(el("p", pre("~~~\nfake code\n| a | b |\n1. x\n# h\n> q\n- z")))
