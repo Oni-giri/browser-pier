@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,6 +45,8 @@ var pageLeaseRoutes = []struct {
 	{"click", http.MethodPost, "click", `{"x": 1, "y": 2}`, "visual", true},
 	{"type", http.MethodPost, "type", `{"text": "hi"}`, "visual", true},
 	{"computer open", http.MethodPost, "computer", `{"action": "open", "url": "https://example.com"}`, "visual", true},
+	{"computer zoom", http.MethodPost, "computer", `{"action": "zoom", "x": 0, "y": 0, "w": 10, "h": 10}`, "visual", false},
+	{"computer wait", http.MethodPost, "computer", `{"action": "wait", "ms": 0, "screenshot": true}`, "visual", false},
 	{"chooser files", http.MethodPost, "chooser", `{"id": "c1", "files": ["report.pdf"]}`, "visual", false},
 	{"chooser files, API mode", http.MethodPost, "chooser", `{"id": "c1", "files": ["report.pdf"]}`, "api", false},
 	{"chooser cancel", http.MethodPost, "chooser", `{"id": "c1", "cancel": true}`, "visual", false},
@@ -235,6 +239,235 @@ func TestAClickByRefChecksItsTokenAgainAfterItsRead(t *testing.T) {
 				}
 				if err := f.m.TakeControl(s.ID, "person"); err != nil {
 					t.Fatalf("take control just after = %v", err)
+				}
+			})
+		}
+	}
+}
+
+// /computer wait checks its token again after sleeping, so a token
+// revoked during the wait logs nothing and never gets a screenshot.
+func TestComputerWaitChecksTokenAfterSleeping(t *testing.T) {
+	for _, shot := range []bool{false, true} {
+		for how, want := range map[string]int{"revoked": http.StatusUnauthorized, "lookup fails": http.StatusInternalServerError} {
+			t.Run(fmt.Sprintf("screenshot=%v/%s", shot, how), func(t *testing.T) {
+				f := newFixture(t)
+				ctx := context.Background()
+				s := f.start(f.all, "google", "visual")
+				tok, secret, err := f.tokens.Create(ctx, "doomed", true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waited := false
+				f.api.afterWait = func() {
+					waited = true
+					if how == "lookup fails" {
+						if _, err := f.db.ExecContext(ctx, `ALTER TABLE agent_tokens RENAME TO agent_tokens_gone`); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					if err := f.tokens.Revoke(ctx, tok.ID); err != nil {
+						t.Error(err)
+					}
+					f.m.DisconnectToken(tok.ID)
+				}
+				body := fmt.Sprintf(`{"action": "wait", "ms": 1, "screenshot": %v}`, shot)
+				req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+s.ID+"/computer", strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+secret)
+				rec := httptest.NewRecorder()
+				f.srv.Config.Handler.ServeHTTP(rec, req)
+				if !waited {
+					t.Fatalf("refused before waiting: %d %s", rec.Code, rec.Body)
+				}
+				if rec.Code != want || (how == "revoked" && rec.Body.String() != `{"error":"the agent token was revoked"}`+"\n") {
+					t.Fatalf("answered %d %s", rec.Code, rec.Body)
+				}
+				f.b.mu.Lock()
+				shots := f.b.screenshots
+				f.b.mu.Unlock()
+				if shots != 0 {
+					t.Fatalf("took %d screenshots after token %s", shots, how)
+				}
+				for _, what := range f.whats(s.ID) {
+					if strings.HasPrefix(what, "doomed: Waited") {
+						t.Fatalf("logged %q", what)
+					}
+				}
+			})
+		}
+	}
+}
+
+// An after-action screenshot checks the token again before reading the
+// screen: a revocation answers 401 with no screenshot or notices; a
+// lookup failure omits the screenshot (204 + X-Screenshot-Error) so a
+// live caller doesn't retry the action that already ran.
+func TestAfterActionScreenshotChecksToken(t *testing.T) {
+	for _, how := range []string{"revoked", "lookup fails", "live"} {
+		t.Run(how, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			s := f.start(f.all, "google", "visual")
+			f.openChooser(`[{"id":"c1","multiple":false,"accept":[]}]`)
+			f.api.files.Mark(s.Profile, s.ID).Downloads(ctx, 0)
+			dir := filepath.Join(f.m.Layout().FilesDir(s.Profile), files.Downloads)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "secret.csv"), []byte("a,b\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tok, secret, err := f.tokens.Create(ctx, "doomed", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hooked := false
+			f.api.afterInput = func() {
+				hooked = true
+				switch how {
+				case "revoked":
+					if err := f.tokens.Revoke(ctx, tok.ID); err != nil {
+						t.Error(err)
+					}
+					f.m.DisconnectToken(tok.ID)
+				case "lookup fails":
+					if _, err := f.db.ExecContext(ctx, `ALTER TABLE agent_tokens RENAME TO agent_tokens_gone`); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+s.ID+"/computer", strings.NewReader(`{"action": "click", "x": 10, "y": 20, "screenshot": true}`))
+			req.Header.Set("Authorization", "Bearer "+secret)
+			rec := httptest.NewRecorder()
+			f.srv.Config.Handler.ServeHTTP(rec, req)
+			if !hooked {
+				t.Fatalf("afterInput didn't run: %d %s", rec.Code, rec.Body)
+			}
+			f.b.mu.Lock()
+			shots := f.b.screenshots
+			f.b.mu.Unlock()
+			switch how {
+			case "revoked":
+				if rec.Code != http.StatusUnauthorized || rec.Body.String() != `{"error":"the agent token was revoked"}`+"\n" {
+					t.Fatalf("answered %d %s", rec.Code, rec.Body)
+				}
+				if shots != 0 {
+					t.Fatalf("took %d screenshots after revocation", shots)
+				}
+				if rec.Header().Get("X-Downloads") != "" || rec.Header().Get("X-File-Chooser") != "" {
+					t.Fatalf("leaked headers: downloads=%q chooser=%q", rec.Header().Get("X-Downloads"), rec.Header().Get("X-File-Chooser"))
+				}
+			case "lookup fails":
+				if rec.Code != http.StatusNoContent || rec.Header().Get("X-Screenshot-Error") == "" {
+					t.Fatalf("answered %d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
+				}
+				if shots != 0 {
+					t.Fatalf("took %d screenshots when lookup failed", shots)
+				}
+				if rec.Header().Get("X-Downloads") != "" || rec.Header().Get("X-File-Chooser") != "" {
+					t.Fatalf("leaked headers: downloads=%q chooser=%q", rec.Header().Get("X-Downloads"), rec.Header().Get("X-File-Chooser"))
+				}
+			case "live":
+				if rec.Code != http.StatusOK || shots != 1 {
+					t.Fatalf("live: %d, %d screenshots", rec.Code, shots)
+				}
+			}
+		})
+	}
+}
+
+// A file upload whose token is revoked (or can't be looked up) while its
+// body is being read never publishes the file, leaves no temporary file
+// behind, and logs nothing.
+func TestFileUploadChecksToken(t *testing.T) {
+	for _, kind := range []string{"raw", "multipart"} {
+		for _, how := range []string{"revoked", "lookup fails", "live"} {
+			t.Run(kind+"/"+how, func(t *testing.T) {
+				f := newFixture(t)
+				ctx := context.Background()
+				s := f.start(f.all, "google", "visual")
+				tok, secret, err := f.tokens.Create(ctx, "doomed", true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var body []byte
+				var ct string
+				target := "/api/sessions/" + s.ID + "/files"
+				if kind == "raw" {
+					target += "?name=doc.txt"
+					body = []byte("hello upload")
+					ct = "application/octet-stream"
+				} else {
+					var buf bytes.Buffer
+					mw := multipart.NewWriter(&buf)
+					pw, err := mw.CreateFormFile("file", "doc.txt")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := pw.Write([]byte("hello upload")); err != nil {
+						t.Fatal(err)
+					}
+					if err := mw.Close(); err != nil {
+						t.Fatal(err)
+					}
+					body = buf.Bytes()
+					ct = mw.FormDataContentType()
+				}
+				g := &gatedBody{r: bytes.NewReader(body), reading: make(chan struct{}), release: make(chan struct{})}
+				req := httptest.NewRequest(http.MethodPost, target, g)
+				req.Header.Set("Authorization", "Bearer "+secret)
+				req.Header.Set("Content-Type", ct)
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					f.srv.Config.Handler.ServeHTTP(rec, req)
+				}()
+				<-g.reading
+				switch how {
+				case "revoked":
+					if err := f.tokens.Revoke(ctx, tok.ID); err != nil {
+						t.Fatal(err)
+					}
+					f.m.DisconnectToken(tok.ID)
+				case "lookup fails":
+					if _, err := f.db.ExecContext(ctx, `ALTER TABLE agent_tokens RENAME TO agent_tokens_gone`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				close(g.release)
+				<-done
+				upDir := filepath.Join(f.m.Layout().FilesDir(s.Profile), files.Uploads)
+				switch how {
+				case "revoked":
+					if rec.Code != http.StatusUnauthorized || rec.Body.String() != `{"error":"the agent token was revoked"}`+"\n" {
+						t.Fatalf("answered %d %s", rec.Code, rec.Body)
+					}
+				case "lookup fails":
+					if rec.Code != http.StatusInternalServerError {
+						t.Fatalf("answered %d %s", rec.Code, rec.Body)
+					}
+				case "live":
+					if rec.Code != http.StatusCreated {
+						t.Fatalf("live upload: %d %s", rec.Code, rec.Body)
+					}
+					if _, _, err := f.api.files.Uploaded(s.Profile, "doc.txt"); err != nil {
+						t.Fatalf("live upload missing: %v", err)
+					}
+					return
+				}
+				entries, err := os.ReadDir(upDir)
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("refused upload left files in uploads: %v", entries)
+				}
+				for _, what := range f.whats(s.ID) {
+					if strings.HasPrefix(what, "doomed: Uploaded") {
+						t.Fatalf("logged %q", what)
+					}
 				}
 			})
 		}

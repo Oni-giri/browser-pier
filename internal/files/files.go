@@ -215,6 +215,13 @@ func (s *Store) Delete(profile, name string) error {
 // Upload stores r as uploads/name (or "name (2)" and so on if taken), at
 // most max bytes, and returns the file and its path in the browser.
 func (s *Store) Upload(profile, name string, r io.Reader, max int64) (File, string, error) {
+	return s.UploadChecked(profile, name, r, max, nil)
+}
+
+// UploadChecked is Upload, calling check once the body has been read and
+// before the file is published or the cap is enforced. If check returns
+// an error, the temporary file is removed and nothing changes in uploads.
+func (s *Store) UploadChecked(profile, name string, r io.Reader, max int64, check func() error) (File, string, error) {
 	if !ValidName(name) {
 		return File{}, "", ErrBadName
 	}
@@ -249,6 +256,11 @@ func (s *Store) Upload(profile, name string, r io.Reader, max int64) (File, stri
 	}
 	if err != nil {
 		return File{}, "", err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return File{}, "", err
+		}
 	}
 	final, err := publish(root, tmp, name)
 	if err != nil {
