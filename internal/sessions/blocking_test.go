@@ -223,8 +223,12 @@ func TestBlockingWarningsNeverLogContainerText(t *testing.T) {
 	f.m.log = slog.New(slog.NewTextHandler(&logs, nil))
 	s := f.start(f.m)
 
-	if err := f.m.ExemptHost(ctx, s.ID, "ads.example.com"); err == nil {
+	err := f.m.ExemptHost(ctx, s.ID, "ads.example.com")
+	if err == nil {
 		t.Fatal("expected 409 error from ExemptHost")
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("container body marker leaked into returned error: %q", err.Error())
 	}
 	if _, _, err := f.m.StartWith(ctx, "google", StartOptions{AllowAds: true}); err != nil {
 		t.Fatalf("StartWith AllowAds: %v", err)

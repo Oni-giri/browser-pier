@@ -1939,4 +1939,48 @@ func TestOpenHelpRefusesWhenStopBeginsDuringLeaseWait(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("stop fails and restores NeedsHelp before OpenHelp wakes", func(t *testing.T) {
+		f := newFixture(t)
+		s := f.start(f.m)
+		// AgentInput is waited on by OpenHelp (waitLeasesLocked) but not by
+		// stopIf, so the failing Stop finishes and puts l.sess.State back to
+		// NeedsHelp before OpenHelp wakes up.
+		inCtx, done, err := f.m.AgentInput(context.Background(), s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		helpRes := make(chan error, 1)
+		go func() {
+			_, err := f.m.OpenHelp(s.ID)
+			helpRes <- err
+		}()
+		select {
+		case <-inCtx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("OpenHelp never cancelled active AgentInput")
+		}
+		f.rt.Mu.Lock()
+		f.rt.StopErr = errors.New("docker refused")
+		f.rt.Mu.Unlock()
+		if _, err := f.m.Stop(context.Background(), s.ID); err == nil {
+			t.Fatal("expected failed stop")
+		}
+		// Release the input so OpenHelp wakes and rolls NeedsHelp back to Running.
+		done()
+		select {
+		case err := <-helpRes:
+			if !errors.Is(err, ErrNotRunning) {
+				t.Fatalf("OpenHelp = %v, want ErrNotRunning", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("OpenHelp hung")
+		}
+		if cur, ok := f.m.Live("google"); !ok || cur.State != Running {
+			t.Fatalf("live state = %v/%s, want Running", ok, cur.State)
+		}
+		if stored := f.stored(s.ID); stored.State != Running {
+			t.Fatalf("stored state = %s, want Running", stored.State)
+		}
+	})
 }

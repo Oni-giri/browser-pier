@@ -851,7 +851,8 @@ func (v *visual) typeKeys(w http.ResponseWriter, r *http.Request, kb keyboard, b
 			return
 		}
 	}
-	if kb == personAction && v.live != nil {
+	liveLocked := kb == personAction && v.live != nil
+	if liveLocked {
 		// The person's Type, ASCII too: with the live view's lock, once
 		// its xdotool has run what it was sent and let go of what is
 		// held, so neither their queued input nor a key they held mixes
@@ -870,7 +871,7 @@ func (v *visual) typeKeys(w http.ResponseWriter, r *http.Request, kb keyboard, b
 		// leftover keys, an agent's ASCII typing changes no map and
 		// drains nothing.
 		err := func() error {
-			if v.live != nil && kb != personAction {
+			if v.live != nil && !liveLocked {
 				v.live.mu.Lock()
 				defer v.live.mu.Unlock()
 				if err := v.live.drain(); err != nil {
@@ -884,7 +885,7 @@ func (v *visual) typeKeys(w http.ResponseWriter, r *http.Request, kb keyboard, b
 			return
 		}
 	}
-	if err := v.runAll(ctx, build(), kb == personAction); err != nil {
+	if err := v.runAll(ctx, build(), liveLocked); err != nil {
 		http.Error(w, "input failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}

@@ -1071,4 +1071,45 @@ func TestAgentFailedReleaseRetriesAndStaysHeldUntilSent(t *testing.T) {
 			t.Fatalf("still held after fenced lift: %v", v.live.held)
 		}
 	})
+
+	t.Run("multi-command release (mouseup + keyup) from open is parsed properly", func(t *testing.T) {
+		v, calls := newTestVisual(false)
+		fail := true
+		v.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			*calls = append(*calls, call{name, args})
+			if fail {
+				return nil, errors.New("xdotool failed")
+			}
+			return nil, nil
+		}
+		v.mu.Lock()
+		err := v.runAll(context.Background(), []xcmd{{
+			args:    []string{"click", "1", "key", "ctrl+a"},
+			release: []string{"mouseup", "1", "keyup", "ctrl+a"},
+		}}, false)
+		v.mu.Unlock()
+		if err == nil {
+			t.Fatal("expected runAll error")
+		}
+		if len(v.live.held) != 2 {
+			t.Fatalf("held = %v, want exactly b1 and kctrl+a", v.live.held)
+		}
+		if _, ok := v.live.held["b1"]; !ok {
+			t.Fatalf("missing b1 in held: %v", v.live.held)
+		}
+		if _, ok := v.live.held["kctrl+a"]; !ok {
+			t.Fatalf("missing kctrl+a in held: %v", v.live.held)
+		}
+		*calls = nil
+		fail = false
+		if rec := serveVisual(v, http.MethodPost, "/input/click", `{"x":20,"y":30,"pace":"instant"}`); rec.Code != http.StatusNoContent {
+			t.Fatalf("next click: %d %s", rec.Code, rec.Body)
+		}
+		if len(*calls) < 2 || strings.Join((*calls)[0].args, " ") != "mouseup 1 keyup ctrl+a" {
+			t.Fatalf("release args = %v, want [mouseup 1 keyup ctrl+a] before click", *calls)
+		}
+		if len(v.live.held) != 0 {
+			t.Fatalf("still held after release: %v", v.live.held)
+		}
+	})
 }

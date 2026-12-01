@@ -272,24 +272,23 @@ func (li *liveInput) drain() error {
 }
 
 // noteAgentHeldLocked records buttons or keys from a failed release
-// (c.release: "mouseup"/"keyup" followed by button/key names) as held and
-// lost so the next live input, drain, or agent action releases them (#270).
-// li.mu must be held.
+// (a sequence of "mouseup"/"keyup" subcommands with button/key arguments,
+// e.g. ["mouseup", "1", "keyup", "ctrl+a"]) as held and lost so the next
+// live input, drain, or agent action releases them (#270). li.mu must be held.
 func (li *liveInput) noteAgentHeldLocked(release []string) {
-	if len(release) < 2 {
-		return
-	}
-	var prefix string
-	switch release[0] {
-	case "mouseup":
-		prefix = "b"
-	case "keyup":
-		prefix = "k"
-	default:
-		return
-	}
-	for _, arg := range release[1:] {
-		if arg == "" {
+	prefix := ""
+	for _, arg := range release {
+		switch arg {
+		case "mouseup":
+			prefix = "b"
+			continue
+		case "keyup":
+			prefix = "k"
+			continue
+		case "":
+			continue
+		}
+		if prefix == "" {
 			continue
 		}
 		h := prefix + arg

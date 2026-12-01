@@ -1661,6 +1661,7 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 					case l.sess.State == NeedsHelp:
 						l.sess.State = Running
 						l.sess.UpdatedAt = m.now()
+						l.lastActivity = l.sess.UpdatedAt
 						if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 							m.log.Error("saving session state", "session", l.sess.ID, "err", err)
 						}
