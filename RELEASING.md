@@ -18,3 +18,54 @@ Versions follow semver; 0.x releases may still change the API.
    - **Pin the browser image:** set `BROWSERPIER_BROWSER_IMAGE` the same way, with `browser-pier-chromium`'s digest.
    - **Version:** set `version:` in `umbrel-app.yml` to `X.Y.Z`, and fill in `releaseNotes`.
    - **Publish:** commit to `main`, then copy the folder into the app store repository, `Oni-giri/yakitoris-app-store`.
+
+## When CI is unavailable (manual fallback)
+
+If `ci.yml` is disabled or GitHub Actions is unavailable, release from a trusted build host (the procedure used for 0.5.0 and 0.6.0):
+
+1. **Test and tag.** Run `go vet ./...`, `make test`, and the Docker checks against the release browser image (at minimum `TestLoginSurvivesStopAndStart` and `TestImageHasEnoughSpareKeys`). Tag `vX.Y.Z` on `main` and push the tag (`git tag -a vX.Y.Z -m "BrowserPier X.Y.Z" && git push origin vX.Y.Z`).
+2. **Build and push both images with OCI labels** from the tagged commit (`rev=$(git rev-parse "v$v^{commit}")`, `created=$(date -u +%Y-%m-%dT%H:%M:%SZ)`), signed in to `ghcr.io`:
+   ```sh
+   v=X.Y.Z
+   minor=${v%.*}
+   rev=$(git rev-parse "v$v^{commit}")
+   created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+   set -- \
+     --label "org.opencontainers.image.source=https://github.com/Oni-giri/browser-pier" \
+     --label "org.opencontainers.image.version=v$v" \
+     --label "org.opencontainers.image.revision=$rev" \
+     --label "org.opencontainers.image.created=$created" \
+     --label "org.opencontainers.image.licenses=Apache-2.0"
+
+   docker build "$@" --build-arg "VERSION=v$v" \
+     -t "ghcr.io/oni-giri/browser-pier:$v" \
+     -t "ghcr.io/oni-giri/browser-pier:$minor" .
+   docker build "$@" -f images/chromium/Dockerfile \
+     -t "ghcr.io/oni-giri/browser-pier-chromium:$v" \
+     -t "ghcr.io/oni-giri/browser-pier-chromium:$minor" .
+
+   docker push "ghcr.io/oni-giri/browser-pier:$v"
+   docker push "ghcr.io/oni-giri/browser-pier:$minor"
+   docker push "ghcr.io/oni-giri/browser-pier-chromium:$v"
+   docker push "ghcr.io/oni-giri/browser-pier-chromium:$minor"
+   ```
+   - **Leave `latest` alone** when building for one architecture (for example `amd64` only): moving `latest` to a single-arch manifest breaks `arm64` installs tracking `latest`. Note the architecture limit in `CHANGELOG.md`'s **Before you update** section, and restore multi-arch images (and move `latest`) on the next CI release.
+   - If the host can build multi-arch (`docker buildx build --platform linux/amd64,linux/arm64 --push`), tag `latest` too.
+3. **Prepare the release files and append image digests to the notes:**
+   ```sh
+   deploy/release-files.sh "$v" dist
+   { echo; echo "**Images**, to pin as the Umbrel app does:"; echo; } >>dist/notes.md
+   for image in browser-pier browser-pier-chromium; do
+     ref="ghcr.io/oni-giri/$image:$v"
+     digest=$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$ref" | tr -d '"')
+     echo "- \`$ref@$digest\`" >>dist/notes.md
+   done
+   ```
+   (If single-arch, note `(amd64 only)` in the heading, as in v0.5.0 and v0.6.0.)
+4. **Create the GitHub release:**
+   ```sh
+   gh release create "v$v" --verify-tag --title "BrowserPier v$v" \
+     --notes-file dist/notes.md \
+     dist/docker-compose.yml dist/Caddyfile dist/env.example
+   ```
+   Then run steps 5 (Check) and 6 (Umbrel) above.
