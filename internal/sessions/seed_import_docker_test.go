@@ -24,6 +24,7 @@ import (
 
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
 	"github.com/Oni-giri/browser-pier/internal/db"
+	"github.com/Oni-giri/browser-pier/internal/docker"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/seedimport"
 )
@@ -454,7 +455,8 @@ func TestSeedImportIsolationAndLifecycle(t *testing.T) {
 
 	t.Run("restart-mid-import-reconciles", func(t *testing.T) {
 		f := newRealFixture(t)
-		d1, err := db.Open(context.Background(), filepath.Join(f.dir, "browserpier.db"))
+		ctx := context.Background()
+		d1, err := db.Open(ctx, filepath.Join(f.dir, "browserpier.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -466,24 +468,81 @@ func TestSeedImportIsolationAndLifecycle(t *testing.T) {
 		created := seedProfileName("midnew")
 		pNew := profiles.New(created)
 		t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", containerName(created)).Run() })
-		if _, err := m1.Profiles().Create(context.Background(), pNew); err != nil {
+		if _, err := m1.Profiles().Create(ctx, pNew); err != nil {
 			t.Fatal(err)
 		}
-		if err := m1.Profiles().SetImportState(context.Background(), created, profiles.ImportNew); err != nil {
+		if err := m1.Profiles().SetImportState(ctx, created, profiles.ImportNew); err != nil {
 			t.Fatal(err)
 		}
-		if err := m1.Profiles().SetImportState(context.Background(), existing, profiles.ImportExisting); err != nil {
+		if err := m1.Profiles().SetImportState(ctx, existing, profiles.ImportExisting); err != nil {
 			t.Fatal(err)
 		}
+
+		// Spawn a real offline import container with no sessions row and leave
+		// it running when m1 closes (simulating an orchestrator crash/restart).
+		const orphanID = "import-orphan1"
+		if err := m1.prepare(existing, orphanID); err != nil {
+			t.Fatal(err)
+		}
+		pExist, err := m1.Profiles().Get(ctx, existing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cid, err := f.rt.Create(ctx, docker.BrowserSpec{
+			Name:       containerName(existing),
+			Profile:    existing,
+			Session:    orphanID,
+			ProfileDir: f.layout.hostDir(existing, "chrome"),
+			ControlDir: f.layout.hostDir(existing, "run"),
+			FilesDir:   f.layout.hostDir(existing, "files"),
+			User:       docker.User(f.layout.UID, f.layout.GID),
+			Screen:     pExist.Screen(),
+			MountCheck: orphanID,
+			Env: []string{
+				"BROWSERPIER_NO_NETWORK=true",
+				"BROWSERPIER_GEOIP_URL=",
+				"BROWSERPIER_MODE=api",
+				"BROWSERPIER_BLOCK_ADS=false",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.rt.Start(ctx, cid); err != nil {
+			t.Fatal(err)
+		}
+		// Wait until the offline import browser is up before simulating restart.
+		readyDeadline := time.Now().Add(time.Minute)
+		for !healthy(ctx, f.layout.ControlSocket(existing)) {
+			if time.Now().After(readyDeadline) {
+				t.Fatal("orphaned import browser never became healthy")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+
 		m1.Close()
 		_ = d1.Close()
 
-		// Fresh manager runs Reconcile.
+		// Fresh manager runs Reconcile: stops & removes the stray import
+		// container without adopting it, deletes ImportNew, flags ImportExisting.
 		m2 := f.manager(f.layout)
-		if _, err := m2.Profiles().Get(context.Background(), created); !errors.Is(err, profiles.ErrNotFound) {
+		if len(m2.List()) != 0 {
+			t.Fatalf("m2.List() = %+v after reconcile, want empty (import container must not be adopted)", m2.List())
+		}
+		if _, ok := m2.Live(existing); ok {
+			t.Fatal("reconcile adopted orphaned import container as a live session")
+		}
+		leftover, err := f.rt.List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftover) != 0 {
+			t.Fatalf("orphaned import container not removed by reconcile: %+v", leftover)
+		}
+		if _, err := m2.Profiles().Get(ctx, created); !errors.Is(err, profiles.ErrNotFound) {
 			t.Fatalf("interrupted new profile still exists: %v", err)
 		}
-		got, err := m2.Profiles().Get(context.Background(), existing)
+		got, err := m2.Profiles().Get(ctx, existing)
 		if err != nil || got.ImportState != profiles.ImportInterrupted {
 			t.Fatalf("existing profile import_state = %q (err=%v), want interrupted", got.ImportState, err)
 		}

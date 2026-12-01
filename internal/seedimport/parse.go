@@ -515,7 +515,7 @@ func validateOrigin(raw string) (origin, regDomain string, err error) {
 		return "", "", errors.New("localStorage origin must be a valid http(s) origin with no path")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	if (scheme != "http" && scheme != "https") || u.Host == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return "", "", errors.New("localStorage origin must be http(s) with no path")
 	}
 	host := strings.ToLower(u.Hostname())
@@ -524,6 +524,17 @@ func validateOrigin(raw string) (origin, regDomain string, err error) {
 		return "", "", errors.New("localStorage origin has an invalid host or public suffix")
 	}
 	port := u.Port()
+	if port != "" {
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return "", "", errors.New("localStorage origin has an invalid port")
+		}
+		if (scheme == "http" && p == 80) || (scheme == "https" && p == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(p)
+		}
+	}
 	normHost := host
 	if strings.Contains(host, ":") {
 		normHost = "[" + host + "]"

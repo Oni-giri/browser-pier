@@ -222,7 +222,6 @@ func (m *Manager) RunImport(ctx context.Context, profile string, newProfile *pro
 
 func (m *Manager) deleteImportingProfile(ctx context.Context, name string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	dir := m.layout.dir(name)
 	tomb := filepath.Join(m.layout.DataDir, "profiles", tombstonePrefix+name+"-"+newID())
 	moved := true
@@ -235,10 +234,11 @@ func (m *Manager) deleteImportingProfile(ctx context.Context, name string) {
 	if err := m.profiles.Delete(ctx, name); err != nil && !errors.Is(err, profiles.ErrNotFound) {
 		m.log.Warn("deleting failed import profile", "profile", name, "err", err)
 	}
+	delete(m.importing, name)
+	m.mu.Unlock()
 	if moved {
 		_ = os.RemoveAll(tomb)
 	}
-	delete(m.importing, name)
 }
 
 func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p profiles.Profile, fn func(ctx context.Context, controlSock string) error) (runErr error, interrupted bool) {

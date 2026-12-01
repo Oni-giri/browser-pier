@@ -304,3 +304,46 @@ func TestCheckCapsAndMergeDeduplication(t *testing.T) {
 		t.Fatalf("total cap = %v, want 3000 limit error", err)
 	}
 }
+
+func TestValidateOriginDefaultPortsAndInvalidPorts(t *testing.T) {
+	// Default ports are stripped and merged into canonical origins.
+	raw := `{"cookies":[],"origins":[
+		{"origin":"https://example.com:443","localStorage":[{"name":"a","value":"1"}]},
+		{"origin":"https://example.com","localStorage":[{"name":"b","value":"2"}]},
+		{"origin":"http://example.com:80","localStorage":[{"name":"c","value":"3"}]},
+		{"origin":"https://example.com:8443","localStorage":[{"name":"d","value":"4"}]}
+	]}`
+	p, err := Parse(strings.NewReader(raw), fixedNow)
+	if err != nil {
+		t.Fatalf("Parse valid ports: %v", err)
+	}
+	got := map[string]map[string]string{}
+	for _, o := range p.StorageByDomain["example.com"] {
+		got[o.Origin] = o.Entries
+	}
+	if len(got) != 3 {
+		t.Fatalf("origins = %+v, want 3 canonical origins", got)
+	}
+	if got["https://example.com"]["a"] != "1" || got["https://example.com"]["b"] != "2" {
+		t.Fatalf("https://example.com entries = %+v, want a=1 and b=2", got["https://example.com"])
+	}
+	if got["http://example.com"]["c"] != "3" {
+		t.Fatalf("http://example.com entries = %+v, want c=3", got["http://example.com"])
+	}
+	if got["https://example.com:8443"]["d"] != "4" {
+		t.Fatalf("https://example.com:8443 entries = %+v, want d=4", got["https://example.com:8443"])
+	}
+
+	// Invalid ports are rejected.
+	for _, bad := range []string{
+		"https://example.com:0",
+		"https://example.com:65536",
+		"https://example.com:99999",
+		"https://example.com:",
+	} {
+		in := fmt.Sprintf(`{"cookies":[],"origins":[{"origin":%q,"localStorage":[{"name":"k","value":"v"}]}]}`, bad)
+		if _, err := Parse(strings.NewReader(in), fixedNow); err == nil {
+			t.Errorf("origin %q accepted, want error", bad)
+		}
+	}
+}

@@ -484,7 +484,7 @@ func (c *cdpClient) setOriginStorage(ctx context.Context, orig OriginStorage) er
 		if err := c.call(ctx, sid, "Page.getFrameTree", nil, &tree); err != nil {
 			return err
 		}
-		if strings.HasPrefix(tree.FrameTree.Frame.URL, orig.Origin) && tree.FrameTree.Frame.ID != "" {
+		if strings.HasPrefix(tree.FrameTree.Frame.URL, targetURL) && tree.FrameTree.Frame.ID != "" {
 			frameID = tree.FrameTree.Frame.ID
 			break
 		}
