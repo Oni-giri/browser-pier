@@ -487,6 +487,32 @@ func openTabs(t *testing.T, control *http.Client, urls []string) {
 		call("Target.activateTarget", map[string]any{"targetId": created.TargetID})
 		time.Sleep(25 * time.Millisecond)
 	}
+
+	// Wait until every newly created tab has committed its navigation before
+	// the caller stops the browser, so Chromium records all of them in the
+	// saved session.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		pages := listPages(t, control)
+		seen := make(map[string]bool, len(pages))
+		for _, pg := range pages {
+			seen[pg.URL] = true
+		}
+		allCommitted := true
+		for _, u := range urls {
+			if !seen[u] {
+				allCommitted = false
+				break
+			}
+		}
+		if allCommitted {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("created tabs did not all commit within 15s: have %+v, want all of %v", pages, urls)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // TestRestoredTabsCappedAtStop verifies #210: with 12 tabs open at stop, the
