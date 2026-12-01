@@ -263,9 +263,10 @@ type live struct {
 	// unwatchedAt is when the last live view went, if its "Nobody is
 	// watching" entry may still be taken back.
 	unwatchedAt time.Time
-	// startedBy and fromApp say who started the browser (StartOptions).
+	// startedBy, fromApp and fresh record how this session was started (StartOptions).
 	startedBy string
 	fromApp   bool
+	fresh     bool
 	// stopWhy is why the stop in progress was asked for (stopPrev, what
 	// it stopped from).
 	stopWhy StopReason
@@ -415,10 +416,16 @@ type StartOptions struct {
 	// session, a running one included. Blocking can only be turned off
 	// this way, never on, and the profile's setting doesn't change.
 	AllowAds bool
+	// Fresh starts with no restored tabs from the last run (removing
+	// Chromium's saved session files before launch while keeping cookies
+	// and logins). If a session is already running for the profile,
+	// StartWith attaches to it as usual and leaves its open tabs alone.
+	Fresh bool
 	// By is the name of the agent's token starting it, if an agent is.
 	By string
 	// FromApp: the admin starts it from the web UI. The run's log then
-	// starts with "Started from the app".
+	// starts with "Started from the app" (or "Started clean from the app"
+	// when Fresh is set).
 	FromApp bool
 }
 
@@ -544,9 +551,13 @@ func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) 
 	l := newLive(m.ctx, s)
 	l.lastActivity = now
 	l.record = p.Record
-	l.startedBy, l.fromApp = opts.By, opts.FromApp
+	l.startedBy, l.fromApp, l.fresh = opts.By, opts.FromApp, opts.Fresh
 	if opts.FromApp {
-		l.noteLocked(now, KindSession, startedFromApp)
+		what := startedFromApp
+		if opts.Fresh {
+			what = startedCleanFromApp
+		}
+		l.noteLocked(now, KindSession, what)
 	}
 	m.live[profile] = l
 	return l, p, nil
@@ -573,7 +584,13 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 		m.abort(l, "", fmt.Sprintf("preparing the profile folder: %v", err))
 		return
 	}
-	if err := m.forgetTabsIfFilled(ctx, p.Name, id); err != nil {
+	if l.fresh {
+		if err := forgetTabs(m.layout.dir(p.Name, "chrome")); err != nil {
+			m.abort(l, "", fmt.Sprintf("forgetting the profile's saved tabs: %v", err))
+			return
+		}
+		m.log.Info("starting clean: not reopening the profile's saved tabs", "profile", p.Name, "session", id)
+	} else if err := m.forgetTabsIfFilled(ctx, p.Name, id); err != nil {
 		m.abort(l, "", fmt.Sprintf("closing the tabs of a session a secret was typed into: %v", err))
 		return
 	}
