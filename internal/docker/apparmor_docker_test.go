@@ -11,6 +11,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -35,8 +36,9 @@ func TestCheckSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The image carries the check, and says so.
-	c.plan = appArmorPlan{try: []string{""}}
+	// The image carries the check, and says so. The plan allows every
+	// option checked below, so the create guard lets each through.
+	c.plan = appArmorPlan{try: []string{optBrowserPier, "", optUnconfined}}
 	if ok, why := c.checkable(ctx, false); !ok {
 		t.Fatalf("the browser image isn't checkable: %q", why)
 	}
@@ -69,12 +71,48 @@ func TestCheckSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Contains(info.Info.SecurityOptions, "name=apparmor") && !slices.Contains(info.Info.SecurityOptions, "name=apparmor,profile=default") ||
-		slices.Contains(info.Info.SecurityOptions, "name=rootless") {
+		slices.Contains(info.Info.SecurityOptions, "name=rootless") || !appliesAppArmor(ctx, t, c, image) {
 		t.Skip("this daemon applies no AppArmor profile")
 	}
+	c.plan = appArmorPlan{fixed: "apparmor=browserpier-test-not-loaded"}
 	v, why := c.checkSandbox(ctx, "apparmor=browserpier-test-not-loaded")
 	if v != fails || why == "" {
 		t.Fatalf("a profile that isn't loaded: %v, why %q", v, why)
 	}
 	t.Logf("not loaded: %s", why)
+}
+
+// appliesAppArmor reports whether the daemon's runtime actually confines a
+// default container with an AppArmor profile. Docker-in-Docker (Alpine runc
+// built without libapparmor) still lists "name=apparmor" in SecurityOptions
+// when the host kernel has AppArmor enabled, while leaving containers
+// unconfined.
+func appliesAppArmor(ctx context.Context, t *testing.T, c *Client, image string) bool {
+	t.Helper()
+	res, err := c.api.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
+			Image:      image,
+			Entrypoint: []string{"cat"},
+			Cmd:        []string{"/proc/self/attr/current"},
+			User:       c.user,
+		},
+		HostConfig: &container.HostConfig{NetworkMode: "none"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = c.api.ContainerRemove(context.Background(), res.ID, client.ContainerRemoveOptions{Force: true})
+	}()
+	if _, err := c.api.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Wait(ctx, res.ID); err != nil {
+		t.Fatal(err)
+	}
+	attr, err := c.LastLogLine(ctx, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return attr != "" && attr != "unconfined"
 }

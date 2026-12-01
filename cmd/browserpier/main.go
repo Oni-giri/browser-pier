@@ -30,6 +30,9 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
 	"github.com/Oni-giri/browser-pier/internal/mcp"
+	"github.com/Oni-giri/browser-pier/internal/notify"
+	"github.com/Oni-giri/browser-pier/internal/picker"
+	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/settings"
 	"github.com/Oni-giri/browser-pier/internal/ui"
@@ -51,6 +54,13 @@ func main() {
 	if flag.Arg(0) == "pin" {
 		if err := pinCommand(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "browserpier pin:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if flag.Arg(0) == "2fa" {
+		if err := twoFACommand(flag.Args()[1:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "browserpier 2fa:", err)
 			os.Exit(1)
 		}
 		return
@@ -162,7 +172,28 @@ func run(log *slog.Logger) error {
 	if !docker.RemoteDaemon() {
 		mgr.SetHostFree(func() (int64, error) { return meminfo("MemAvailable") })
 	}
+	// Session recordings (PROJ-23): beside profiles/, never inside it,
+	// which is mounted into browser containers. The folder appears with
+	// the first segment.
+	recStore := recording.NewStore(filepath.Join(dataDir, "recordings"), log)
+	recStore.SetLimits(saved.RecordingLimits())
+	defer recStore.Close()
+	recorder := recording.NewRecorder(recStore, mgr.RecordStream, log)
+	// Deferred after mgr.Close, so it runs first: segments under way are
+	// closed whole before the manager lets go.
+	defer recorder.Close()
+	mgr.SetRecorder(recorder, recStore)
+	go recStore.Run(ctx, time.Hour)
 	go mgr.WatchIdle(ctx, 30*time.Second)
+	// The admin's webhook (Settings → Notifications). Its links are built
+	// on the public URL or the admin's address for links, never on the
+	// address a request used. It sends nothing until a URL is set.
+	notifier, err := notify.New(ctx, database, log, notify.Options{PublicURL: cfg.PublicURL, Version: version})
+	if err != nil {
+		return err
+	}
+	go notifier.Run(ctx)
+	mgr.OnFailed(func(s sessions.Session, how sessions.EndReason) { notifier.BrowserFailed(s.Profile, string(how)) })
 	if err := mgr.Reconcile(ctx); err != nil {
 		return fmt.Errorf("checking browsers left running: %w", err)
 	}
@@ -216,15 +247,27 @@ func run(log *slog.Logger) error {
 	defer func() { _ = relay.Close() }()
 	live := webrtc.NewHandler(relay, mgr, web, log)
 	handoffs := handoff.New(database, mgr, log)
-	defer handoffs.Close() // its until_url watches; the next start's sweep resumes them
+	handoffs.SetNotifier(notifier)
+	// Deferred after mgr.Close and the database's, so it runs before
+	// them: its until_url watches (the next start's sweep resumes them),
+	// its sweep and the ends under way stop, and are waited for, while
+	// the database is still open.
+	defer handoffs.Close()
 	go handoffs.Sweep(ctx, 15*time.Second)
 	agentAPI.SetHandoffs(handoffs)
+	// The person's answer to a page's file chooser, in the live view and
+	// on a handoff link (PROJ-181).
+	people := picker.New(mgr, fileStore, log)
 	app := ui.New(mgr, web, handoffs, prefs, log, ui.Options{
+		Picker:          people,
 		PublicURL:       cfg.PublicURL,
 		HostMemory:      total,
 		HostFree:        localFree(),
 		RAMLimitFromEnv: cfg.RAMLimitFromEnv,
 		Version:         version,
+		Recordings:      recStore,
+		Recorder:        recorder,
+		Notify:          notifier,
 		SetRAMLimit: func(percent int) {
 			if total > 0 {
 				mgr.SetMemoryLimit(total*int64(percent)/100, perBrowser)
@@ -232,7 +275,9 @@ func run(log *slog.Logger) error {
 			}
 		},
 	})
-	err = serve(ctx, ln, newHandler(web, agentAPI, live, handoff.NewWeb(handoffs, web, live, mgr, log), app, log), log)
+	handoffWeb := handoff.NewWeb(handoffs, web, live, mgr, log)
+	handoffWeb.SetPicker(people)
+	err = serve(ctx, ln, newHandler(web, agentAPI, live, handoffWeb, app, log), log)
 	if cfg.StopBrowsersOnExit {
 		// After serve: no request can start another browser meanwhile.
 		stopBrowsers(mgr, log)
@@ -386,7 +431,16 @@ func newHandler(web *auth.Web, agentAPI *api.API, live *webrtc.Handler, handoffs
 
 // serve runs the HTTP server on ln until ctx is done, then shuts it down gracefully.
 func serve(ctx context.Context, ln net.Listener, h http.Handler, log *slog.Logger) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	// Every request's context ends as shutdown begins: a long-poll (a
+	// handoff's ?wait=, MCP's wait) or an explicit end waiting for a
+	// hand-back answers then, rather than outlive the shutdown's time and
+	// run on while the handoffs and the database close.
+	// The cause tells handlers it is a shutdown, not their client going
+	// away, so they still answer it: 503 (handoff.ShuttingDown).
+	reqs, endReqs := context.WithCancelCause(context.Background())
+	defer endReqs(nil)
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return reqs }}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 
@@ -396,6 +450,7 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler, log *slog.Logge
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
+	endReqs(handoff.ErrClosing)
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {

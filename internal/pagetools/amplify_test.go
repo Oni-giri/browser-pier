@@ -98,10 +98,10 @@ func TestSharedLongStringsCostLittle(t *testing.T) {
 				t.Errorf("values %q, %q", items[0].value, items[1].value)
 			}
 		}},
-		{"iframes sharing a megabyte src", func() *fnode {
-			src := "https://example.com/" + long // one string, as the snapshot sends it
+		{"iframes sharing a megabyte document URL", func() *fnode {
+			u := "https://example.com/" + long // one string, as the snapshot sends it
 			return manyNodes(n, func(int) *fnode {
-				return el("iframe", "Iframe", "", box(0, 0, 10, 10)).attr("src", src)
+				return el("iframe", "Iframe", "", box(0, 0, 10, 10)).with(func(fn *fnode) { fn.docURL = u })
 			})
 		}, func(t *testing.T, items []item, textOnly bool) {
 			if !textOnly && items[0].name != "https://example.com" {
