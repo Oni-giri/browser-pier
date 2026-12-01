@@ -121,17 +121,23 @@ func (m *Manager) pageLease(ctx context.Context, id, tokenID string, read bool) 
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			// Refused before it did anything (or the check panicked): it
+			// counted as no activity, and its call was never admitted, so
+			// it gives its receipt back (PROJ-156) and releases its turn.
+			lease.Release()
+		}
+	}()
 	err = m.checkToken(ctx, tokenID)
 	if err == nil {
 		err = admit()
 	}
 	if err != nil {
-		// Refused before it did anything: it counted as no activity,
-		// and its call was never admitted, so it gives its receipt back
-		// (PROJ-156).
-		lease.Release()
 		return nil, err
 	}
+	ok = true
 	return lease, nil
 }
 

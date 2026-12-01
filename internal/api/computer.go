@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -172,12 +173,23 @@ func (a *API) computer(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		d := time.Duration(min(c.MS, int(maxPause/time.Millisecond))) * time.Millisecond
-		a.m.Touch(s.ID)
-		select {
-		case <-time.After(d):
-		case <-r.Context().Done():
+		if !a.tokenStillThere(w, r, tok.ID) {
 			return
+		}
+		d := time.Duration(min(c.MS, int(maxPause/time.Millisecond))) * time.Millisecond
+		if d > 0 {
+			a.m.Touch(s.ID)
+			select {
+			case <-time.After(d):
+			case <-r.Context().Done():
+				return
+			}
+			if a.afterWait != nil {
+				a.afterWait()
+			}
+			if !a.tokenStillThere(w, r, tok.ID) {
+				return
+			}
 		}
 		a.m.Touch(s.ID)
 		a.m.NoteFor(r.Context(), s.ID, tok.Name, "Waited "+strconv.FormatFloat(d.Seconds(), 'f', -1, 64)+" s")
@@ -291,6 +303,28 @@ func (a *API) doneWith(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if a.afterInput != nil {
+		a.afterInput()
+	}
+	tok, _ := auth.TokenFromContext(r.Context())
+	if err := a.checkToken(r.Context(), tok.ID); err != nil {
+		if errors.Is(err, sessions.ErrRevoked) {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		// The action already ran: never return the screen when we can't
+		// verify the token (or the caller went away), and answer 204
+		// with an error header rather than 500 or an unwritten status so
+		// the receipt records ok, an in-process MCP call doesn't see a
+		// silent 200, and a live caller doesn't retry.
+		msg := "checking the token failed"
+		if cerr := r.Context().Err(); cerr != nil {
+			msg = cerr.Error()
+		}
+		w.Header().Set("X-Screenshot-Error", msg)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	target := "/screenshot"
 	if c.Width > 0 {
 		target += "?width=" + strconv.Itoa(c.Width)
@@ -335,6 +369,10 @@ func (a *API) zoom(w http.ResponseWriter, r *http.Request, c computerRequest) {
 	if !ok {
 		return
 	}
+	tok, _ := auth.TokenFromContext(r.Context())
+	if !a.tokenStillThere(w, r, tok.ID) {
+		return
+	}
 	a.m.Touch(s.ID)
 	resp, err := a.control(r.Context(), s.Profile, http.MethodGet, "/screenshot", nil)
 	if err != nil {
@@ -370,7 +408,6 @@ func (a *API) zoom(w http.ResponseWriter, r *http.Request, c computerRequest) {
 		a.internal(w, "encoding a screenshot", err)
 		return
 	}
-	tok, _ := auth.TokenFromContext(r.Context())
 	a.m.NoteFor(r.Context(), s.ID, tok.Name, "Zoomed into a region")
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Screen-Width", strconv.Itoa(screen.Dx()))

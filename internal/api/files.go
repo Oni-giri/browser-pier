@@ -10,6 +10,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
 // maxUpload is the largest file one upload may carry.
@@ -125,8 +126,13 @@ func (a *API) uploadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "give the file a name: a multipart filename, or ?name=")
 		return
 	}
-	a.m.Touch(s.ID)
-	f, path, err := a.files.Upload(s.Profile, name, body, maxUpload)
+	tok, _ := auth.TokenFromContext(r.Context())
+	if !a.tokenStillThere(w, r, tok.ID) {
+		return
+	}
+	f, path, err := a.files.UploadChecked(s.Profile, name, body, maxUpload, func() error {
+		return a.checkToken(r.Context(), tok.ID)
+	})
 	switch {
 	case errors.Is(err, files.ErrBadName):
 		writeError(w, http.StatusBadRequest, "name: use a plain file name, without folders, not starting with a dot")
@@ -137,7 +143,16 @@ func (a *API) uploadFile(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, files.ErrOverCap):
 		writeError(w, http.StatusInsufficientStorage, err.Error())
 		return
+	case errors.Is(err, sessions.ErrRevoked):
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
 	case err != nil:
+		if r.Context().Err() != nil {
+			// Answer all the same: MCP calls this in-process, where no
+			// status leaves 200.
+			writeError(w, http.StatusConflict, "the caller went away before the upload finished")
+			return
+		}
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			writeError(w, http.StatusRequestEntityTooLarge, "the file is over 100 MiB")
@@ -146,7 +161,7 @@ func (a *API) uploadFile(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "uploading a file", err)
 		return
 	}
-	tok, _ := auth.TokenFromContext(r.Context())
+	a.m.Touch(s.ID)
 	a.m.NoteFor(r.Context(), s.ID, tok.Name, "Uploaded "+f.Name)
 	a.log.Info("file uploaded", "profile", s.Profile, "file", f.Name, "bytes", f.Size, "token", tok.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{"name": f.Name, "size": f.Size, "path": path,

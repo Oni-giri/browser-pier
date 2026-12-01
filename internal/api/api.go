@@ -42,9 +42,11 @@ type API struct {
 	public   string // BROWSERPIER_PUBLIC_URL, if set
 	tools    *pagetools.Tools
 	tree     *visualtree.Tools // Visual mode's element tree (PROJ-150)
-	// afterLocate, if set, runs between a click by ref's lookup and its
-	// dispatch (tests).
+	// afterLocate, afterWait and afterInput, if set, run at the
+	// boundaries where a second token check happens (tests).
 	afterLocate func()
+	afterWait   func()
+	afterInput  func()
 	choosers    choosersSeen // file choosers the activity log has noted
 }
 
@@ -69,6 +71,12 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 // PROJ-212). A token gone is sessions.ErrRevoked; a lookup that fails
 // refuses the call too.
 func (a *API) checkToken(ctx context.Context, tokenID string) error {
+	if a.web == nil {
+		return nil
+	}
+	if tokenID == "" {
+		return sessions.ErrRevoked
+	}
 	_, err := a.web.Tokens().Get(ctx, tokenID)
 	switch {
 	case err == nil:

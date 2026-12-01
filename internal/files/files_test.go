@@ -348,3 +348,28 @@ func TestListUploads(t *testing.T) {
 		t.Fatalf("a profile with no files: %+v, %v", got, err)
 	}
 }
+
+func TestUploadCheckedRefusalLeavesNothing(t *testing.T) {
+	s, dir := setup(t, 10)
+	write(t, filepath.Join(dir, Uploads, "keep.txt"), "123456", time.Hour)
+	refused := errors.New("revoked")
+	_, _, err := s.UploadChecked("google", "blocked.txt", strings.NewReader("123456"), 100, func() error {
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("UploadChecked = %v, want %v", err, refused)
+	}
+	// Existing file wasn't evicted, blocked file wasn't published, and
+	// no temporary .upload-* file remains.
+	entries, err := os.ReadDir(filepath.Join(dir, Uploads))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keep.txt" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("uploads after refused UploadChecked = %v, want [keep.txt]", names)
+	}
+}
