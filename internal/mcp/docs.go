@@ -20,7 +20,7 @@ const (
 
 func (s *Server) addDocsTool(srv *sdk.Server) {
 	sdk.AddTool(srv, &sdk.Tool{Name: "read_docs", Description: "Read BrowserPier's own docs, for the version this server runs: " +
-		"how a tool, endpoint or setting works, what an error means, what to do next. " +
+		"how a tool or endpoint works, what an error means, what to do next. " +
 		"With no argument, the list of pages; with page, that page as Markdown; with query, the sections that match it, best first."}, s.readDocs)
 }
 
