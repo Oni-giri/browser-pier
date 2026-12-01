@@ -113,6 +113,9 @@ type fakeBrowser struct {
 	// intercept, if set, answers any method on a tab before the fake does
 	// (an injected refusal, say), when it says it handled it.
 	intercept func(tab *ftab, m cdptest.Message) (res any, handled bool, err error)
+	// browserIntercept, if set, answers browser-level methods (SessionID == "")
+	// before the fake does, when it says it handled it.
+	browserIntercept func(m cdptest.Message) (res any, handled bool, err error)
 	// call answers methods the fake doesn't know (phase 2's DOM and Input).
 	call func(tab *ftab, m cdptest.Message) (res any, handled bool, err error)
 	// maxNodes makes the DOM snapshot claim this many nodes, if set.
@@ -208,6 +211,11 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 	}
 	if fb.intercept != nil && tb != nil {
 		if res, ok, err := fb.intercept(tb, m); ok {
+			return res, err
+		}
+	}
+	if fb.browserIntercept != nil && tb == nil {
+		if res, ok, err := fb.browserIntercept(m); ok {
 			return res, err
 		}
 	}

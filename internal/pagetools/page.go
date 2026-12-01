@@ -182,7 +182,7 @@ const (
 	// for any real label or name (its verdict is cached per set of
 	// attribute strings, so this is paid once per distinct set).
 	maxAttr = 8 << 10
-	// maxURL is how much of an iframe's src is parsed.
+	// maxURL is how much of a frame's URL is parsed.
 	maxURL = 2048
 	// maxName is how much of an AX name a control or group keeps.
 	maxName = 1024
@@ -625,6 +625,7 @@ func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 	p.items, p.groups, p.textCut, err = join(ctx, nodes, d, view)
 	if err == nil {
 		c.resolveFrameOrigins(ctx, p.items)
+		err = ctx.Err()
 	}
 	return p, err
 }
@@ -642,14 +643,22 @@ const maxDescribeFrames = 32
 func (c *call) resolveFrameOrigins(ctx context.Context, items []item) {
 	var unresolved []int
 	for i := range items {
-		if items[i].iframe && items[i].name == "" {
+		if items[i].iframe && items[i].name == "" && items[i].backend != 0 {
 			unresolved = append(unresolved, i)
 		}
 	}
 	if len(unresolved) == 0 {
 		return
 	}
+	// Resolve modal, viewport and main frames before off-screen siblings
+	// so off-screen iframes can't exhaust maxDescribeFrames ahead of them.
+	slices.SortStableFunc(unresolved, func(a, b int) int {
+		return items[a].tier - items[b].tier
+	})
 	targets := c.iframeTargets(ctx)
+	if targets == nil {
+		return
+	}
 	described := 0
 	for _, idx := range unresolved {
 		if ctx.Err() != nil || described >= maxDescribeFrames {
@@ -664,8 +673,15 @@ func (c *call) resolveFrameOrigins(ctx context.Context, items []item) {
 				} `json:"contentDocument"`
 			} `json:"node"`
 		}
-		if c.renderer(ctx, c.t.quick, "DOM.describeNode", map[string]any{"backendNodeId": items[idx].backend}, &d) != nil {
-			continue
+		if err := c.renderer(ctx, c.t.quick, "DOM.describeNode", map[string]any{"backendNodeId": items[idx].backend}, &d); err != nil {
+			var ce *cdp.Error
+			if errors.As(err, &ce) {
+				// One iframe node may have disappeared mid-read; try the rest.
+				continue
+			}
+			// A timeout, unresponsive renderer, transport failure or cancelled
+			// context applies to the whole page: stop rather than repeat it.
+			return
 		}
 		raw := ""
 		if cd := d.Node.ContentDocument; cd != nil {
@@ -1054,7 +1070,7 @@ func control(n *axNode, role string, d *dom, ni int, tier int) item {
 // snapshot, or "" when its document isn't in d.sub (out of process or
 // unknown). Never falls back to the page-controlled src attribute (#197).
 func docFrameOrigin(d *dom, ni int) string {
-	if di, ok := d.sub[ni]; ok && di < len(d.s.Documents) {
+	if di, ok := d.sub[ni]; ok && di > 0 && di < len(d.s.Documents) {
 		return frameAddress(d.str(d.s.Documents[di].DocumentURL))
 	}
 	return ""
@@ -1063,7 +1079,7 @@ func docFrameOrigin(d *dom, ni int) string {
 // frameOrigin is an iframe's origin for page_content: its document's, else its src's.
 func frameOrigin(d *dom, ni int) string {
 	raw := ""
-	if di, ok := d.sub[ni]; ok && di < len(d.s.Documents) {
+	if di, ok := d.sub[ni]; ok && di > 0 && di < len(d.s.Documents) {
 		raw = d.str(d.s.Documents[di].DocumentURL)
 	}
 	if raw == "" {

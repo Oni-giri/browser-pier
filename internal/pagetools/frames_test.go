@@ -5,6 +5,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Oni-giri/browser-pier/internal/cdp/cdptest"
 )
 
 // consentPage is a news page under a consent banner: an iframe from
@@ -182,6 +185,7 @@ func TestSnapshotNamesAFrameByItsDocument(t *testing.T) {
 		{name: "relative src, document unknown", src: "/embed?session=abc", want: "iframe unknown origin (not read)\n", notWant: "session=abc"},
 		{name: "spoofed src, document unknown", src: "https://accounts.google.com/signin", want: "iframe unknown origin (not read)\n", notWant: "google"},
 		{name: "about:blank", src: "/embed?session=abc", docURL: "about:blank", want: "iframe about:blank (not read)\n", notWant: "session=abc"},
+		{name: "about:srcdoc", src: "/embed?session=abc", docURL: "about:srcdoc", want: "iframe about:srcdoc (not read)\n", notWant: "session=abc"},
 		{name: "a data: document", docURL: "data:text/html,<p>secret</p>", want: "iframe data: (not read)\n", notWant: "secret"},
 	}
 	for _, tc := range cases {
@@ -205,22 +209,55 @@ func TestSnapshotNamesAFrameByItsDocument(t *testing.T) {
 		})
 	}
 
-	t.Run("one Target.getTargets and capped DOM.describeNode for many iframes", func(t *testing.T) {
+	t.Run("find matches real OOPIF origin and ignores spoofed src", func(t *testing.T) {
+		f := newFixture(t)
+		p := newConsentPage(f.fb)
+		p.frame.attrs = nil
+		p.frame.attr("src", "https://accounts.google.com/signin?x=1")
+		p.frame.remoteURL = "https://evil.example/landing?y=2"
+		f.fb.addTab("https://news.example/", p.doc, true)
+
+		got, err := f.tools.Find(context.Background(), f.sess, f.who, FindIn{Text: "evil.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(got, "iframe https://evil.example\n") {
+			t.Errorf("find missed real OOPIF origin:\n%s", got)
+		}
+		if strings.Contains(got, "google") {
+			t.Errorf("find leaked spoofed src:\n%s", got)
+		}
+
+		noMatch, err := f.tools.Find(context.Background(), f.sess, f.who, FindIn{Text: "google"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(noMatch, "No match") {
+			t.Errorf("find matched spoofed src:\n%s", noMatch)
+		}
+		checkSent(t, f.fb)
+	})
+
+	t.Run("one Target.getTargets, tier priority and capped DOM.describeNode for many iframes", func(t *testing.T) {
 		f := newFixture(t)
 		var frames []*fnode
+		// Put more than maxDescribeFrames off-screen iframes ahead of a visible one.
 		for i := range maxDescribeFrames + 8 {
-			fr := el("iframe", "Iframe", "", box(0, float64(i*10), 100, 10)).attr("src", "https://spoof.example/")
-			fr.remoteURL = "https://real.example/embed"
+			fr := el("iframe", "Iframe", "", box(0, float64(2000+i*20), 100, 10)).attr("src", "https://spoof.example/")
+			fr.remoteURL = "https://offscreen.example/embed"
 			frames = append(frames, fr)
 		}
+		visible := el("iframe", "Iframe", "", box(20, 40, 300, 200)).attr("src", "https://spoof.example/")
+		visible.remoteURL = "https://consent.example/dialog"
+		frames = append(frames, visible)
 		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Many", box(0, 0, 1280, 800), frames...), true)
 		before := len(f.fb.Received())
 		snap := f.mustSnapshot(nil)
 		if strings.Contains(snap, "spoof.example") {
 			t.Fatalf("spoofed src leaked:\n%s", snap)
 		}
-		if !strings.Contains(snap, "iframe https://real.example (not read)") {
-			t.Fatalf("resolved origin missing:\n%s", snap)
+		if !strings.Contains(snap, "iframe https://consent.example (not read)") {
+			t.Fatalf("visible iframe was not prioritized ahead of off-screen iframes:\n%s", snap)
 		}
 		targets, describes := 0, 0
 		for _, m := range f.fb.Received()[before:] {
@@ -239,5 +276,83 @@ func TestSnapshotNamesAFrameByItsDocument(t *testing.T) {
 			t.Errorf("DOM.describeNode called %d times, want cap %d", describes, maxDescribeFrames)
 		}
 		checkSent(t, f.fb)
+	})
+
+	t.Run("a single disappearing iframe continues, a renderer timeout aborts", func(t *testing.T) {
+		f := newFixture(t)
+		f.tools.quick = 40 * time.Millisecond
+		fr1 := el("iframe", "Iframe", "", box(0, 0, 100, 50)).attr("src", "https://spoof1.example/")
+		fr1.remoteURL = "https://first.example/"
+		fr2 := el("iframe", "Iframe", "", box(0, 60, 100, 50)).attr("src", "https://spoof2.example/")
+		fr2.remoteURL = "https://second.example/"
+		fr3 := el("iframe", "Iframe", "", box(0, 120, 100, 50)).attr("src", "https://spoof3.example/")
+		fr3.remoteURL = "https://third.example/"
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "Errors", box(0, 0, 1280, 800), fr1, fr2, fr3), true)
+
+		// First frame disappears (CDP error) -> continue to second.
+		// Second frame stalls the renderer (non-CDP timeout) -> abort without calling third.
+		describes := 0
+		f.fb.intercept = func(_ *ftab, m cdptest.Message) (any, bool, error) {
+			if m.Method != "DOM.describeNode" {
+				return nil, false, nil
+			}
+			describes++
+			switch describes {
+			case 1:
+				return nil, true, cdptest.Error{Message: "Could not find node with given id"}
+			case 2:
+				return nil, true, cdptest.NoReply
+			}
+			return nil, false, nil
+		}
+		snap := f.mustSnapshot(nil)
+		if describes != 2 {
+			t.Errorf("DOM.describeNode called %d times, want 2 (continue on CDP error, abort on timeout)", describes)
+		}
+		if strings.Contains(snap, "spoof") {
+			t.Errorf("spoofed src leaked on error:\n%s", snap)
+		}
+		if !strings.Contains(snap, "iframe unknown origin (not read)") {
+			t.Errorf("unresolved frames should render as unknown origin:\n%s", snap)
+		}
+	})
+
+	t.Run("Target.getTargets failure skips DOM.describeNode", func(t *testing.T) {
+		f := newFixture(t)
+		fr1 := el("iframe", "Iframe", "", box(0, 0, 100, 50)).attr("src", "https://spoof.example/")
+		fr1.remoteURL = "https://real.example/"
+		fr2 := el("iframe", "Iframe", "", box(0, 60, 100, 50)).attr("src", "https://spoof.example/")
+		fr2.remoteURL = "https://real2.example/"
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "NoTargets", box(0, 0, 1280, 800), fr1, fr2), true)
+
+		targetCalls := 0
+		f.fb.browserIntercept = func(m cdptest.Message) (any, bool, error) {
+			if m.Method != "Target.getTargets" {
+				return nil, false, nil
+			}
+			targetCalls++
+			// First call finds the active tab; fail the second call in resolveFrameOrigins.
+			if targetCalls == 2 {
+				return nil, true, cdptest.Error{Message: "targets unavailable"}
+			}
+			return nil, false, nil
+		}
+		before := len(f.fb.Received())
+		snap := f.mustSnapshot(nil)
+		describes := 0
+		for _, m := range f.fb.Received()[before:] {
+			if m.Method == "DOM.describeNode" {
+				describes++
+			}
+		}
+		if describes != 0 {
+			t.Errorf("DOM.describeNode called %d times after Target.getTargets failed, want 0", describes)
+		}
+		if strings.Contains(snap, "spoof.example") {
+			t.Errorf("spoofed src leaked:\n%s", snap)
+		}
+		if !strings.Contains(snap, "iframe unknown origin (not read)") {
+			t.Errorf("unresolved frames should render as unknown origin:\n%s", snap)
+		}
 	})
 }
