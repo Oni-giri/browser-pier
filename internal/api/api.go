@@ -395,6 +395,10 @@ type startJSON struct {
 	// this session, a running one included; true or nothing leaves it as
 	// it is. It can't turn blocking on.
 	BlockAds *bool `json:"block_ads"`
+	// Fresh true starts with no restored tabs from the last run, keeping
+	// cookies and logins. If the browser is already running, the request
+	// attaches to it as usual without closing its open tabs.
+	Fresh bool `json:"fresh"`
 }
 
 func (a *API) startSession(w http.ResponseWriter, r *http.Request) {
@@ -415,7 +419,7 @@ func (a *API) startSession(w http.ResponseWriter, r *http.Request) {
 	}
 	allowAds := in.BlockAds != nil && !*in.BlockAds
 	before, wasLive := a.m.Live(in.Profile)
-	s, attached, err := a.m.StartWith(r.Context(), in.Profile, sessions.StartOptions{Mode: profiles.Mode(in.Mode), AllowAds: allowAds, By: tok.Name})
+	s, attached, err := a.m.StartWith(r.Context(), in.Profile, sessions.StartOptions{Mode: profiles.Mode(in.Mode), AllowAds: allowAds, Fresh: in.Fresh, By: tok.Name})
 	switch {
 	case errors.Is(err, profiles.ErrNotFound):
 		writeError(w, http.StatusNotFound, "no profile named "+strconv.Quote(in.Profile))
@@ -448,11 +452,14 @@ func (a *API) startSession(w http.ResponseWriter, r *http.Request) {
 		a.m.NoteFor(r.Context(), s.ID, tok.Name, "Attached")
 	} else {
 		what := "Started the browser"
+		if in.Fresh {
+			what += " clean"
+		}
 		if allowAds {
 			what += ", without ad and tracker blocking"
 		}
 		a.m.NoteFor(r.Context(), s.ID, tok.Name, what)
-		a.log.Info("session started", "session", s.ID, "profile", s.Profile, "mode", s.Mode, "block_ads", s.BlockAds, "token", tok.Name)
+		a.log.Info("session started", "session", s.ID, "profile", s.Profile, "mode", s.Mode, "block_ads", s.BlockAds, "fresh", in.Fresh, "token", tok.Name)
 	}
 	writeJSON(w, status, a.sessionOut(r, s, attached))
 }
