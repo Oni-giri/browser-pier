@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -272,5 +273,85 @@ func TestRelayStopsOnSessionEndWithoutHandler(t *testing.T) {
 	time.Sleep(1200 * time.Millisecond)
 	if v1.gotTag(0xBB) {
 		t.Fatal("viewer 1 received frames from session 2")
+	}
+}
+
+// TestRelayCloseClosesActiveViewers (#269): closing the relay disconnects
+// active viewers so their PeerConnections and cleanup goroutines end.
+func TestRelayCloseClosesActiveViewers(t *testing.T) {
+	var tag atomic.Uint32
+	tag.Store(0xAA)
+	r := newOfferRig(t, func(mux *http.ServeMux) {
+		mux.HandleFunc("GET /stream", taggedStream(&tag))
+	}, slog.New(slog.DiscardHandler))
+
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, r.m.LiveStream, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srvViewer *Viewer
+	tp := connectTestPeer(t, func(sdp string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		v, ans, err := relay.Connect(ctx, r.s.ID, sdp, Input{})
+		srvViewer = v
+		return ans, err
+	})
+	select {
+	case <-tp.opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("data channel never opened")
+	}
+	if err := relay.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-srvViewer.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Relay.Close did not close active viewer")
+	}
+}
+
+// TestOfferReturnsConflictWhenSessionEndsDuringConnect (#269): if a
+// session ends while Handler.Offer is connecting the viewer, Offer
+// refuses with 409 Conflict instead of answering 200 for a dead session.
+func TestOfferReturnsConflictWhenSessionEndsDuringConnect(t *testing.T) {
+	r := newOfferRig(t, nil, slog.New(slog.DiscardHandler))
+	deadRelay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, func(context.Context, string) (io.ReadCloser, error) {
+		return nil, sessions.ErrNotRunning
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = deadRelay.Close() }()
+	h := NewHandler(deadRelay, r.m, nil, slog.New(slog.DiscardHandler))
+
+	pc, err := pion.NewPeerConnection(pion.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	if _, err := pc.AddTransceiverFromKind(pion.RTPCodecTypeVideo, pion.RTPTransceiverInit{Direction: pion.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.CreateDataChannel(InputLabel, nil); err != nil {
+		t.Fatal(err)
+	}
+	off, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := pion.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(off); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	body, _ := json.Marshal(map[string]string{"sdp": pc.LocalDescription().SDP})
+	rec := offer(h, OfferOptions{Holder: sessions.AdminHolder}, string(body))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("offer for ending session: %d %s, want 409", rec.Code, rec.Body)
+	}
+	if s, _ := r.m.Live("google"); s.Viewers != 0 {
+		t.Fatalf("failed offer leaked watcher: %+v", s)
 	}
 }

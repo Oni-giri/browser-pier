@@ -133,6 +133,7 @@
   }
 
   async function poll() {
+    if (stopped) return;
     try {
       const r = await fetch(statusURL, { cache: "no-store" });
       if (r.redirected || r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }

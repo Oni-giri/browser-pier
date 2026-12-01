@@ -177,7 +177,7 @@ func (s *Service) sessionEnded(sessionID string) {
 		}
 		_ = rows.Close()
 		for _, h := range open {
-			_, _, _ = s.startEnd(h, endAs{status: Cancelled, note: "the browser stopped", how: endAny})
+			_, _, _ = s.startEnd(h, endAs{status: Cancelled, note: "the browser stopped", how: endAny, stopped: true})
 		}
 	}()
 }
@@ -519,7 +519,7 @@ func (s *Service) checkLive(ctx context.Context, h Handoff) (Handoff, error) {
 	case !s.now().Before(h.ExpiresAt):
 		as = endAs{status: Expired, how: endAny, tell: notify.HandoffExpired}
 	case !s.browserLive(ctx, h):
-		as = endAs{status: Cancelled, note: "the browser stopped", how: endAny}
+		as = endAs{status: Cancelled, note: "the browser stopped", how: endAny, stopped: true}
 	case !s.isEnding(h.ID) && !s.m.WaitsForHelp(h.SessionID, h.helpEpoch):
 		as = endAs{status: Cancelled, note: "the browser stopped waiting for help", how: endAny}
 	default:
@@ -711,7 +711,7 @@ func (s *Service) endSaying(ctx context.Context, h Handoff, status Status, note 
 // waits for that, no longer than ctx: if ctx ends first it returns
 // ErrHandingBack, and the end goes on without it.
 func (s *Service) endWith(ctx context.Context, h Handoff, status Status, note string, how endHow, logLine string, tell notify.Kind) (Handoff, error) {
-	e, cur, err := s.startEnd(h, endAs{status, note, how, logLine, tell})
+	e, cur, err := s.startEnd(h, endAs{status: status, note: note, how: how, logLine: logLine, tell: tell})
 	if e == nil || err != nil {
 		return cur, err
 	}
@@ -729,13 +729,15 @@ var ErrHandingBack = sessions.ErrHandingBack
 
 // endAs is how an end ends a handoff: its final status and note, the
 // condition it ends it on, what the agent log says ("" for the status's
-// own) and the webhook's event ("" for none).
+// own), the webhook's event ("" for none), and whether the end is due to
+// the browser stopping (so open viewers are told the browser stopped).
 type endAs struct {
 	status  Status
 	note    string
 	how     endHow
 	logLine string
 	tell    notify.Kind
+	stopped bool
 }
 
 // ending is a handoff's end under way: done closes once it is over, with
@@ -806,7 +808,7 @@ func (s *Service) isEnding(id string) bool {
 // handoff's help and is handed back, then the status turns final.
 func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
 	// The link is dead: so are the live views it opened.
-	s.closeViewers(h.ID)
+	s.closeViewers(h.ID, as.stopped)
 	// One step: the browser stops waiting for this handoff's help, so no
 	// live view of it can take control any more (TakeControlTurnByLink),
 	// and the control of the person helping, if any, begins to end. A
@@ -937,7 +939,7 @@ var finishedNotes = map[Status]string{
 }
 
 func (s *Service) wake(id string) {
-	s.closeViewers(id)
+	s.closeViewers(id, false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ch := range s.waiters[id] {
@@ -948,16 +950,24 @@ func (s *Service) wake(id string) {
 
 // closeViewers ends what a handoff that has ended still has going: the
 // link is dead, so are the live views it opened, and its address watch.
-func (s *Service) closeViewers(id string) {
+// When stopped is true, viewers are told the browser stopped (Stop) so
+// this converges with Relay.End instead of racing to cut off the notice.
+func (s *Service) closeViewers(id string, stopped bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, v := range s.viewers[id] {
-		v.Close()
-	}
+	vs := slices.Clone(s.viewers[id])
 	delete(s.viewers, id)
 	delete(s.checking, id)
-	if w := s.watching[id]; w != nil {
+	w := s.watching[id]
+	s.mu.Unlock()
+	if w != nil {
 		w.cancel()
+	}
+	for _, v := range vs {
+		if stopped {
+			go v.Stop()
+		} else {
+			v.Close()
+		}
 	}
 }
 

@@ -131,17 +131,25 @@ func (r *Relay) ICEServers(until time.Time, viewer string) []ICEServer {
 	return r.turn.Servers(until, viewer)
 }
 
-// Close stops listening and cancels every active stream pump.
+// Close stops listening, cancels every active stream pump and closes
+// active viewers.
 func (r *Relay) Close() error {
 	r.mu.Lock()
 	streams := make([]*stream, 0, len(r.streams))
+	var viewers []*Viewer
 	for id, st := range r.streams {
 		streams = append(streams, st)
+		for v := range st.viewers {
+			viewers = append(viewers, v)
+		}
 		delete(r.streams, id)
 	}
 	r.mu.Unlock()
 	for _, st := range streams {
 		st.cancel()
+	}
+	for _, v := range viewers {
+		v.Close()
 	}
 	var errs []error
 	for _, c := range r.closers {
@@ -193,9 +201,9 @@ func (v *Viewer) Close() {
 	}
 }
 
-// stop tells the viewer the browser stopped (if its input channel is
-// open) and hangs up.
-func (v *Viewer) stop() {
+// Stop tells the viewer the browser stopped (if its input channel is
+// open) and hangs up. Safe to call more than once.
+func (v *Viewer) Stop() {
 	v.stopOnce.Do(func() {
 		v.stopped.Store(true)
 		v.dcMu.Lock()
@@ -244,6 +252,9 @@ func (r *Relay) Connect(ctx context.Context, session string, offer string, in In
 	fail := func(err error) (*Viewer, string, error) {
 		_ = pc.Close()
 		gone()
+		if v.stopped.Load() {
+			return nil, "", sessions.ErrNotRunning
+		}
 		return nil, "", err
 	}
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
@@ -353,11 +364,12 @@ func (r *Relay) endStream(session string, st *stream) {
 	st.cancel()
 	viewers := make([]*Viewer, 0, len(st.viewers))
 	for v := range st.viewers {
+		v.stopped.Store(true)
 		viewers = append(viewers, v)
 	}
 	r.mu.Unlock()
 	for _, v := range viewers {
-		go v.stop()
+		go v.Stop()
 	}
 }
 
@@ -438,9 +450,12 @@ func (r *Relay) pumpOnce(ctx context.Context, session string, track *webrtc.Trac
 func socketStream(socket func(string) string) StreamOpener {
 	return func(ctx context.Context, id string) (io.ReadCloser, error) {
 		sock := socket(id)
-		c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-		}}}
+		c := &http.Client{Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+			},
+		}}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://control/stream", nil)
 		if err != nil {
 			return nil, err

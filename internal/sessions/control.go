@@ -961,12 +961,21 @@ func (m *Manager) LiveStream(ctx context.Context, id string) (io.ReadCloser, err
 		}
 		return nil, fmt.Errorf("stream: %d", resp.StatusCode)
 	}
-	return &liveStreamBody{ReadCloser: resp.Body, release: release}, nil
+	return &liveStreamBody{ReadCloser: resp.Body, opCtx: opCtx, release: release}, nil
 }
 
 type liveStreamBody struct {
 	io.ReadCloser
+	opCtx   context.Context
 	release func()
+}
+
+func (b *liveStreamBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.opCtx.Err() != nil {
+		return n, ErrNotRunning
+	}
+	return n, err
 }
 
 func (b *liveStreamBody) Close() error {

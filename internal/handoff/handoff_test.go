@@ -1951,7 +1951,26 @@ func TestHandoffClosesAndReceivesNoNextSessionVideoWhenBrowserStops(t *testing.T
 		t.Fatal("handoff viewer received frames from session 2")
 	}
 
-	// Reloading or re-offering on the dead handoff link is refused.
+	// Reloading, re-offering, or polling status on the dead handoff link
+	// never leaks the restarted session's state or control.
+	if err := f.m.TakeControl(s2.ID, sessions.AdminHolder); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(phone, "GET", "/h/"+token+"/status", nil, nil); r.code != http.StatusOK {
+		t.Fatalf("GET cancelled handoff status: %d %s", r.code, r.body)
+	} else {
+		var st struct {
+			Handoff      Status `json:"handoff"`
+			State        string `json:"state"`
+			HumanControl bool   `json:"human_control"`
+		}
+		if err := json.Unmarshal([]byte(r.body), &st); err != nil {
+			t.Fatalf("decode status: %v (%s)", err, r.body)
+		}
+		if st.Handoff != Cancelled || st.State != string(sessions.Stopped) || st.HumanControl {
+			t.Fatalf("cancelled handoff status leaked session 2: %+v", st)
+		}
+	}
 	if r := f.do(phone, "GET", "/h/"+token, nil, nil); r.code != http.StatusGone {
 		t.Fatalf("GET cancelled handoff: %d", r.code)
 	}
