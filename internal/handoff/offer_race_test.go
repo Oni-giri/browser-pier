@@ -2,12 +2,15 @@ package handoff
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	pion "github.com/pion/webrtc/v4"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
@@ -139,5 +142,93 @@ func TestCancelledHandoffOfferReleasesBeforeReplacement(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("replacement offer timed out")
+	}
+}
+
+func TestSecondHandoffTabSendsReplacedToFirstTab(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	_, token := f.open("")
+	phone := browser()
+	if p := f.do(phone, http.MethodGet, "/h/"+token, nil, nil); p.code != http.StatusSeeOther {
+		t.Fatalf("unlock link: %d %s", p.code, p.body)
+	}
+
+	pc1, err := pion.NewPeerConnection(pion.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc1.Close() })
+	if _, err := pc1.AddTransceiverFromKind(pion.RTPCodecTypeVideo, pion.RTPTransceiverInit{Direction: pion.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	dc1, err := pc1.CreateDataChannel("input", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan struct{})
+	replaced := make(chan struct{})
+	var openOnce, replaceOnce sync.Once
+	dc1.OnOpen(func() { openOnce.Do(func() { close(opened) }) })
+	dc1.OnMessage(func(msg pion.DataChannelMessage) {
+		var m struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(msg.Data, &m) == nil && m.Type == "replaced" {
+			replaceOnce.Do(func() { close(replaced) })
+		}
+	})
+	off1, err := pc1.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := pion.GatheringCompletePromise(pc1)
+	if err := pc1.SetLocalDescription(off1); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	postOffer := func(body string) reply {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, f.srv.URL+"/h/"+token+"/offer", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := phone.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return reply{code: resp.StatusCode, body: string(b)}
+	}
+	reqBody1, _ := json.Marshal(map[string]string{"sdp": pc1.LocalDescription().SDP})
+	r1 := postOffer(string(reqBody1))
+	if r1.code != http.StatusOK {
+		t.Fatalf("tab 1 offer: %d %s", r1.code, r1.body)
+	}
+	var ans1 struct {
+		SDP string `json:"sdp"`
+	}
+	if err := json.Unmarshal([]byte(r1.body), &ans1); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc1.SetRemoteDescription(pion.SessionDescription{Type: pion.SDPTypeAnswer, SDP: ans1.SDP}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("tab 1 data channel never opened")
+	}
+
+	// Tab 2 opens the same handoff link with the same holder cookie.
+	r2 := postOffer(pionOffer(t))
+	if r2.code != http.StatusOK || !strings.Contains(r2.body, `"control":true`) {
+		t.Fatalf("tab 2 offer: %d %s, want 200 with control:true", r2.code, r2.body)
+	}
+	select {
+	case <-replaced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tab 1 did not receive replaced message when tab 2 took over")
 	}
 }

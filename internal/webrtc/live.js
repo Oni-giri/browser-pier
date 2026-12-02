@@ -52,6 +52,8 @@
   let keyboard = false; // keys go to the browser (released with Esc)
   let full = false; // the viewer fills the screen
   let stopped = false; // this session ended; a new session needs a fresh offer
+  let replaced = false; // another tab took over this live view
+  let everConnected = false; // true once the peer connection reached "connected"
   let status = {};
   let zoom = 1, panX = 0, panY = 0;
 
@@ -133,14 +135,14 @@
   }
 
   async function poll() {
-    if (stopped) return;
+    if (stopped || replaced) return;
     try {
       const r = await fetch(statusURL, { cache: "no-store" });
       if (r.redirected || r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
       status = await r.json();
       if (typeof status.record === "boolean") records = status.record;
     } catch (_) { /* keep the last status */ }
-    if (control && !status.human_control) { control = false; keyboard = false; closeChooser(); }
+    if (control && !status.human_control) { control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser(); }
     render();
   }
 
@@ -159,12 +161,12 @@
     pc.addTransceiver("video", { direction: "recvonly" });
     dc = pc.createDataChannel("input", { ordered: true });
     dc.onopen = render;
-    dc.onclose = () => { control = false; render(); };
+    dc.onclose = () => { control = false; keyboard = false; held.clear(); heldButtons.clear(); render(); };
     dc.onmessage = (e) => {
       const m = JSON.parse(e.data);
       if (m.type === "stopped") {
         stopped = true;
-        control = false; keyboard = false; closeChooser();
+        control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser();
         status = { state: "stopped" };
         video.srcObject = null;
         render();
@@ -173,8 +175,16 @@
         if (root.dataset.offer && !("handingBack" in document.body.dataset)) location.reload();
         return;
       }
+      if (m.type === "replaced") {
+        replaced = true;
+        control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser();
+        video.srcObject = null;
+        failed("Opened in another tab");
+        return;
+      }
       if (m.type === "control") {
         control = m.on; keyboard = control && !touch;
+        if (!control) { held.clear(); heldButtons.clear(); }
         status.human_control = m.on; // until the next poll says otherwise
         if (keyboard) video.focus();
         render(); poll(); pollChooser();
@@ -184,13 +194,21 @@
     };
     pc.ontrack = (e) => { video.srcObject = e.streams[0] || new MediaStream([e.track]); };
     pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "connected") {
+        everConnected = true;
+        return;
+      }
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-        if (stopped) return;
+        if (stopped || replaced) return;
+        if (!everConnected) {
+          failed("Couldn't connect to the live stream");
+          return;
+        }
         who.textContent = "Disconnected"; who.className = "pill";
         poll();
         if (!("handingBack" in document.body.dataset) && !status.ending) {
           setTimeout(() => {
-            if (!stopped && !("handingBack" in document.body.dataset) && !status.ending) location.reload();
+            if (!stopped && !replaced && !("handingBack" in document.body.dataset) && !status.ending) location.reload();
           }, 3000);
         }
       }
@@ -468,14 +486,20 @@
   });
 
   // Mouse.
+  const heldButtons = new Set();
   video.addEventListener("mousemove", (e) => { const p = toScreen(e.clientX, e.clientY); if (p) push({ t: "move", ...p }); });
   video.addEventListener("mousedown", (e) => {
     if (!control || touch) return;
     e.preventDefault(); keyboard = true; video.focus(); render();
     const p = toScreen(e.clientX, e.clientY); if (p) push({ t: "move", ...p });
-    push({ t: "down", b: e.button + 1 });
+    const b = e.button + 1;
+    heldButtons.add(b);
+    push({ t: "down", b });
   });
-  video.addEventListener("mouseup", (e) => { if (control && !touch) push({ t: "up", b: e.button + 1 }); });
+  addEventListener("mouseup", (e) => {
+    const b = e.button + 1;
+    if (heldButtons.delete(b) && control && !touch) push({ t: "up", b });
+  });
   video.addEventListener("contextmenu", (e) => { if (control) e.preventDefault(); });
   video.addEventListener("wheel", (e) => {
     if (!control) return;
@@ -500,7 +524,8 @@
     return null;
   }
   // lift sends what's queued, then lets go of every held key and button.
-  function lift() { flush(); send({ type: "lift" }); held.clear(); }
+  function lift() { flush(); send({ type: "lift" }); held.clear(); heldButtons.clear(); }
+  window.__bpLift = () => { if (control) { lift(); keyboard = false; } };
   // releaseKeys gives the keyboard back to this page.
   function releaseKeys() { lift(); keyboard = false; render(); }
   // While the file chooser's modal is up, keys are the modal's.

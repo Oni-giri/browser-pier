@@ -1037,7 +1037,7 @@ func (s *Service) replaceViewers(ctx context.Context, h Handoff) {
 	old := slices.Clone(s.viewers[h.ID])
 	s.mu.Unlock()
 	for _, v := range old {
-		v.Close()
+		v.Replace()
 	}
 	// A view stays listed until it has handed its control back (track),
 	// even one already gone (a page closed, then reloaded): waiting for
