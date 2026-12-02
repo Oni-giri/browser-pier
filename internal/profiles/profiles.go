@@ -31,6 +31,16 @@ const (
 	PolicySignIn HandoffPolicy = "signin" // the admin password
 )
 
+// ImportState tracks an offline cookie/localStorage import (#127).
+type ImportState string
+
+const (
+	ImportNone        ImportState = ""
+	ImportNew         ImportState = "importing_new"      // profile created by import; deleted if interrupted
+	ImportExisting    ImportState = "importing_existing" // existing profile being merged; flagged interrupted on restart
+	ImportInterrupted ImportState = "interrupted"        // shown on profile page until next import or dismissal
+)
+
 // Screen size limits, matching what the browser image accepts.
 const (
 	MinWidth, MinHeight = 640, 480
@@ -99,9 +109,12 @@ type Profile struct {
 	IconGlyph, IconColor string
 	// Location is where the browser appeared to be the last time it ran.
 	// BrowserPier records it; it can't be set.
-	Location  Location
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	Location Location
+	// ImportState records an offline cookie/localStorage import in progress
+	// or interrupted by an orchestrator restart (#127).
+	ImportState ImportState
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // Location is a browser's exit location as last seen.
@@ -223,7 +236,7 @@ func NewStore(db *sql.DB) *Store { return &Store{db: db, now: time.Now} }
 
 const columns = `name, default_mode, auto_stop_minutes, screen_width, screen_height, proxy, handoff_policy, created_at, updated_at,
 	tz_override, locale_override, geo_country, geo_time_zone, geo_ip, geo_checked_at, local_network,
-	site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token`
+	site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state`
 
 // Create adds a new profile. SiteInferred and StickyToken are kept as
 // given, for an imported profile; a profile without a token gets one.
@@ -293,6 +306,23 @@ func (s *Store) SetSiteInferred(ctx context.Context, name, site string) error {
 	return err
 }
 
+// SetImportState records or clears the profile's cookie import state (#127).
+func (s *Store) SetImportState(ctx context.Context, name string, state ImportState) error {
+	switch state {
+	case ImportNone, ImportNew, ImportExisting, ImportInterrupted:
+	default:
+		return fmt.Errorf("invalid import state %q", state)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET import_state = ? WHERE name = ?`, string(state), name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Get returns one profile.
 func (s *Store) Get(ctx context.Context, name string) (Profile, error) {
 	p, err := scan(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM profiles WHERE name = ?`, name))
@@ -339,7 +369,7 @@ func scan(row interface{ Scan(...any) error }) (Profile, error) {
 	var created, updated, checked int64
 	err := row.Scan(&p.Name, &p.DefaultMode, &autoStop, &p.Width, &p.Height, &p.Proxy, &p.HandoffPolicy, &created, &updated,
 		&p.TimeZone, &p.Locale, &p.Location.Country, &p.Location.TimeZone, &p.Location.IP, &checked, &p.LocalNetwork,
-		&p.Site, &p.SiteInferred, &p.IconGlyph, &p.IconColor, &p.BlockAds, &p.Record, &p.StickyToken)
+		&p.Site, &p.SiteInferred, &p.IconGlyph, &p.IconColor, &p.BlockAds, &p.Record, &p.StickyToken, &p.ImportState)
 	p.AutoStop = time.Duration(autoStop) * time.Minute
 	p.CreatedAt, p.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
 	if checked != 0 {

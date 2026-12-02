@@ -318,6 +318,119 @@ func TestAgentsUnaffectedByTwoStep(t *testing.T) {
 	}
 }
 
+func TestShutdownStopsImportBrowsers(t *testing.T) {
+	for _, stopAll := range []bool{false, true} {
+		name := "stopImports"
+		if stopAll {
+			name = "stopBrowsers"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			d, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+			dir, err := os.MkdirTemp("", "bp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			log := slog.New(slog.DiscardHandler)
+			mgr, err := sessions.NewManager(d, sessionstest.New(dir), sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(mgr.Close)
+
+			inImport := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				p := profiles.New("seeded")
+				done <- mgr.RunImport(ctx, p.Name, &p, func(ictx context.Context, _ string) error {
+					close(inImport)
+					<-ictx.Done()
+					return ictx.Err()
+				})
+			}()
+			<-inImport
+			if len(mgr.List()) != 0 || mgr.ImportingCount() != 1 {
+				t.Fatalf("List=%d, ImportingCount=%d; want 0, 1", len(mgr.List()), mgr.ImportingCount())
+			}
+			if stopAll {
+				stopBrowsers(mgr, log)
+			} else {
+				stopImports(mgr, log)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("expected canceled import error")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("import did not stop on shutdown")
+			}
+			if mgr.ImportingCount() != 0 {
+				t.Fatalf("ImportingCount = %d after shutdown, want 0", mgr.ImportingCount())
+			}
+		})
+	}
+}
+
+func TestNoAgentOrMCPRouteImportsCookies(t *testing.T) {
+	h, _, tokens := testServer(t)
+	ctx := context.Background()
+	_, token, err := tokens.Create(ctx, "agent", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/profiles/import-cookies"},
+		{http.MethodPost, "/api/profiles/import"},
+		{http.MethodPost, "/api/cookies"},
+		{http.MethodPost, "/api/profiles/google/cookies"},
+		{http.MethodPost, "/api/profiles/google/import-cookies"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 404/405", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Verify no MCP tool imports cookies.
+	mcpInit := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(mcpInit))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("MCP initialize = %d: %s", rec.Code, rec.Body.String())
+	}
+	sid := rec.Header().Get("Mcp-Session-Id")
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("MCP tools/list = %d: %s", rec.Code, rec.Body.String())
+	}
+	low := strings.ToLower(rec.Body.String())
+	if strings.Contains(low, "import_cookie") || strings.Contains(low, "import-cookie") || strings.Contains(low, "seed_profile") {
+		t.Fatalf("unexpected MCP cookie import tool in tools/list: %s", rec.Body.String())
+	}
+}
+
 type bearerTransport struct {
 	token string
 }

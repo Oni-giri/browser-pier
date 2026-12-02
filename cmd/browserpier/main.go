@@ -281,14 +281,31 @@ func run(log *slog.Logger) error {
 	if cfg.StopBrowsersOnExit {
 		// After serve: no request can start another browser meanwhile.
 		stopBrowsers(mgr, log)
+	} else {
+		stopImports(mgr, log)
 	}
 	return err
+}
+
+// stopImports stops offline cookie import browsers on shutdown even when
+// normal browsers are left running across restarts (#127).
+func stopImports(mgr *sessions.Manager, log *slog.Logger) {
+	n := mgr.ImportingCount()
+	if n == 0 {
+		return
+	}
+	log.Info("stopping import browsers before exiting", "browsers", n)
+	ctx, cancel := context.WithTimeout(context.Background(), docker.StopTimeout+15*time.Second)
+	defer cancel()
+	if err := mgr.StopImports(ctx); err != nil {
+		log.Error("stopping import browsers", "err", err)
+	}
 }
 
 // stopBrowsers stops every browser on the way out; each closes gracefully
 // within its container's stop timeout, all at once.
 func stopBrowsers(mgr *sessions.Manager, log *slog.Logger) {
-	n := len(mgr.List())
+	n := len(mgr.List()) + mgr.ImportingCount()
 	if n == 0 {
 		return
 	}

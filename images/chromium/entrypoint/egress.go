@@ -48,6 +48,8 @@ func prefixes(ss ...string) []netip.Prefix {
 
 // egressPolicy decides where pages may connect.
 type egressPolicy struct {
+	// blockAll refuses every connection (offline import browser, #127).
+	blockAll bool
 	// localNetwork is the profile's opt-in to the local ranges.
 	localNetwork bool
 	// host are the Docker host's own addresses, as the admin gave them
@@ -58,6 +60,9 @@ type egressPolicy struct {
 
 // allows reports whether a page may connect to ip.
 func (p egressPolicy) allows(ip netip.Addr) bool {
+	if p.blockAll {
+		return false
+	}
 	ip = embedded(ip)
 	if !ip.IsValid() || within(ip, alwaysBlocked) {
 		return false

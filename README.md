@@ -49,7 +49,7 @@ docker compose --profile https up -d   # or this, with the bundled Caddy
 
 **Then, in BrowserPier:**
 1. **Settings:** set a handoff PIN.
-2. **Profiles:** create a profile, start it, take control in the live view and sign in to its site once.
+2. **Profiles:** create a profile, start it, take control in the live view and sign in to its site once (or seed it with cookies exported from your browser — see [docs/import-cookies.md](docs/import-cookies.md)).
 3. **Agents:** create a token for each agent.
 
 ![A profile's page: the live view of a browser an agent is driving, with its connection details and log](docs/images/live-view.png)

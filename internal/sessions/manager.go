@@ -131,9 +131,10 @@ type Manager struct {
 	goMu   sync.Mutex
 	closed bool // set by Close; guarded by goMu
 
-	mu   sync.Mutex
-	live map[string]*live // by profile name
-	held map[string]bool  // profiles whose folder is being exported or imported (Hold)
+	mu        sync.Mutex
+	live      map[string]*live          // by profile name
+	held      map[string]bool           // profiles whose folder is being exported or imported (Hold)
+	importing map[string]*importBrowser // offline cookie/localStorage import browsers (#127)
 	// draining is set by StopAll: no browser starts any more.
 	draining bool
 	// inputsDone is signalled, with mu, when an agent input action ends,
@@ -328,6 +329,7 @@ func NewManager(db *sql.DB, rt Runtime, layout Layout, log *slog.Logger) (*Manag
 		cancel:       cancel,
 		live:         map[string]*live{},
 		held:         map[string]bool{},
+		importing:    map[string]*importBrowser{},
 		secrets:      scrub.NewRegistry(),
 		kept:         map[string][]*keptRun{},
 	}
@@ -499,6 +501,9 @@ func (m *Manager) admitAndBegin(ctx context.Context, profile string, opts StartO
 	if m.hasLive(profile) {
 		return nil, p, true, nil
 	}
+	if m.isHeld(profile) {
+		return nil, p, false, ErrProfileHeld
+	}
 	if err := m.makeRoom(ctx); err != nil {
 		return nil, p, false, err
 	}
@@ -518,13 +523,19 @@ func (m *Manager) hasLive(profile string) bool {
 	return ok
 }
 
+func (m *Manager) isHeld(profile string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.held[profile] || m.importing[profile] != nil
+}
+
 // begin records a new Starting session. m.mu must be held.
 func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) (*live, profiles.Profile, error) {
 	mode := opts.Mode
 	if m.draining {
 		return nil, profiles.Profile{}, ErrClosed
 	}
-	if m.held[profile] {
+	if m.held[profile] || m.importing[profile] != nil {
 		return nil, profiles.Profile{}, ErrProfileHeld
 	}
 	p, err := m.profiles.Get(ctx, profile)
@@ -1740,7 +1751,7 @@ func (m *Manager) DeleteProfile(ctx context.Context, name string) error {
 	if _, ok := m.live[name]; ok {
 		return ErrProfileBusy
 	}
-	if m.held[name] {
+	if m.held[name] || m.importing[name] != nil {
 		return ErrProfileHeld
 	}
 	// Move the folder aside first, so a failure leaves either everything

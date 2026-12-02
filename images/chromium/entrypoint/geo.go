@@ -197,6 +197,15 @@ func decideGeo(c config, proxied bool, lookup func() (ip, country, tz string, er
 }
 
 func lookupOrStored(c config, proxied bool, lookup func() (ip, country, tz string, err error)) (geo, error) {
+	if c.NoNetwork {
+		// Offline import browser (#127): never contact the geo endpoint,
+		// and never refuse to start for lack of a stored location.
+		if c.StoredTZ != "" {
+			locale, accept := localeFor(c.StoredCountry)
+			return geo{Country: c.StoredCountry, TimeZone: c.StoredTZ, Locale: locale, Accept: accept, Source: "stored"}, nil
+		}
+		return geo{Source: "none"}, nil
+	}
 	var lookupErr error
 	if c.GeoURL != "" {
 		ip, country, tz, err := lookup()

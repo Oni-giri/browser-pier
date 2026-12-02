@@ -163,6 +163,11 @@ var migrations = []string{
 	`ALTER TABLE sessions ADD COLUMN takeover_gen INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE sessions ADD COLUMN help_epoch INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE handoffs ADD COLUMN help_epoch INTEGER NOT NULL DEFAULT 0;`,
+
+	// #127: tracks an offline cookie/localStorage import in progress or
+	// interrupted by an orchestrator restart ('', 'importing_new',
+	// 'importing_existing', or 'interrupted').
+	`ALTER TABLE profiles ADD COLUMN import_state TEXT NOT NULL DEFAULT '';`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.
