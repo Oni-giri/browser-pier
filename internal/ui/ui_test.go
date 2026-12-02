@@ -1048,3 +1048,32 @@ func TestStartCleanFromUI(t *testing.T) {
 	}
 	want(t, f.get("/profiles"), http.StatusOK, "google is already running; stop it first to start clean")
 }
+
+func TestBackTo(t *testing.T) {
+	const fallback = "/profiles"
+	cases := []struct {
+		back string
+		want string
+	}{
+		{"", fallback},
+		{"/profiles/google", "/profiles/google"},
+		{"/profiles?view=table", "/profiles?view=table"},
+		{"https://evil.example/x", fallback},
+		{"//evil.example/x", fallback},
+		{"/\\evil.example", fallback},
+		{"/\tevil.example", fallback},
+		{"/\n//evil.example", fallback},
+		{"/\r\nSet-Cookie: a=b", fallback},
+		{"/\x7f/profiles", fallback},
+		{"/%zz", fallback},
+		{"profiles/google", fallback},
+	}
+	for _, tc := range cases {
+		form := url.Values{"back": {tc.back}}.Encode()
+		r := httptest.NewRequest(http.MethodPost, "/profiles/google/start", strings.NewReader(form))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if got := backTo(r, fallback); got != tc.want {
+			t.Errorf("backTo(%q) = %q, want %q", tc.back, got, tc.want)
+		}
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/handoff"
 	"github.com/Oni-giri/browser-pier/internal/notify"
 	"github.com/Oni-giri/browser-pier/internal/picker"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/seedimport"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
@@ -251,6 +252,9 @@ func (u *UI) render(w http.ResponseWriter, r *http.Request, status int, name, ti
 	p.Help = u.helpChip()
 	if all, err := u.m.Profiles().List(r.Context()); err == nil {
 		for _, pr := range all {
+			if pr.ImportState == profiles.ImportNew {
+				continue
+			}
 			p.Profiles = append(p.Profiles, pr.Name)
 		}
 	}

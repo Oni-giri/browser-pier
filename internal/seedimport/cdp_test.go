@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -18,15 +19,16 @@ import (
 )
 
 type fakeImportBrowser struct {
-	mu           sync.Mutex
-	cookies      []cdpCookieParam
-	failDomain   string
-	dropVerify   bool
-	bypassSW     bool
-	fulfilledURL string
-	closedTarget bool
-	storage      map[string]map[string]string
-	batches      int
+	mu            sync.Mutex
+	cookies       []cdpCookieParam
+	rawSetCookies []json.RawMessage
+	failDomain    string
+	dropVerify    bool
+	bypassSW      bool
+	fulfilledURL  string
+	closedTarget  bool
+	storage       map[string]map[string]string
+	batches       int
 }
 
 func (f *fakeImportBrowser) server(t *testing.T) *httptest.Server {
@@ -79,13 +81,28 @@ func (f *fakeImportBrowser) server(t *testing.T) *httptest.Server {
 						Cookies []cdpCookieParam `json:"cookies"`
 					}
 					_ = json.Unmarshal(req.Params, &p)
+					var raw struct {
+						Cookies []json.RawMessage `json:"cookies"`
+					}
+					_ = json.Unmarshal(req.Params, &raw)
 					f.mu.Lock()
 					f.batches++
+					f.rawSetCookies = append(f.rawSetCookies, raw.Cookies...)
 					fail := false
+					invalidHost := false
 					for _, ck := range p.Cookies {
 						if f.failDomain != "" && strings.Contains(ck.Domain, f.failDomain) {
 							fail = true
 						}
+						// Match Chromium's CreateSanitizedCookie rule for __Host- cookies.
+						if strings.HasPrefix(ck.Name, "__Host-") && (ck.Domain != "" || !strings.HasPrefix(ck.URL, "https://") || !ck.Secure || ck.Path != "/") {
+							invalidHost = true
+						}
+					}
+					if invalidHost {
+						f.mu.Unlock()
+						send(map[string]any{"id": req.ID, "error": map[string]any{"code": -32602, "message": "Invalid cookie fields"}})
+						continue
 					}
 					if fail {
 						f.mu.Unlock()
@@ -94,6 +111,11 @@ func (f *fakeImportBrowser) server(t *testing.T) *httptest.Server {
 						continue
 					}
 					for _, ck := range p.Cookies {
+						if ck.Domain == "" && ck.URL != "" {
+							if u, uerr := url.Parse(ck.URL); uerr == nil {
+								ck.Domain = u.Hostname()
+							}
+						}
 						replaced := false
 						for i := range f.cookies {
 							if f.cookies[i].Name == ck.Name && f.cookies[i].Domain == ck.Domain && f.cookies[i].Path == ck.Path {
@@ -275,5 +297,49 @@ func TestApplyVerificationMismatchFailsWithoutSecrets(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), canaryName) || strings.Contains(err.Error(), "verify_secret_val") {
 		t.Fatalf("secret leaked in verify error: %v", err)
+	}
+}
+
+func TestApplyHostPrefixedCookieUsesURLWithoutDomain(t *testing.T) {
+	fb := &fakeImportBrowser{}
+	srv := fb.server(t)
+	cookies := []Cookie{
+		{Name: "__Host-sid", Value: "v1", Domain: "app.example.test", Path: "/", HostOnly: true, Secure: true, HTTPOnly: true, Expires: float64(futureExp()), RegDomain: "example.test"},
+		{Name: "normal", Value: "v2", Domain: ".example.test", Path: "/", Secure: true, Expires: float64(futureExp()), RegDomain: "example.test"},
+	}
+	res, err := applyVia(context.Background(), srv.Client(), srv.URL, cookies, nil, nil)
+	if err != nil {
+		t.Fatalf("applyVia: %v", err)
+	}
+	if res.CookiesWritten != 2 {
+		t.Fatalf("CookiesWritten = %d, want 2", res.CookiesWritten)
+	}
+	fb.mu.Lock()
+	raw := slices.Clone(fb.rawSetCookies)
+	fb.mu.Unlock()
+	if len(raw) != 2 {
+		t.Fatalf("captured %d setCookies entries, want 2", len(raw))
+	}
+	byName := map[string]map[string]any{}
+	for _, entry := range raw {
+		var m map[string]any
+		if err := json.Unmarshal(entry, &m); err != nil {
+			t.Fatalf("unmarshal raw cookie %s: %v", entry, err)
+		}
+		byName[m["name"].(string)] = m
+	}
+	hostCk := byName["__Host-sid"]
+	if hostCk["url"] != "https://app.example.test/" {
+		t.Errorf("__Host-sid url = %v, want https://app.example.test/", hostCk["url"])
+	}
+	if _, hasDomain := hostCk["domain"]; hasDomain {
+		t.Errorf("__Host-sid unexpectedly set domain=%v", hostCk["domain"])
+	}
+	normCk := byName["normal"]
+	if normCk["domain"] != ".example.test" {
+		t.Errorf("normal domain = %v, want .example.test", normCk["domain"])
+	}
+	if _, hasURL := normCk["url"]; hasURL {
+		t.Errorf("normal unexpectedly set url=%v", normCk["url"])
 	}
 }
