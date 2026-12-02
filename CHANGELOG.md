@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.7.0
+
+**Before you update:**
+- The browser definition changed (restored-tab capping on graceful stop, offline cookie-import mode, and watch screen/page readers), so browsers started by 0.6.x are closed gracefully on the first start of 0.7.0, logins kept, and start again under the new definition the next time they're used.
+- **arm64 images and multi-arch `latest` are back:** `ghcr.io/oni-giri/browser-pier` and `ghcr.io/oni-giri/browser-pier-chromium` are published for both `amd64` and `arm64` again, and `latest` moves to 0.7.0.
+- **No going back to 0.6.x:** 0.7.0 adds to the database for cookie imports, and 0.6.x won't open it afterwards. Back up `./data` first.
+
+**Changed for people running BrowserPier**
+- **Seed a profile by importing cookies and localStorage:** on the Profiles page, **Import cookies** (admin-only, never exposed to agents) imports Playwright `storageState`, Cookie-Editor / EditThisCookie JSON, or Netscape `cookies.txt` into a new or stopped profile. It previews domains and counts before confirming, runs an isolated offline browser with no network egress to write the data, and verifies what was stored.
+- **Restored tabs capped to 5, plus Start clean:** graceful shutdown closes the oldest excess tabs before Chromium exits so at most the 5 most recently active tabs reopen next time, keeping cookies and logins. **Start clean** in a stopped profile's `⋯` menu skips reopening tabs and opens one blank tab instead (logins kept).
+- **Built-in docs at `/docs/`:** every BrowserPier serves the documentation for its own version, linked from the avatar menu (**Docs**) and open without signing in (including through Umbrel's proxy).
+- **New navy pier logo:** updated the web UI header, login and handoff pages, favicon, docs site and Umbrel app icon with the new navy pier and signal-flag mark.
+- **Expanded ad-block allowlist:** audited the two default ad and tracker lists against anti-bot, CAPTCHA, SSO and payment hosts and expanded the built-in allowlist so sign-in and checkout flows keep working (see `images/chromium/ANTI-BOT.md`).
+- **Take control is no longer starved by rapid agent input:** clicking **Take control** while an agent sends clicks or keys less than 5 s apart now makes the agent yield promptly so your takeover succeeds within a bounded wait.
+- **Session-bound live views and cleaner shutdown:** live-view streams stay bound to the browser session they started on, ending a session closes its open handoffs and live-view relays cleanly, the live-view status pill consistently reads **Needs you** during handoffs, and in-flight requests answer 503 while BrowserPier shuts down.
+
+**Changed for agents**
+- **Profiles report `proxied` instead of `proxy`:** `GET /api/profiles` now returns `"proxied": true/false` (and MCP `list_profiles` reports "through a proxy" or "no proxy") rather than the proxy URL, and session errors and logs omit proxy addresses.
+- **`<page>` XML envelope and `format: outline`:** `snapshot`, `find`, `page_content` (Markdown and readability) and `act`'s changes now return page output in a `<page>` envelope whose `<content>` fence carries the random untrusted-content marker. `POST /api/sessions/{id}/content` and MCP `page_content` also accept `format: "outline"` (with optional `diff` and `max_chars`), matching `snapshot`.
+- **Start clean with `fresh: true`:** `POST /api/sessions` and MCP `start_browser` accept `fresh: true` to start with one blank tab instead of restoring tabs from the last run, while keeping cookies and logins (ignored when attaching to an already-running browser). Close tabs you are done with so open tabs don't accumulate.
+- **`wait_for` `url_change` timeout state:** `wait_for` now ends with `; now: the address hasn't changed` (or `; now: the tab is loading another page`) when `url_change` times out, without quoting URLs or page text.
+- **Fragment `back` and `forward`:** `navigate` with `action: back` or `forward` across same-document fragment changes now returns immediately instead of waiting for a full page load timeout.
+- **Stricter token checks and error responses:** page calls, inputs, screenshots, uploads and file-chooser answers re-check token validity after acquiring their lease or reading their body, cancelled requests answer 409, and transport errors return a fixed message instead of internal socket paths.
+
+**New**
+- **Watches and event streams:** set watches on a running browser instead of polling in a loop — `watch`, `wait_for_event`, `list_watches`, `cancel_watch` and `renew_watch` over MCP, and `POST`/`GET`/`DELETE /api/sessions/{id}/watches`, `POST /api/sessions/{id}/watches/{wid}/renew`, `GET /api/sessions/{id}/events` and `GET /api/sessions/{id}/events/{cursor}/screenshot` over REST. Supports `text` (and `gone` in API mode), `changed`, `still`, `url_change`, `title_change`, `tabs`, `timer` and `session` watches, with active watch counts shown on the profile card.
+- **`read_docs` over MCP:** lists, reads or searches the docs built into the BrowserPier binary so agents read documentation matching the server's version.
+
+**Fixed**
+- **Hidden-markup defusing and value escaping:** `<!`, `<?` and `</` openers are defused consistently across fenced page text, Visual-mode trees and file choosers, and quotes and backslashes in control values are escaped.
+- **Real iframe origins:** `snapshot`, `find` and `page_content` resolve out-of-process iframe origins from their frame documents and targets instead of relying on the HTML `src` attribute.
+- **On-screen Visual-mode tree priority:** `visual_snapshot` reads on-screen nodes before off-screen siblings spend the node or time budget.
+- **Location lookup redirects:** the GeoIP lookup follows redirects only on its own host, over http or https without user info.
+- **Handoffs, control and session transitions:** opening or ending a handoff no longer drops an admin's own live takeover, a failed handoff database write rolls back session state, starting a session while an earlier one is ending waits cleanly instead of attaching to a stopping or failed session, and large CDP replies (`> 64 KiB`) surface protocol errors reliably.
+- **Public repository docs and CI:** removed stale private-repository install notes from `deploy/README.md` and `umbrel/README.md`, added pull-request checks on GitHub's runners, and documented the manual release fallback in `RELEASING.md`.
+
 ## 0.6.0
 
 **Before you update:**
