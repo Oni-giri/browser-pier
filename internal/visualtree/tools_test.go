@@ -1,6 +1,7 @@
 package visualtree
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,6 +129,27 @@ func TestARevocationEndsAReadWaitingItsTurn(t *testing.T) {
 	case err := <-first:
 		t.Fatalf("the other token's read ended: %v", err)
 	default:
+	}
+}
+
+func TestUnreachableBrowserHidesSocketPath(t *testing.T) {
+	m, tools, s := toolsFixture(t, nil, nil)
+	var logs bytes.Buffer
+	tools.SetLogger(slog.New(slog.NewTextHandler(&logs, nil)))
+	sock := m.Layout().ControlSocket(s.Profile)
+	if err := os.Remove(sock); err != nil {
+		t.Fatal(err)
+	}
+	_, err := tools.Snapshot(context.Background(), s, Caller{TokenID: "t1", Agent: "a"}, SnapshotIn{})
+	var e *Error
+	if !errors.As(err, &e) || e.Status != http.StatusBadGateway || e.Msg != "couldn't reach the browser" {
+		t.Fatalf("got %v, want 502 \"couldn't reach the browser\"", err)
+	}
+	if strings.Contains(e.Msg, "control.sock") || strings.Contains(e.Msg, m.Layout().DataDir) {
+		t.Fatalf("error leaked socket path: %q", e.Msg)
+	}
+	if !strings.Contains(logs.String(), "control.sock") {
+		t.Fatalf("expected raw transport error in server log, got %q", logs.String())
 	}
 }
 

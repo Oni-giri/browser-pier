@@ -1,11 +1,14 @@
 package pagetools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -965,5 +968,26 @@ func TestQuotedNamesAndValuesEscapeQuotesAndBackslashes(t *testing.T) {
 	f.closedAfter()
 	if !strings.Contains(acted, `button "Save\" [disabled]"`) || strings.Contains(acted, `"Save" [disabled]`) {
 		t.Errorf("act echo didn't escape name:\n%s", acted)
+	}
+}
+
+func TestUnreachableBrowserHidesSocketPath(t *testing.T) {
+	f := newFixture(t)
+	var logs bytes.Buffer
+	f.tools.log = slog.New(slog.NewTextHandler(&logs, nil))
+	sock := f.m.Layout().ControlSocket(f.sess.Profile)
+	if err := os.Remove(sock); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.snapshot(nil)
+	var pe *Error
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadGateway || pe.Msg != "couldn't reach the browser" {
+		t.Fatalf("got %v, want 502 \"couldn't reach the browser\"", err)
+	}
+	if strings.Contains(pe.Msg, "control.sock") || strings.Contains(pe.Msg, f.m.Layout().DataDir) {
+		t.Fatalf("error leaked socket path: %q", pe.Msg)
+	}
+	if !strings.Contains(logs.String(), "control.sock") {
+		t.Fatalf("expected raw transport error in server log, got %q", logs.String())
 	}
 }

@@ -319,8 +319,8 @@ func (a *API) doneWith(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 		// the receipt records ok, an in-process MCP call doesn't see a
 		// silent 200, and a live caller doesn't retry.
 		msg := "checking the token failed"
-		if cerr := r.Context().Err(); cerr != nil {
-			msg = cerr.Error()
+		if r.Context().Err() != nil {
+			msg = "the caller went away"
 		}
 		w.Header().Set("X-Screenshot-Error", msg)
 		w.WriteHeader(http.StatusNoContent)
@@ -331,22 +331,36 @@ func (a *API) doneWith(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 		target += "?width=" + strconv.Itoa(c.Width)
 	}
 	var shot []byte
+	var shotErr string
 	resp, err := a.control(r.Context(), s.Profile, http.MethodGet, target, nil)
-	if err == nil {
+	if err != nil {
+		if r.Context().Err() != nil {
+			shotErr = "the caller went away"
+		} else {
+			a.logControlError(s.Profile, s.ID, "taking a screenshot after input", err)
+			shotErr = "couldn't reach the browser"
+		}
+	} else {
 		if resp.StatusCode != http.StatusOK {
-			err = fmt.Errorf("the browser answered %d", resp.StatusCode)
+			shotErr = fmt.Sprintf("the browser answered %d", resp.StatusCode)
 		} else {
 			shot, err = io.ReadAll(io.LimitReader(resp.Body, maxScreenshot+1))
-			if err == nil && int64(len(shot)) > maxScreenshot {
+			switch {
+			case err != nil && r.Context().Err() != nil:
+				shotErr = "the caller went away"
+			case err != nil:
+				a.logControlError(s.Profile, s.ID, "reading a screenshot after input", err)
+				shotErr = "couldn't reach the browser"
+			case int64(len(shot)) > maxScreenshot:
 				// Never a cut-off image passed off as the screen.
-				shot, err = nil, fmt.Errorf("the screenshot is over %d MiB", maxScreenshot>>20)
+				shot, shotErr = nil, fmt.Sprintf("the screenshot is over %d MiB", maxScreenshot>>20)
 			}
 		}
 		_ = resp.Body.Close()
 	}
 	before()
-	if err != nil {
-		w.Header().Set("X-Screenshot-Error", strings.ReplaceAll(err.Error(), "\n", " "))
+	if shotErr != "" {
+		w.Header().Set("X-Screenshot-Error", shotErr)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -377,7 +391,7 @@ func (a *API) zoom(w http.ResponseWriter, r *http.Request, c computerRequest) {
 	a.m.Touch(s.ID)
 	resp, err := a.control(r.Context(), s.Profile, http.MethodGet, "/screenshot", nil)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "screenshot failed: "+err.Error())
+		a.browserUnreachable(w, r, s.Profile, s.ID, "taking a screenshot for zoom", err)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -387,7 +401,7 @@ func (a *API) zoom(w http.ResponseWriter, r *http.Request, c computerRequest) {
 	}
 	img, err := png.Decode(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "screenshot failed: "+err.Error())
+		a.browserUnreachable(w, r, s.Profile, s.ID, "decoding a screenshot for zoom", err)
 		return
 	}
 	screen := img.Bounds()

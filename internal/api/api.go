@@ -57,7 +57,9 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 	if fs != nil {
 		m.OnEnd(fs.Forget) // what download notices keep about a session
 	}
-	a := &API{m: m, web: web, files: fs, log: log, public: strings.TrimRight(publicURL, "/"), tools: tools, tree: visualtree.New(m)}
+	tree := visualtree.New(m)
+	tree.SetLogger(log)
+	a := &API{m: m, web: web, files: fs, log: log, public: strings.TrimRight(publicURL, "/"), tools: tools, tree: tree}
 	m.OnEnd(a.choosers.forget)
 	m.SetWatchSources(watch.New(m))
 	if web != nil {
@@ -610,7 +612,7 @@ func (a *API) screenshot(w http.ResponseWriter, r *http.Request) {
 func (a *API) sendScreenshot(w http.ResponseWriter, r *http.Request, s sessions.Session, target string) bool {
 	resp, err := a.control(r.Context(), s.Profile, http.MethodGet, target, nil)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "screenshot failed: "+err.Error())
+		a.browserUnreachable(w, r, s.Profile, s.ID, "taking a screenshot", err)
 		return false
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -812,7 +814,7 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 			writeError(w, cutStatus(ctx), "input broke off: "+context.Cause(ctx).Error())
 			return false
 		}
-		writeError(w, http.StatusBadGateway, "input failed: "+err.Error())
+		a.browserUnreachable(w, r, s.Profile, s.ID, "sending input", err)
 		return false
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1009,4 +1011,26 @@ func (a *API) pageInternal(w http.ResponseWriter, s sessions.Session, what strin
 	sc := a.m.Scrubber(func(p string) bool { return p == s.Profile })
 	a.log.Error(what, "session", s.ID, "err", sc.String(err.Error()))
 	writeError(w, http.StatusInternalServerError, what+" failed")
+}
+
+// logControlError logs a control-socket transport failure server-side
+// with filled secrets scrubbed.
+func (a *API) logControlError(profile, sessionID, what string, err error) {
+	msg := err.Error()
+	if a.m != nil {
+		msg = a.m.Scrubber(func(p string) bool { return p == profile }).String(msg)
+	}
+	a.log.Warn(what, "session", sessionID, "profile", profile, "err", msg)
+}
+
+// browserUnreachable answers a failed control-socket call: 409 when the
+// caller went away, otherwise logs the raw transport error server-side
+// and answers 502 with a fixed message.
+func (a *API) browserUnreachable(w http.ResponseWriter, r *http.Request, profile, sessionID, what string, err error) {
+	if r.Context().Err() != nil {
+		writeError(w, http.StatusConflict, "the caller went away")
+		return
+	}
+	a.logControlError(profile, sessionID, what, err)
+	writeError(w, http.StatusBadGateway, "couldn't reach the browser")
 }
