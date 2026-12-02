@@ -228,6 +228,11 @@ const cartText = "Three items in the cart"
 
 func newCart(t *testing.T, held time.Duration) *cart {
 	t.Helper()
+	return newCartWithFiller(t, held, 1500)
+}
+
+func newCartWithFiller(t *testing.T, held time.Duration, filler int) *cart {
+	t.Helper()
 	c := &cart{held: held}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /page", func(w http.ResponseWriter, r *http.Request) {
@@ -239,7 +244,7 @@ func newCart(t *testing.T, held time.Duration) *cart {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = fmt.Fprintf(w, `<!doctype html><title>Page %d</title><body><h1>Shop</h1>
 `+askForCommands+`
-<div id="big">%s</div>`, n, strings.Repeat("<p>filler words</p>", 1500))
+<div id="big">%s</div>`, n, strings.Repeat("<p>filler words</p>", filler))
 		_ = http.NewResponseController(w).Flush()
 		const text = `<p id="cart">` + cartText + `</p>`
 		switch r.FormValue("kind") {
@@ -460,7 +465,11 @@ func TestTextLooksAreOfOneDocument(t *testing.T) {
 	for _, mode := range watchModes {
 		t.Run(mode, func(t *testing.T) {
 			a := newRealAPI(t)
-			c := newCart(t, 300*time.Millisecond)
+			// 600 paragraphs (~1,200 AT-SPI nodes) keeps a verified Visual look
+			// well under tree.go's 2 s cut limit even on slow 2-core runners,
+			// while still taking long enough for short navigation gaps to cut
+			// into looks mid-read.
+			c := newCartWithFiller(t, 300*time.Millisecond, 600)
 			s := a.startWatched(t, mode, c.url+"/page")
 			other := c.other(t, s.Profile)
 			sess, err := a.m.Get(context.Background(), s.ID)
@@ -468,6 +477,24 @@ func TestTextLooksAreOfOneDocument(t *testing.T) {
 				t.Fatal(err)
 			}
 			src := watch.New(a.m)
+			// Measure one whole look on this machine so navigation gaps span
+			// both shorter (cutting into looks) and longer (letting whole looks
+			// finish after c.held) at any CPU speed.
+			var baseline time.Duration
+			for deadline := time.Now().Add(15 * time.Second); baseline == 0; {
+				t0 := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				got, err := src.Text(ctx, sess, []string{cartText})
+				cancel()
+				if err == nil && got.Complete && got.Found[0] {
+					baseline = time.Since(t0)
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("baseline look never finished whole with text (last err=%v, got=%+v)", err, got)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 			quit, done := make(chan struct{}), make(chan struct{})
 			var whole, with, partial, failed, wrong int
 			docs := map[string]bool{}
@@ -502,16 +529,26 @@ func TestTextLooksAreOfOneDocument(t *testing.T) {
 					}
 				}
 			}()
+			shortBase := max(50*time.Millisecond, baseline/4)
+			shortSpan := max(50*time.Millisecond, baseline/2)
+			longBase := c.held + max(300*time.Millisecond, 2*baseline)
+			longSpan := max(200*time.Millisecond, baseline)
 			for i := range 40 {
 				js := []string{"location.reload()", "location.href='" + c.url + "/page?kind=late'", "location.reload()",
 					"location.href='" + c.url + "/page?kind=js'", "location.href='" + other + "/page'", "history.back()"}[i%6]
 				c.do(t, js)
-				time.Sleep(time.Duration(200+rand.IntN(1200)) * time.Millisecond) //nolint:gosec // a test's own
+				var gap time.Duration
+				if i%2 == 0 {
+					gap = shortBase + time.Duration(rand.Int64N(int64(shortSpan))) //nolint:gosec // a test's own
+				} else {
+					gap = min(4*time.Second, longBase+time.Duration(rand.Int64N(int64(longSpan)))) //nolint:gosec // a test's own
+				}
+				time.Sleep(gap)
 			}
 			close(quit)
 			<-done
-			t.Logf("%d documents loaded, %d seen; %d whole looks, %d with the text, %d not whole, %d failed; %d said a text had gone that hadn't",
-				c.loads(), len(docs), whole, with, partial, failed, wrong)
+			t.Logf("baseline %s; %d documents loaded, %d seen; %d whole looks, %d with the text, %d not whole, %d failed; %d said a text had gone that hadn't",
+				baseline.Round(time.Millisecond), c.loads(), len(docs), whole, with, partial, failed, wrong)
 			if wrong > 0 {
 				t.Errorf("%d looks would have fired text goes, or re-armed text appearing", wrong)
 			}
