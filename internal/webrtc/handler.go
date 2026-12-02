@@ -125,6 +125,9 @@ type OfferOptions struct {
 	Allowed func() bool
 	// Opened, if set, gets the viewer once connected, to close it later.
 	Opened func(*Viewer)
+	// Released, if set, receives a channel closed once an offer that took
+	// control and failed to connect has finished releasing control.
+	Released func(<-chan struct{})
 	// Session, if set, is the session the caller let this viewer watch
 	// (a handoff's): the offer is refused unless it is still the
 	// profile's live session, and control is only ever taken of it,
@@ -232,10 +235,25 @@ func (h *Handler) Offer(w http.ResponseWriter, r *http.Request, profile string, 
 	if err != nil {
 		markGone()
 		if control {
-			// As long as the request lasts, viewerHandBackWait at most:
-			// the hand-back goes on by itself after.
+			// Start the hand-back and wait as long as this request lasts,
+			// viewerHandBackWait at most: the hand-back goes on by itself
+			// after, and Released lets a replacement offer wait for it.
+			released := make(chan struct{})
+			base := context.WithoutCancel(r.Context())
+			go func() {
+				defer close(released)
+				bctx, bcancel := context.WithTimeout(base, viewerHandBackWait)
+				defer bcancel()
+				_, _ = h.m.ReleaseTurn(bctx, s.ID, turn)
+			}()
+			if o.Released != nil {
+				o.Released(released)
+			}
 			rctx, rcancel := context.WithTimeout(r.Context(), viewerHandBackWait)
-			_, _ = h.m.ReleaseTurn(rctx, s.ID, turn)
+			select {
+			case <-released:
+			case <-rctx.Done():
+			}
 			rcancel()
 		}
 		unwatch()

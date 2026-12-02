@@ -86,6 +86,17 @@ func TestHandoffLiveViewThroughTURN(t *testing.T) {
 		window.RTCPeerConnection.prototype = Real.prototype;
 	})()`})
 	phone.Navigate(link) // opens the link here; it then loads without the query
+	// Wait for the unlocked page's initial offer to settle before reloading
+	// with ?ice=relay so the first connection's handshake does not eat into
+	// the relay-only timing budget below.
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if phone.Eval(`Boolean(window.__pcs && __pcs.length && __pcs[0].pc.remoteDescription)`) == true {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the initial handoff page never finished its offer (page says %v)", phone.Eval(`document.getElementById("who") && document.getElementById("who").textContent`))
+		}
+	}
 	phone.Navigate(link + "?ice=relay")
 
 	state := func() string {

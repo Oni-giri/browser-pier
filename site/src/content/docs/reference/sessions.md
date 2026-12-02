@@ -119,7 +119,7 @@ curl -s "https://pier.example.com/api/sessions/$SESSION" \
 
 `DELETE /api/sessions/{id}`
 
-Closes the browser gracefully and keeps the profile, so its logins survive. Other agents attached to it lose it too, so stop a browser only when you know nobody needs it. An idle browser stops by itself after the profile's auto-stop time (15 minutes by default).
+Closes the browser gracefully and keeps the profile, so its logins survive. At graceful stop, Chromium trims open tabs to at most the 5 most recently active pages; close tabs you no longer need, or start the next session with `fresh: true` (**Start clean** in the web UI) to open with one blank tab. Other agents attached to the browser lose it too, so stop a browser only when nobody needs it. An idle browser stops by itself after the profile's auto-stop time (15 minutes by default).
 
 ```sh
 curl -s -X DELETE "https://pier.example.com/api/sessions/$SESSION" \
@@ -134,6 +134,49 @@ Returns the [session](#the-session-object), with `state` `stopped`.
 | 503 | `BrowserPier is shutting down` | Nothing: shutting down stops it too. |
 | 502 | (the reason) | The browser didn't stop cleanly. Check the profile in the web UI. |
 
+## List profiles
+
+`GET /api/profiles`
+
+Lists the profiles this token may use, together with their settings and live session state. Seeding a profile by importing cookies and localStorage from your own Chrome is admin-only in the web UI; see [docs/import-cookies.md](https://github.com/Oni-giri/browser-pier/blob/main/docs/import-cookies.md).
+
+```sh
+curl -s https://pier.example.com/api/profiles \
+  -H "Authorization: Bearer $PIER_TOKEN"
+```
+
+```json
+{
+  "profiles": [
+    {
+      "name": "github",
+      "default_mode": "api",
+      "auto_stop_minutes": 15,
+      "screen": { "width": 1440, "height": 900 },
+      "proxied": true,
+      "handoff_policy": "pin",
+      "local_network": false,
+      "block_ads": true,
+      "status": "stopped"
+    }
+  ]
+}
+```
+
+| Field | Description |
+|---|---|
+| `name` | The profile's name. |
+| `default_mode` | `api` or `visual`. |
+| `auto_stop_minutes` | Idle minutes before the browser stops by itself. |
+| `screen` | `width` and `height` in pixels. |
+| `proxied` | `true` when the profile uses a proxy, `false` otherwise. Proxy URLs and credentials stay admin-only and never appear here. |
+| `handoff_policy` | `link`, `pin` or `signin`. |
+| `local_network` | Whether pages may reach private network addresses. |
+| `block_ads` | Whether ad and tracker blocking is on by default. |
+| `status` | Live session state, or `stopped`. |
+| `session_id` | The running session's ID. Left out when stopped. |
+| `in_use_by` | Connected agents, by token name. Left out when none. |
+
 ## The session object
 
 | Field | Description |
@@ -146,6 +189,8 @@ Returns the [session](#the-session-object), with `state` `stopped`.
 | `cdp_url` | The browser's CDP endpoint, through BrowserPier. Only in API mode, while the browser is up. Connect with the same `Authorization` header. |
 | `live_view_url` | The profile's page in the web UI, where a person can watch or take control. It needs the admin sign-in, not the token. |
 | `in_use_by` | The agents connected to the browser right now, by token name. Left out when none. |
+| `held_by_watch` | Token names whose `keep_alive` watches keep an idle browser open. Left out when none. |
+| `screen` | `width` and `height` the browser started with. Left out if unknown. |
 | `error` | Why the browser failed or didn't start. Left out otherwise. |
 | `last_log` | The browser container's last log line, marked as untrusted text. Only when there is one. |
 | `block_ads` | Whether ad and tracker blocking is on for this session. |
