@@ -944,4 +944,131 @@ func TestImportingNewProfileHiddenFromAPI(t *testing.T) {
 	if code := f.call(f.all, http.MethodGet, "/api/profiles/staged-import/files", "", &e); code != http.StatusNotFound {
 		t.Fatalf("GET /api/profiles/staged-import/files = %d %q, want 404", code, e.Error)
 	}
+	// Starting an uncommitted importing_new profile must return 404, not 409.
+	if code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile":"staged-import"}`, &e); code != http.StatusNotFound {
+		t.Fatalf("POST /api/sessions for staged importing_new = %d %q, want 404", code, e.Error)
+	}
+
+	// Same while an active RunImport holds m.importing[name] for a new profile.
+	inImport := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	fresh := profiles.New("active-import")
+	go func() {
+		done <- f.m.RunImport(ctx, "active-import", &fresh, func(_ context.Context, _ string) error {
+			close(inImport)
+			<-release
+			return nil
+		})
+	}()
+	<-inImport
+	code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile":"active-import"}`, &e)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("RunImport(new): %v", err)
+	}
+	if code != http.StatusNotFound {
+		t.Fatalf("POST /api/sessions during active new import = %d %q, want 404", code, e.Error)
+	}
+
+	// Merging into an existing committed profile still returns 409 while held.
+	inMerge := make(chan struct{})
+	releaseMerge := make(chan struct{})
+	mergeDone := make(chan error, 1)
+	go func() {
+		mergeDone <- f.m.RunImport(ctx, "google", nil, func(_ context.Context, _ string) error {
+			close(inMerge)
+			<-releaseMerge
+			return nil
+		})
+	}()
+	<-inMerge
+	mergeCode := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile":"google"}`, &e)
+	close(releaseMerge)
+	if err := <-mergeDone; err != nil {
+		t.Fatalf("RunImport(existing): %v", err)
+	}
+	if mergeCode != http.StatusConflict {
+		t.Fatalf("POST /api/sessions during existing-profile merge import = %d %q, want 409", mergeCode, e.Error)
+	}
+}
+
+func TestStartSessionStoppedAsItStartedReturnsErrorText(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for range 10 {
+		geoEntered := make(chan struct{})
+		releaseGeo := make(chan struct{})
+		var once sync.Once
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
+			once.Do(func() { close(geoEntered) })
+			<-releaseGeo
+			w.WriteHeader(http.StatusNoContent)
+		})
+		f.rt.Control = mux
+
+		type startResp struct {
+			code int
+			out  sessionJSON
+		}
+		respCh := make(chan startResp, 1)
+		go func() {
+			var out sessionJSON
+			code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile":"google"}`, &out)
+			respCh <- startResp{code: code, out: out}
+		}()
+
+		select {
+		case <-geoEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("start never reached /geo")
+		}
+		live, ok := f.m.Live("google")
+		if !ok {
+			close(releaseGeo)
+			t.Fatal("expected live Starting session")
+		}
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := f.m.Stop(ctx, live.ID)
+			stopDone <- err
+		}()
+		time.Sleep(10 * time.Millisecond)
+		close(releaseGeo)
+
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		res := <-respCh
+		switch res.code {
+		case http.StatusCreated:
+			if res.out.State != string(sessions.Running) {
+				t.Fatalf("POST /api/sessions = 201 with non-running state %q (%+v)", res.out.State, res.out)
+			}
+		case http.StatusBadGateway:
+			if !strings.Contains(res.out.Error, "stopped as it started") {
+				t.Fatalf("502 error = %q, want non-empty reason mentioning stopped as it started", res.out.Error)
+			}
+		default:
+			t.Fatalf("POST /api/sessions = %d (%+v), want 201 (running) or 502", res.code, res.out)
+		}
+	}
+}
+
+func TestNoRoomMessageCountsAnonymousImportAsOther(t *testing.T) {
+	err := &sessions.NoRoomError{
+		Limit: 2 << 30,
+		Used:  1500 << 20,
+		Each:  600 << 20,
+		Running: []sessions.Usage{
+			{Profile: "google", Bytes: 500 << 20, Why: "running"},
+			{Profile: "", Bytes: 500 << 20, Why: "importing"},
+		},
+	}
+	msg := noRoomMessage(err, auth.Token{AllProfiles: true})
+	if !strings.Contains(msg, "yours: google") || !strings.Contains(msg, "and 1 more") {
+		t.Fatalf("noRoomMessage = %q, want google in yours and anonymous import counted under others", msg)
+	}
 }

@@ -513,6 +513,16 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 				continue
 			}
 			s, attached, err := m.awaitStart(ctx, l, true)
+			if err == nil && s.State != Stopping && s.State.Live() && opts.AllowAds {
+				if s.BlockAds {
+					s = m.allowAds(ctx, l)
+				} else if s.AdListMissing {
+					// Nothing to turn off, but it is off now by the agent's
+					// choice, not for want of a list.
+					_ = m.updateLive(l, func(s *Session) { s.AdListMissing = false })
+					s = m.snapshot(l)
+				}
+			}
 			if (err == nil || (st != Starting && errors.Is(err, ErrStartFailed))) && (s.State == Stopping || !s.State.Live()) {
 				// The browser we tried to attach to had already started
 				// and ended (stopped or crashed) as we attached: wait
@@ -521,14 +531,6 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 					return Session{}, false, err
 				}
 				continue
-			}
-			if err == nil && opts.AllowAds && s.BlockAds {
-				s = m.allowAds(ctx, l)
-			} else if err == nil && opts.AllowAds && s.AdListMissing {
-				// Nothing to turn off, but it is off now by the agent's
-				// choice, not for want of a list.
-				_ = m.update(l, func(s *Session) { s.AdListMissing = false })
-				s = m.snapshot(l)
 			}
 			return s, attached, err
 		}
@@ -554,7 +556,11 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 			if draining {
 				return Session{}, false, ErrClosed
 			}
-			return s, attached, fmt.Errorf("%w: the browser was stopped as it started", ErrStartFailed)
+			const why = "the browser was stopped as it started"
+			if s.Error == "" {
+				s.Error = why
+			}
+			return s, attached, fmt.Errorf("%w: %s", ErrStartFailed, why)
 		}
 		return s, attached, err
 	}
@@ -566,9 +572,14 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 // profile appeared meanwhile, to attach to instead.
 func (m *Manager) admitAndBegin(ctx context.Context, profile string, opts StartOptions) (l *live, p profiles.Profile, again bool, err error) {
 	mode := opts.Mode
-	// Check the request before stopping anyone's browser for it.
-	if _, err := m.profiles.Get(ctx, profile); err != nil {
+	// Check committed visibility before stopping anyone's browser or
+	// revealing an uncommitted new import as held (#127).
+	p, err = m.profiles.Get(ctx, profile)
+	if err != nil {
 		return nil, p, false, err
+	}
+	if p.ImportState == profiles.ImportNew {
+		return nil, profiles.Profile{}, false, profiles.ErrNotFound
 	}
 	if mode != "" && mode != profiles.ModeAPI && mode != profiles.ModeVisual {
 		return nil, p, false, fmt.Errorf("mode %q: want %q or %q", mode, profiles.ModeAPI, profiles.ModeVisual)
@@ -577,6 +588,12 @@ func (m *Manager) admitAndBegin(ctx context.Context, profile string, opts StartO
 	defer m.admit.Unlock()
 	if m.hasLive(profile) {
 		return nil, p, true, nil
+	}
+	if p, err = m.profiles.Get(ctx, profile); err != nil {
+		return nil, p, false, err
+	}
+	if p.ImportState == profiles.ImportNew {
+		return nil, profiles.Profile{}, false, profiles.ErrNotFound
 	}
 	if m.isHeld(profile) {
 		return nil, p, false, ErrProfileHeld
@@ -612,12 +629,15 @@ func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) 
 	if m.draining {
 		return nil, profiles.Profile{}, ErrClosed
 	}
-	if m.held[profile] || m.importing[profile] != nil {
-		return nil, profiles.Profile{}, ErrProfileHeld
-	}
 	p, err := m.profiles.Get(ctx, profile)
 	if err != nil {
 		return nil, p, err
+	}
+	if p.ImportState == profiles.ImportNew {
+		return nil, profiles.Profile{}, profiles.ErrNotFound
+	}
+	if m.held[profile] || m.importing[profile] != nil {
+		return nil, profiles.Profile{}, ErrProfileHeld
 	}
 	if mode == "" {
 		mode = p.DefaultMode
@@ -676,14 +696,23 @@ func (m *Manager) waitEnding(ctx context.Context, l *live) error {
 		return nil
 	}
 	if attempt != nil {
-		if err := m.wait(ctx, attempt.done); err != nil {
-			return err
-		}
-		if m.ctx.Err() != nil {
-			return ErrClosed
-		}
-		if attempt.err != nil {
+		select {
+		case <-attempt.done:
+			if m.ctx.Err() != nil {
+				return ErrClosed
+			}
+			if attempt.err != nil {
+				return nil
+			}
+		case <-l.done:
+			if m.ctx.Err() != nil {
+				return ErrClosed
+			}
 			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-m.ctx.Done():
+			return ErrClosed
 		}
 	}
 	return m.wait(ctx, l.done)
@@ -1354,6 +1383,21 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) 
 func (m *Manager) update(l *live, change func(*Session)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.updateLocked(l, change)
+}
+
+// updateLive is update, skipping the write once the session is stopping
+// or has ended so a concurrent attach never mutates a stopping session.
+func (m *Manager) updateLive(l *live, change func(*Session)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l.sess.State == Stopping || !l.sess.State.Live() {
+		return nil
+	}
+	return m.updateLocked(l, change)
+}
+
+func (m *Manager) updateLocked(l *live, change func(*Session)) error {
 	before := l.sess
 	change(&l.sess)
 	l.sess.UpdatedAt = m.now()

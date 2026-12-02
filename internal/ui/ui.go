@@ -101,7 +101,7 @@ type UI struct {
 
 	// prevMu also serialises screenshots: one at a time is plenty.
 	prevMu   sync.Mutex
-	previews map[string]cachedPreview
+	previews map[previewKey]cachedPreview
 
 	memMu   sync.Mutex
 	mem     sessions.MemoryReport
@@ -118,7 +118,7 @@ type UI struct {
 }
 
 func New(m *sessions.Manager, web *auth.Web, handoffs *handoff.Service, st *settings.Store, log *slog.Logger, o Options) *UI {
-	u := &UI{m: m, web: web, handoffs: handoffs, settings: st, log: log, o: o, pages: map[string]*template.Template{}, previews: map[string]cachedPreview{},
+	u := &UI{m: m, web: web, handoffs: handoffs, settings: st, log: log, o: o, pages: map[string]*template.Template{}, previews: map[previewKey]cachedPreview{},
 		pinTries: auth.NewLockout(5, 15*time.Minute, 15*time.Minute), twoStepDrafts: map[string]twoStepDraft{},
 		cookieImports: map[string]cookieImportDraft{}, applyCookies: seedimport.Apply, now: time.Now}
 	base := template.Must(template.New("").Funcs(funcs).ParseFS(embedded, "templates/layout.html", "templates/parts.html"))

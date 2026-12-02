@@ -419,3 +419,57 @@ func TestImportingNewProfileHiddenFromUI(t *testing.T) {
 		t.Fatalf("raw Profiles().Get = (%+v, %v), want ImportNew", got, err)
 	}
 }
+
+func TestActiveNewImportHiddenFromExportAndOverviewMemory(t *testing.T) {
+	f := newFixture(t)
+	f.profile("committed")
+	ctx := context.Background()
+
+	// Start a committed profile so Overview loads the live memory report.
+	f.rt.Memory = 512 << 20
+	f.m.SetMemoryLimit(4<<30, 1<<30)
+	if _, _, err := f.m.Start(ctx, "committed", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	inImport := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	np := profiles.New("secret-staged")
+	go func() {
+		done <- f.m.RunImport(ctx, "secret-staged", &np, func(context.Context, string) error {
+			close(inImport)
+			<-release
+			return nil
+		})
+	}()
+	<-inImport
+	defer func() {
+		close(release)
+		if err := <-done; err != nil {
+			t.Errorf("RunImport: %v", err)
+		}
+	}()
+
+	// Exporting an actively importing new profile must return 404 (not the
+	// held-profile message), even with valid matching passphrases.
+	const pass = "correct horse battery"
+	exp := f.post("/profiles/secret-staged/export", url.Values{"passphrase": {pass}, "confirm": {pass}})
+	if exp.code != http.StatusNotFound {
+		t.Fatalf("POST /profiles/secret-staged/export = %d (location=%q), want 404", exp.code, exp.location)
+	}
+
+	// Overview must count the import's memory anonymously and never expose its
+	// uncommitted profile name in the memory legend or elsewhere.
+	f.app.forget()
+	ov := f.get("/")
+	if ov.code != http.StatusOK {
+		t.Fatalf("GET / = %d", ov.code)
+	}
+	if strings.Contains(ov.body, "secret-staged") {
+		t.Fatalf("GET / leaked uncommitted importing_new profile name in Overview:\n%s", ov.body)
+	}
+	if !strings.Contains(ov.body, "committed") || !strings.Contains(ov.body, "Importing") {
+		t.Fatalf("GET / memory legend missing committed or anonymous Importing entry:\n%s", ov.body)
+	}
+}

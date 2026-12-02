@@ -221,8 +221,7 @@ func (v *Viewer) endWith(msg string, stopped bool) {
 		v.dcMu.Lock()
 		dc := v.dc
 		v.dcMu.Unlock()
-		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
-			_ = dc.SendText(msg)
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen && dc.SendText(msg) == nil {
 			time.Sleep(stopFlush)
 		}
 		v.Close()

@@ -6,13 +6,14 @@
   const profile = root.dataset.profile;
   // A handoff page points these at its own endpoints; its offer answers
   // with control from the start.
+  const isHandoff = Boolean(root.dataset.offer);
   const offerURL = root.dataset.offer || `/live/${encodeURIComponent(profile)}/offer`;
   const statusURL = root.dataset.status || `/live/${encodeURIComponent(profile)}/status`;
   const iceURL = root.dataset.ice || `/live/${encodeURIComponent(profile)}/ice`;
   // A page whose offer brings control (a handoff) keeps its own pill until
   // the offer has answered: until then the status says "Needs you", as
   // nobody has control yet.
-  let offerAnswered = !root.dataset.offer;
+  let offerAnswered = !isHandoff;
   // connectError, once set, is why this view couldn't connect: it stays in
   // the pill and the hint, which say to reload.
   let connectError = "";
@@ -54,8 +55,10 @@
   let stopped = false; // this session ended; a new session needs a fresh offer
   let replaced = false; // another tab took over this live view
   let everConnected = false; // true once the peer connection reached "connected"
+  let controlSeq = 0; // monotonic counter bumped on every control change, offer start, and lift
   let status = {};
   let zoom = 1, panX = 0, panY = 0;
+  const isHandingBack = () => Boolean(window.__bpHandingBack) || "handingBack" in document.body.dataset;
 
   function say(text) {
     note.textContent = text;
@@ -136,13 +139,23 @@
 
   async function poll() {
     if (stopped || replaced) return;
+    const seq = controlSeq;
+    let next;
     try {
       const r = await fetch(statusURL, { cache: "no-store" });
       if (r.redirected || r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
-      status = await r.json();
-      if (typeof status.record === "boolean") records = status.record;
+      next = await r.json();
     } catch (_) { /* keep the last status */ }
-    if (control && !status.human_control) { control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser(); }
+    if (stopped || replaced || seq !== controlSeq) return;
+    if (next !== undefined) {
+      status = next;
+      if (typeof status.record === "boolean") records = status.record;
+    }
+    if (control && !status.human_control) {
+      if (dc && dc.readyState === "open") lift();
+      else { controlSeq++; held.clear(); heldButtons.clear(); }
+      control = false; keyboard = false; closeChooser();
+    }
     render();
   }
 
@@ -161,31 +174,36 @@
     pc.addTransceiver("video", { direction: "recvonly" });
     dc = pc.createDataChannel("input", { ordered: true });
     dc.onopen = render;
-    dc.onclose = () => { control = false; keyboard = false; held.clear(); heldButtons.clear(); render(); };
+    dc.onclose = () => { controlSeq++; control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser(); render(); };
     dc.onmessage = (e) => {
       const m = JSON.parse(e.data);
       if (m.type === "stopped") {
         stopped = true;
+        controlSeq++;
         control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser();
         status = { state: "stopped" };
         video.srcObject = null;
         render();
         say("The browser stopped.");
         clearTimeout(say.t);
-        if (root.dataset.offer && !("handingBack" in document.body.dataset)) location.reload();
+        if (isHandoff && !isHandingBack()) location.reload();
         return;
       }
       if (m.type === "replaced") {
         replaced = true;
+        controlSeq++;
         control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser();
         video.srcObject = null;
         failed("Opened in another tab");
         return;
       }
       if (m.type === "control") {
-        control = m.on; keyboard = control && !touch;
-        if (!control) { held.clear(); heldButtons.clear(); }
-        status.human_control = m.on; // until the next poll says otherwise
+        controlSeq++;
+        const on = Boolean(m.on) && !isHandingBack();
+        if (control && !on && dc && dc.readyState === "open") lift();
+        control = on; keyboard = control && !touch;
+        if (!control) { held.clear(); heldButtons.clear(); closeChooser(); }
+        status.human_control = on; // until the next poll says otherwise
         if (keyboard) video.focus();
         render(); poll(); pollChooser();
       }
@@ -204,11 +222,24 @@
           failed("Couldn't connect to the live stream");
           return;
         }
+        if (isHandoff) {
+          // On a handoff page, an ambiguous disconnect may mean another tab
+          // replaced this viewer and its "replaced" notice was missed before
+          // teardown. Require an explicit reload so a replaced tab can never
+          // automatically steal control back.
+          if (isHandingBack() || status.ending) return;
+          controlSeq++;
+          control = false; keyboard = false; held.clear(); heldButtons.clear(); closeChooser();
+          video.srcObject = null;
+          poll();
+          failed("Connection lost");
+          return;
+        }
         who.textContent = "Disconnected"; who.className = "pill";
         poll();
-        if (!("handingBack" in document.body.dataset) && !status.ending) {
+        if (!isHandingBack() && !status.ending) {
           setTimeout(() => {
-            if (!stopped && !replaced && !("handingBack" in document.body.dataset) && !status.ending) location.reload();
+            if (!stopped && !replaced && !window.__bpHandingBack && !("handingBack" in document.body.dataset) && !status.ending) location.reload();
           }, 3000);
         }
       }
@@ -229,16 +260,22 @@
       await gathered;
       clearTimeout(t);
     }
+    controlSeq++;
     const r = await fetch(offerURL, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sdp: pc.localDescription.sdp }),
     });
     if (!r.ok) { failed((await r.text()).trim() || "Couldn't connect"); return; }
     const answer = await r.json();
+    if (isHandingBack()) { pc.close(); return; }
     await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    if (isHandingBack()) { pc.close(); return; }
     offerAnswered = true;
-    if (answer.control) { control = true; keyboard = !touch; status.human_control = true; }
+    if (answer.control && !isHandingBack()) {
+      controlSeq++;
+      control = true; keyboard = !touch; status.human_control = true;
+    }
     render();
-    if (answer.control) pollChooser();
+    if (control) pollChooser();
   }
 
   // A page's file chooser (PROJ-181). While you have control, a page that
@@ -377,7 +414,7 @@
     if (viewer.requestFullscreen) {
       try { await viewer.requestFullscreen({ navigationUI: "hide" }); } catch (_) { /* the fixed view stays */ }
     }
-    if (control && !touch) { keyboard = true; video.focus(); render(); }
+    if (control && !touch && !isHandingBack()) { keyboard = true; video.focus(); render(); }
   };
   // Esc leaves the Fullscreen API's full screen before a page sees it: it
   // also releases the keyboard, as Esc does outside it.
@@ -489,7 +526,7 @@
   const heldButtons = new Set();
   video.addEventListener("mousemove", (e) => { const p = toScreen(e.clientX, e.clientY); if (p) push({ t: "move", ...p }); });
   video.addEventListener("mousedown", (e) => {
-    if (!control || touch) return;
+    if (!control || touch || isHandingBack()) return;
     e.preventDefault(); keyboard = true; video.focus(); render();
     const p = toScreen(e.clientX, e.clientY); if (p) push({ t: "move", ...p });
     const b = e.button + 1;
@@ -524,8 +561,14 @@
     return null;
   }
   // lift sends what's queued, then lets go of every held key and button.
-  function lift() { flush(); send({ type: "lift" }); held.clear(); heldButtons.clear(); }
-  window.__bpLift = () => { if (control) { lift(); keyboard = false; } };
+  function lift() { controlSeq++; flush(); send({ type: "lift" }); held.clear(); heldButtons.clear(); }
+  window.__bpLift = () => {
+    if (control) {
+      lift();
+      control = false;
+    }
+    keyboard = false;
+  };
   // releaseKeys gives the keyboard back to this page.
   function releaseKeys() { lift(); keyboard = false; render(); }
   // While the file chooser's modal is up, keys are the modal's.

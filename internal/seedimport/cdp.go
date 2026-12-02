@@ -96,18 +96,15 @@ func applyVia(ctx context.Context, client *http.Client, baseURL string, cookies 
 				Expires:      ck.Expires,
 				PartitionKey: ck.PartitionKey,
 			}
-			// Chromium's CanonicalCookie::CreateSanitizedCookie requires an
+			// Chromium recognizes __Host- case-insensitively and requires an
 			// empty domain attribute plus an https:// URL for __Host- cookies;
-			// sending a non-empty domain causes Storage.setCookies to reject
-			// the batch with -32602.
-			if strings.HasPrefix(ck.Name, "__Host-") {
-				host := ck.Domain
-				if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-					host = "[" + host + "]"
-				}
-				p.URL = "https://" + host + "/"
+			// canonicalCookieDomain ensures IPv6 literals are bracketed for
+			// both URL and domain serialization.
+			wireDomain := canonicalCookieDomain(ck.Domain)
+			if isHostPrefixed(ck.Name) {
+				p.URL = "https://" + strings.TrimPrefix(wireDomain, ".") + "/"
 			} else {
-				p.Domain = ck.Domain
+				p.Domain = wireDomain
 			}
 			params = append(params, p)
 		}
@@ -160,12 +157,14 @@ func applyVia(ctx context.Context, client *http.Client, baseURL string, cookies 
 		}
 		present := make(map[CookieKey]bool, len(after))
 		for _, k := range after {
-			present[CookieKey{Name: k.Name, Domain: strings.ToLower(k.Domain), Path: k.Path}] = true
+			norm, _ := normalizeCookieKey(k)
+			present[norm] = true
 		}
 		for _, dom := range doms {
 			missing := 0
 			for _, ck := range byDom[dom] {
-				if !present[CookieKey{Name: ck.Name, Domain: strings.ToLower(ck.Domain), Path: ck.Path}] {
+				want, _ := normalizeCookieKey(CookieKey{Name: ck.Name, Domain: ck.Domain, Path: ck.Path})
+				if !present[want] {
 					missing++
 				}
 			}

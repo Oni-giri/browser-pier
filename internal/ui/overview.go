@@ -94,14 +94,17 @@ func (u *UI) memoryView(r *http.Request, views []profileView) memoryView {
 	i := 0
 	for _, b := range browsers {
 		c := grey
+		name := b.Profile
 		switch {
+		case name == "":
+			name = "Importing"
 		case help[b.Profile]:
 			c = "#FF6A3D"
 		case i < len(partColors):
 			c = partColors[i]
 			i++
 		}
-		mv.Parts = append(mv.Parts, memoryPart{Name: b.Profile, Bytes: b.Bytes, Color: c})
+		mv.Parts = append(mv.Parts, memoryPart{Name: name, Bytes: b.Bytes, Color: c})
 	}
 	return mv
 }

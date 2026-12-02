@@ -46,7 +46,7 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/watches" \
 
 ```json
 {
-  "id": "w_mfrgg2lbnfxgk4tf",
+  "id": "w_4a7f2c9e1b083d6f5e2a19c4",
   "kind": "text",
   "interval_s": 2,
   "text": "Build complete",
@@ -73,7 +73,7 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/watches" \
 
 `GET /api/sessions/{id}/events?after=CURSOR&wait=SECONDS`
 
-Returns queued events after `after` (start with `0`), oldest first, waiting up to `wait` seconds. Every answer returns a `cursor`; pass it as `after` on the next call. If no poll arrives for 2 minutes, watches hibernate until the next poll. Ended sessions keep their final event for 5 minutes.
+Returns queued events after `after` (start with `0`), oldest first, waiting up to `wait` seconds. Every answer returns a `cursor`; pass it as `after` on the next call. If no poll arrives for 2 minutes, watches hibernate until the next poll. An ended session returns `"session_ended": true` and keeps its final event for 5 minutes. After 5 minutes, polling that ended session still returns `200 OK` with `"session_ended": true` and no retained events.
 
 ```sh
 curl -s "https://pier.example.com/api/sessions/$SESSION/events?after=0&wait=45" \
@@ -84,16 +84,16 @@ curl -s "https://pier.example.com/api/sessions/$SESSION/events?after=0&wait=45" 
 {
   "events": [
     {
-      "cursor": 1,
+      "cursor": 1796142600001,
       "at": "2026-12-01T16:31:12Z",
-      "watch_id": "w_mfrgg2lbnfxgk4tf",
+      "watch_id": "w_4a7f2c9e1b083d6f5e2a19c4",
       "kind": "text",
-      "what": "text \"Build complete\" appeared",
+      "what": "text \"Build complete\" is on the page",
       "has_screenshot": true,
       "screenshot_bytes": 48210
     }
   ],
-  "cursor": 1
+  "cursor": 1796142600001
 }
 ```
 
@@ -104,20 +104,20 @@ Events carry BrowserPier's own wording in `what`, never raw page text. Fetch an 
 | 400 | `after: want a cursor from an earlier answer, or 0` | Pass `0` or the last returned `cursor`. |
 | 400 | `after: no such cursor here; use the cursor of your last answer, or 0` | Start from `0` or the cursor from your last response. |
 | 400 | `wait: want seconds` | Pass a non-negative integer. |
-| 404 | `no such session` | The session ended more than 5 minutes ago, or is not visible to this token. |
+| 404 | `no such session` | The session does not exist or is outside this token's allowed profiles. |
 | 503 | `BrowserPier is shutting down; ask again shortly` | Retry once it's back. |
 
 ### Fetch an event screenshot
 
 `GET /api/sessions/{id}/events/{cursor}/screenshot`
 
-Returns the PNG attached to event `cursor` (`image/png`).
+Returns the PNG attached to event `cursor` (`image/png`). Once a session ends, any numeric `cursor` returns `410 Gone`.
 
 | Status | `error` | What to do |
 |---|---|---|
-| 404 | `no such session` | The session ended more than 5 minutes ago, or is not visible to this token. |
+| 404 | `no such session` | The session does not exist or is outside this token's allowed profiles. |
 | 404 | `no screenshot for this event` | Check `has_screenshot` on the event, or check the cursor. |
-| 410 | `the screenshot isn't kept any more: it was dropped to make room, its event was read past, or the session ended` | The screenshot aged out; take a new screenshot if needed. |
+| 410 | `the screenshot isn't kept any more: it was dropped to make room, its event was read past, or the session ended` | The screenshot aged out or the session ended; take a new screenshot if needed. |
 
 ## List, renew and cancel watches
 

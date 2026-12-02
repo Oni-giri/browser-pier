@@ -1791,7 +1791,7 @@ func TestHandoffPageWhileHandingBack(t *testing.T) {
 				t.Fatalf("%s: no %q in %.300s", what, want, p.body)
 			}
 		}
-		for _, not := range []string{"data-expires", "data-offer", `name="pin"`, "Done, hand back", `id="timer"`, "live.js"} {
+		for _, not := range []string{"data-expires", "data-remaining", "data-offer", `name="pin"`, "Done, hand back", `id="timer"`, "live.js"} {
 			if strings.Contains(p.body, not) {
 				t.Fatalf("%s offers %q while handing back", what, not)
 			}
@@ -2238,5 +2238,50 @@ func TestCreateRollsBackOpenHelpOnInsertError(t *testing.T) {
 	}
 	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.NeedsHelp {
 		t.Fatalf("live session after subsequent Create: ok=%v state=%s, want NeedsHelp", ok, cur.State)
+	}
+}
+
+func TestHandoffRemainingMsInPageAndStatus(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	t0 := time.Now().Truncate(time.Second)
+	now := t0
+	f.svc.now = func() time.Time { return now }
+
+	_, token := f.open("")
+	// Advance 5 minutes: 10 minutes (600000 ms) remain.
+	now = t0.Add(5 * time.Minute)
+	wantMs := (Lifetime - 5*time.Minute).Milliseconds()
+	wantAttr := `data-remaining="` + strconv.FormatInt(wantMs, 10) + `"`
+
+	phone := browser()
+	pinPage := f.do(phone, http.MethodGet, "/h/"+token, nil, nil)
+	if pinPage.code != http.StatusOK || !strings.Contains(pinPage.body, wantAttr) {
+		t.Fatalf("PIN page = %d, missing %s", pinPage.code, wantAttr)
+	}
+
+	if p := f.do(phone, http.MethodPost, "/h/"+token+"/pin", url.Values{"pin": {"4821"}}, nil); p.code != http.StatusSeeOther {
+		t.Fatalf("enter PIN: %d %s", p.code, p.body)
+	}
+	ctrlPage := f.do(phone, http.MethodGet, "/h/"+token, nil, nil)
+	if ctrlPage.code != http.StatusOK || !strings.Contains(ctrlPage.body, wantAttr) {
+		t.Fatalf("control page = %d, missing %s", ctrlPage.code, wantAttr)
+	}
+
+	// Advance another 2 minutes and verify /h/{token}/status reports the updated server-relative remaining_ms.
+	now = t0.Add(7 * time.Minute)
+	wantStatusMs := (Lifetime - 7*time.Minute).Milliseconds()
+	st := f.do(phone, http.MethodGet, "/h/"+token+"/status", nil, nil)
+	if st.code != http.StatusOK {
+		t.Fatalf("status = %d %s", st.code, st.body)
+	}
+	var body struct {
+		Handoff     string `json:"handoff"`
+		RemainingMs int64  `json:"remaining_ms"`
+	}
+	if err := json.Unmarshal([]byte(st.body), &body); err != nil {
+		t.Fatalf("decode status %q: %v", st.body, err)
+	}
+	if body.Handoff != string(Pending) || body.RemainingMs != wantStatusMs {
+		t.Fatalf("status = %+v, want handoff=pending remaining_ms=%d", body, wantStatusMs)
 	}
 }
