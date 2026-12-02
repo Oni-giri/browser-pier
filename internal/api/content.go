@@ -71,7 +71,7 @@ func (a *API) content(w http.ResponseWriter, r *http.Request) {
 		// outline is snapshot's, as it is: its budget, refs, diff
 		// baseline and note.
 		out, err := a.tools.Content(r.Context(), s, who, pagetools.ContentIn{Format: in.Format, MaxChars: in.MaxChars, Offset: deref(in.Offset), Diff: deref(in.Diff)})
-		if a.contentError(w, s, err) {
+		if a.contentError(w, r, s, err) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"text": out})
@@ -108,7 +108,7 @@ func (a *API) content(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out, err := a.tools.PDF(r.Context(), s, who, pagetools.PDFIn{Landscape: deref(in.Landscape), Background: deref(in.Background), Pages: deref(in.Pages)})
-		if a.contentError(w, s, err) {
+		if a.contentError(w, r, s, err) {
 			return
 		}
 		// The PDF is the page's own content: never rendered here.
@@ -125,15 +125,17 @@ func (a *API) content(w http.ResponseWriter, r *http.Request) {
 
 // contentError writes a content call's error, reporting whether there
 // was one.
-func (a *API) contentError(w http.ResponseWriter, s sessions.Session, err error) bool {
+func (a *API) contentError(w http.ResponseWriter, r *http.Request, s sessions.Session, err error) bool {
 	var pe *pagetools.Error
 	switch {
 	case err == nil:
 		return false
 	case errors.As(err, &pe):
 		writeError(w, pe.Status, pe.Msg)
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		// the client went away
+	case r.Context().Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Answer all the same: MCP calls this in-process, where no
+		// status leaves 200.
+		writeError(w, http.StatusConflict, "the caller went away")
 	default:
 		a.pageInternal(w, s, "a content call", err)
 	}

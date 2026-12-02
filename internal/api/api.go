@@ -94,8 +94,8 @@ func (a *API) checkToken(ctx context.Context, tokenID string) error {
 // tokenStillThere looks the request's token up again (checkToken), for a
 // call that read its body since it was let in and takes no lease, where
 // the sessions manager would check it, and writes why it can't go on if
-// not: 401 for a token revoked meanwhile, 500 for a lookup that
-// failed (it fails closed), nothing for a client gone.
+// not: 401 for a token revoked meanwhile, 409 when the caller went away,
+// 500 for a lookup that failed (it fails closed).
 func (a *API) tokenStillThere(w http.ResponseWriter, r *http.Request, tokenID string) bool {
 	err := a.checkToken(r.Context(), tokenID)
 	switch {
@@ -103,7 +103,10 @@ func (a *API) tokenStillThere(w http.ResponseWriter, r *http.Request, tokenID st
 		return true
 	case errors.Is(err, sessions.ErrRevoked):
 		writeError(w, http.StatusUnauthorized, err.Error())
-	case r.Context().Err() != nil: // the client went away
+	case r.Context().Err() != nil:
+		// Answer all the same: MCP calls this in-process, where no
+		// status leaves 200.
+		writeError(w, http.StatusConflict, "the caller went away")
 	default:
 		a.internal(w, "checking the token", err)
 	}
@@ -449,8 +452,9 @@ func (a *API) startSession(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, sessions.ErrProfileHeld):
 		writeError(w, http.StatusConflict, err.Error())
 		return
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return // the client went away
+	case err != nil && (r.Context().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		writeError(w, http.StatusConflict, "the caller went away")
+		return
 	case err != nil:
 		a.internal(w, "starting a session", err)
 		return

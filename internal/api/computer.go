@@ -182,6 +182,7 @@ func (a *API) computer(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-time.After(d):
 			case <-r.Context().Done():
+				writeError(w, http.StatusConflict, "the caller went away")
 				return
 			}
 			if a.afterWait != nil {
