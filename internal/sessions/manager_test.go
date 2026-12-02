@@ -1227,9 +1227,71 @@ func TestStartDoesNotReturnStoppingWhenStoppedAtReadiness(t *testing.T) {
 			if res.err == nil && (res.s.State == Stopping || !res.s.State.Live()) {
 				t.Fatalf("Start returned err=nil with non-running state %s", res.s.State)
 			}
-			if res.err != nil && !errors.Is(res.err, ErrStartFailed) {
-				t.Fatalf("Start err = %v, want nil or ErrStartFailed", res.err)
+			if res.err != nil {
+				if !errors.Is(res.err, ErrStartFailed) {
+					t.Fatalf("Start err = %v, want nil or ErrStartFailed", res.err)
+				}
+				if !strings.Contains(res.s.Error, "stopped as it started") {
+					t.Fatalf("Start s.Error = %q, want reason mentioning stopped as it started", res.s.Error)
+				}
 			}
 		}
 	})
+}
+
+func TestWaitEndingWakesWhenContainerExitsBeforeStopReturns(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	s1 := f.start(f.m)
+
+	stopEntered := make(chan struct{})
+	releaseStop := make(chan struct{})
+	f.rt.BeforeStop = func(string) {
+		close(stopEntered)
+		<-releaseStop
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		_, err := f.m.Stop(ctx, s1.ID)
+		stopDone <- err
+	}()
+	<-stopEntered
+
+	type startRes struct {
+		s        Session
+		attached bool
+		err      error
+	}
+	startCh := make(chan startRes, 1)
+	startCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	go func() {
+		s, attached, err := f.m.Start(startCtx, "google", "")
+		startCh <- startRes{s, attached, err}
+	}()
+
+	// Let Start enter waitEnding while ContainerStop is still blocked.
+	time.Sleep(30 * time.Millisecond)
+
+	// Container exits independently while Docker's Stop HTTP reply is still hung.
+	f.rt.Exit(s1.ContainerID, 0)
+
+	// Start must wake immediately on l.done and launch a fresh browser without
+	// waiting for releaseStop.
+	select {
+	case res := <-startCh:
+		if res.err != nil || res.attached || res.s.ID == s1.ID || res.s.State != Running {
+			close(releaseStop)
+			t.Fatalf("Start = (%+v, attached=%v, err=%v), want fresh Running session", res.s, res.attached, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseStop)
+		t.Fatal("Start stayed blocked in waitEnding after l.done closed")
+	}
+
+	close(releaseStop)
+	if err := <-stopDone; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
 }

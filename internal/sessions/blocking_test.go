@@ -241,3 +241,180 @@ func TestBlockingWarningsNeverLogContainerText(t *testing.T) {
 		t.Fatalf("expected numeric statuses in warnings:\n%s", out)
 	}
 }
+
+// TestAllowAdsAttachRetriesOnConcurrentStopAndPinsToSession verifies that
+// allowAds pins its /proxy/blocking/off call to the original live session via
+// sockOpLocked (so Stop cancels it and end waits for it before releasing the
+// profile), and that StartWith applies the final live-state check after both
+// AllowAds branches so an attach never returns Stopping or Stopped.
+func TestAllowAdsAttachRetriesOnConcurrentStopAndPinsToSession(t *testing.T) {
+	t.Run("blocking-off call pinned to session and retries after Stop", func(t *testing.T) {
+		f := newFixture(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		f.m.SetBlocklist(func() []byte { return []byte("# browserpier domain set 1\nads.example.com\n") })
+
+		offEntered := make(chan struct{})
+		releaseOff := make(chan struct{})
+		offCtxDone := make(chan struct{})
+		var offOnce sync.Once
+		var offMu sync.Mutex
+		offCalls := 0
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		mux.HandleFunc("POST /proxy/blocking/off", func(w http.ResponseWriter, r *http.Request) {
+			offMu.Lock()
+			offCalls++
+			offMu.Unlock()
+			offOnce.Do(func() { close(offEntered) })
+			select {
+			case <-r.Context().Done():
+				close(offCtxDone)
+				return
+			case <-releaseOff:
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+		f.rt.Control = mux
+
+		s1 := f.start(f.m)
+		if !s1.BlockAds {
+			t.Fatalf("initial session should block ads: %+v", s1)
+		}
+
+		type res struct {
+			s        Session
+			attached bool
+			err      error
+		}
+		startCh := make(chan res, 1)
+		go func() {
+			s, attached, err := f.m.StartWith(ctx, "google", StartOptions{AllowAds: true})
+			startCh <- res{s, attached, err}
+		}()
+
+		select {
+		case <-offEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("allowAds never called /proxy/blocking/off")
+		}
+
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := f.m.Stop(ctx, s1.ID)
+			stopDone <- err
+		}()
+
+		// Stop/end must cancel l.opCtx, aborting the pinned blocking-off call
+		// before a replacement session can bind the profile's socket.
+		select {
+		case <-offCtxDone:
+		case <-time.After(5 * time.Second):
+			close(releaseOff)
+			t.Fatal("allowAds control call was not cancelled when its session ended")
+		}
+		close(releaseOff)
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		got := <-startCh
+		if got.err != nil || got.attached || got.s.ID == s1.ID || got.s.State != Running || got.s.BlockAds {
+			t.Fatalf("StartWith(AllowAds) racing Stop = (%+v, attached=%v, err=%v), want fresh Running session without BlockAds", got.s, got.attached, got.err)
+		}
+		offMu.Lock()
+		calls := offCalls
+		offMu.Unlock()
+		if calls != 1 {
+			t.Fatalf("/proxy/blocking/off called %d times, want 1 (only on the old session)", calls)
+		}
+	})
+
+	t.Run("allowAds skips socket call once original session is stopping or ended", func(t *testing.T) {
+		f := newFixture(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		f.m.SetBlocklist(func() []byte { return []byte("# browserpier domain set 1\nads.example.com\n") })
+
+		fb := &fakeBlocker{}
+		f.rt.Control = fb.mux()
+		s1 := f.start(f.m)
+		f.m.mu.Lock()
+		l1 := f.m.live["google"]
+		f.m.mu.Unlock()
+		if _, err := f.m.Stop(ctx, s1.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Start a brand-new blocking session s2 on the same profile. Calling
+		// allowAds with the ended l1 must NOT touch s2's control socket!
+		s2 := f.start(f.m)
+		got := f.m.allowAds(ctx, l1)
+		if got.State != Stopped || got.ID != s1.ID {
+			t.Fatalf("allowAds(ended l1) = %+v, want Stopped %s", got, s1.ID)
+		}
+		fb.mu.Lock()
+		off := fb.off
+		fb.mu.Unlock()
+		if off != 0 {
+			t.Fatalf("allowAds(ended l1) reached new session's control socket (off=%d)", off)
+		}
+		if cur, ok := f.m.Live("google"); !ok || cur.ID != s2.ID || !cur.BlockAds {
+			t.Fatalf("new session s2 was affected: %+v, ok=%v", cur, ok)
+		}
+	})
+
+	t.Run("AdListMissing attach does not return Stopping", func(t *testing.T) {
+		f := newFixture(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		f.m.SetBlocklist(func() []byte { return nil })
+
+		s1 := f.start(f.m)
+		if !s1.AdListMissing {
+			t.Fatalf("expected AdListMissing on initial session: %+v", s1)
+		}
+		// Simulate a concurrent Stop that transitions s1 to Stopping and finishes.
+		f.m.mu.Lock()
+		l := f.m.live["google"]
+		f.m.mu.Unlock()
+		// Exercise updateLive on a Stopping session: must leave Stopping intact.
+		stopEntered := make(chan struct{})
+		releaseStop := make(chan struct{})
+		f.rt.BeforeStop = func(string) {
+			close(stopEntered)
+			<-releaseStop
+		}
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := f.m.Stop(ctx, s1.ID)
+			stopDone <- err
+		}()
+		<-stopEntered
+
+		_ = f.m.updateLive(l, func(s *Session) { s.AdListMissing = false })
+		if snap := f.m.snapshot(l); snap.State != Stopping || !snap.AdListMissing {
+			close(releaseStop)
+			t.Fatalf("updateLive modified Stopping session: %+v", snap)
+		}
+
+		type res struct {
+			s        Session
+			attached bool
+			err      error
+		}
+		startCh := make(chan res, 1)
+		go func() {
+			s, attached, err := f.m.StartWith(ctx, "google", StartOptions{AllowAds: true})
+			startCh <- res{s, attached, err}
+		}()
+		time.Sleep(30 * time.Millisecond)
+		close(releaseStop)
+
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		got := <-startCh
+		if got.err != nil || got.attached || got.s.ID == s1.ID || got.s.State != Running || got.s.AdListMissing {
+			t.Fatalf("StartWith(AllowAds) on AdListMissing racing Stop = (%+v, attached=%v, err=%v), want fresh Running session", got.s, got.attached, got.err)
+		}
+	})
+}

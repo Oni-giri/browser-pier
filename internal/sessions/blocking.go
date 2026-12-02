@@ -62,15 +62,44 @@ func (m *Manager) writeBlockFile(profile string, on bool) (bool, error) {
 }
 
 // allowAds turns blocking off in a running browser, for the rest of its
-// session, and returns the session as it then is. If the browser can't be
-// told, blocking stays on and the session says so.
+// session, and returns the session as it then is. The control call is pinned
+// to l via sockOpLocked so it can never reach a later session on the same
+// profile. If the browser can't be told, blocking stays on and the session
+// says so.
 func (m *Manager) allowAds(ctx context.Context, l *live) Session {
-	s := m.snapshot(l)
-	if err := m.control(ctx, s.Profile, http.MethodPost, "/proxy/blocking/off", nil, nil); err != nil {
-		m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "failure", controlFailure(err))
+	m.mu.Lock()
+	s := l.snapshotLocked(m.now())
+	if s.State == Stopping || !s.State.Live() {
+		m.mu.Unlock()
 		return s
 	}
-	_ = m.update(l, func(s *Session) { s.BlockAds = false })
+	opCtx, ok := m.sockOpLocked(l)
+	m.mu.Unlock()
+	if !ok {
+		return s
+	}
+	reqCtx, cancel := context.WithCancel(opCtx)
+	stop := context.AfterFunc(ctx, cancel)
+	if ctx.Err() != nil {
+		cancel()
+	}
+	err := func() error {
+		defer func() {
+			stop()
+			cancel()
+			m.mu.Lock()
+			m.sockOpDoneLocked(l)
+			m.mu.Unlock()
+		}()
+		return m.control(reqCtx, s.Profile, http.MethodPost, "/proxy/blocking/off", nil, nil)
+	}()
+	if err != nil {
+		if opCtx.Err() == nil {
+			m.log.Warn("couldn't turn ad and tracker blocking off", "session", s.ID, "failure", controlFailure(err))
+		}
+		return m.snapshot(l)
+	}
+	_ = m.updateLive(l, func(s *Session) { s.BlockAds = false })
 	return m.snapshot(l)
 }
 
