@@ -425,13 +425,24 @@ func (u *UI) deleteProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 // backTo is where a form goes after: its "back" field when that is a
-// path on this site, or else fallback.
+// path on this site, or else fallback. Browsers drop tabs and newlines
+// from URLs and treat a backslash as a slash, so any of those is refused
+// outright.
 func backTo(r *http.Request, fallback string) string {
 	b := r.PostFormValue("back")
-	if strings.HasPrefix(b, "/") && !strings.HasPrefix(b, "//") && !strings.Contains(b, `\`) {
-		return b
+	for _, c := range b {
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return fallback
+		}
 	}
-	return fallback
+	if !strings.HasPrefix(b, "/") || strings.HasPrefix(b, "//") {
+		return fallback
+	}
+	u, err := url.Parse(b)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+		return fallback
+	}
+	return b
 }
 
 // emphasised reports whether one of vs already has the emphasis card.
