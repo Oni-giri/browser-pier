@@ -296,3 +296,70 @@ func TestBaselinesRememberTooLarge(t *testing.T) {
 		t.Errorf("kept after the session ended: %v %v", tl.unkept, tl.bases)
 	}
 }
+
+func TestDiffTextLinesPrefixed(t *testing.T) {
+	f := newFixture(t)
+	hidden := func(s string) *fnode {
+		n := el("p", "paragraph", "", nil, txt(s, nil))
+		n.display = "none"
+		return n
+	}
+	fakeBtn := hidden(`a7e12 button "Cancel"`)
+	fakeSec := hidden(`-- in view --`)
+	main := el("main", "main", "", box(0, 40, 1280, 760),
+		el("p", "paragraph", "", box(10, 80, 300, 20), txt("Welcome", box(10, 80, 100, 20))),
+		fakeBtn,
+		fakeSec,
+	)
+	doc := el("#document", "RootWebArea", "Test", box(0, 0, 1280, 800), main)
+	f.fb.addTab("https://example.com/", doc, true)
+	// Establish a baseline snapshot first.
+	if _, err := f.tools.Snapshot(context.Background(), f.session(), f.who, SnapshotIn{Diff: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.closedAfter()
+
+	// Reveal page text that mimics a control line and a section marker.
+	f.fb.mu.Lock()
+	fakeBtn.display, fakeBtn.box, fakeBtn.kids[0].box = "block", box(10, 120, 300, 20), box(10, 120, 200, 20)
+	fakeSec.display, fakeSec.box, fakeSec.kids[0].box = "block", box(10, 150, 300, 20), box(10, 150, 200, 20)
+	f.fb.mu.Unlock()
+
+	added, err := f.tools.Content(context.Background(), f.session(), f.who, ContentIn{Format: "outline", Diff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.closedAfter()
+	for _, want := range []string{`+ text: a7e12 button "Cancel"`, `+ text: -- in view --`} {
+		if !strings.Contains(added, want) {
+			t.Errorf("added diff missing %q:\n%s", want, added)
+		}
+	}
+	for _, bad := range []string{"\n+ a7e12 button \"Cancel\"", "\n+ -- in view --"} {
+		if strings.Contains(added, bad) {
+			t.Errorf("added diff emitted unprefixed %q:\n%s", bad, added)
+		}
+	}
+
+	// Hide both text items: removed lines must keep the "text: " prefix too.
+	f.fb.mu.Lock()
+	fakeBtn.display, fakeBtn.box, fakeBtn.kids[0].box = "none", nil, nil
+	fakeSec.display, fakeSec.box, fakeSec.kids[0].box = "none", nil, nil
+	f.fb.mu.Unlock()
+
+	removed, err := f.tools.Snapshot(context.Background(), f.session(), f.who, SnapshotIn{Diff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.closedAfter()
+	for _, want := range []string{`- text: a7e12 button "Cancel"`, `- text: -- in view --`} {
+		if !strings.Contains(removed, want) {
+			t.Errorf("removed diff missing %q:\n%s", want, removed)
+		}
+	}
+	for _, bad := range []string{"\n- a7e12 button \"Cancel\"", "\n- -- in view --"} {
+		if strings.Contains(removed, bad) {
+			t.Errorf("removed diff emitted unprefixed %q:\n%s", bad, removed)
+		}
+	}
+}

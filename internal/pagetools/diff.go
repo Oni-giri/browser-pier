@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/Oni-giri/browser-pier/internal/fence"
 )
 
 // Snapshot diffs (PROJ-114): after act, what changed on the page since the
@@ -528,7 +530,7 @@ func (c *call) changes(ctx context.Context, keepWhole bool) (*page, diffResult, 
 	oldPage := &page{frame: b.frame, loader: b.loader}
 	body, trailer := diffItems(b.items, cur).render(func(it item, old bool) string {
 		if !it.control && !it.iframe {
-			return capText(it.text, maxDiffText)
+			return capText(fence.TextLine(it.text), maxDiffText)
 		}
 		if old {
 			return c.line(oldPage, it)
