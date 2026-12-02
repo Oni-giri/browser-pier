@@ -44,7 +44,7 @@ make lint test build   # fast: no Docker needed
 make test-docker       # builds the browser image and runs the Docker tests (several minutes)
 ```
 
-`gh auth login` signs the GitHub CLI in if `gh auth status` says it isn't. Coding agents start with [AGENTS.md](AGENTS.md); work is tracked in Jira, which an agent reaches through the Atlassian MCP connector.
+`gh auth login` signs the GitHub CLI in if `gh auth status` says it isn't. Coding agents start with [AGENTS.md](AGENTS.md); work is tracked in GitHub Issues on `Oni-giri/browser-pier`.
 
 ## Building and testing
 
@@ -134,7 +134,7 @@ The binary embeds the docs too (`internal/docs`), so each version serves its own
 
 ## Changes
 
-- Small, focused commits, each naming its task, e.g. `PROJ-5: session lifecycle state machine`.
+- Small, focused commits starting with `#<n>:`, e.g. `#282: read on-screen nodes before off-screen siblings`.
 - Write tests alongside the code.
 - If the code and the spec disagree, raise it rather than diverging, and update SPEC.md when a decision changes.
 

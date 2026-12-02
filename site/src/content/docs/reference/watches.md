@@ -102,10 +102,22 @@ Events carry BrowserPier's own wording in `what`, never raw page text. Fetch an 
 | Status | `error` | What to do |
 |---|---|---|
 | 400 | `after: want a cursor from an earlier answer, or 0` | Pass `0` or the last returned `cursor`. |
+| 400 | `after: no such cursor here; use the cursor of your last answer, or 0` | Start from `0` or the cursor from your last response. |
 | 400 | `wait: want seconds` | Pass a non-negative integer. |
 | 404 | `no such session` | The session ended more than 5 minutes ago, or is not visible to this token. |
-| 410 | (screenshot evicted) | The event's screenshot aged out; take a fresh screenshot. |
 | 503 | `BrowserPier is shutting down; ask again shortly` | Retry once it's back. |
+
+### Fetch an event screenshot
+
+`GET /api/sessions/{id}/events/{cursor}/screenshot`
+
+Returns the PNG attached to event `cursor` (`image/png`).
+
+| Status | `error` | What to do |
+|---|---|---|
+| 404 | `no such session` | The session ended more than 5 minutes ago, or is not visible to this token. |
+| 404 | `no screenshot for this event` | Check `has_screenshot` on the event, or check the cursor. |
+| 410 | `the screenshot isn't kept any more: it was dropped to make room, its event was read past, or the session ended` | The screenshot aged out; take a new screenshot if needed. |
 
 ## List, renew and cancel watches
 

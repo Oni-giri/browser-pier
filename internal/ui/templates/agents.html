@@ -86,9 +86,10 @@ codex mcp add browserpier --url {{.Base}}/mcp \
   "headers": {"Authorization": "Bearer ${PIER_TOKEN}"}
 }}}
 
-<span class="c"># tools: start_browser, request_handoff, stop_browser…
-# Visual mode: screenshot, visual_snapshot, click, type_text, press_keys, scroll, drag, wait, zoom
+<span class="c"># tools: start_browser, request_handoff, stop_browser, read_docs…
+# Visual mode: screenshot, visual_snapshot, click, type_text, press_keys, open_url, scroll, drag, wait, zoom
 # API mode: snapshot, find, act, wait_for, navigate, tabs, page_content
+# watches: watch, wait_for_event, list_watches, renew_watch, cancel_watch
 # page text comes in &lt;page&gt;: &lt;url&gt; and &lt;title&gt; are BrowserPier's, the page_content tag the page's</span></pre>
       <div data-panel="Agent" hidden>
         <p class="code-note">Create a token, set it as <code>PIER_TOKEN</code> where your agent runs, then paste this into the agent's chat. It reads BrowserPier's setup guide and connects itself, whichever agent it is. The token stays out of the chat.</p>

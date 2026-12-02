@@ -16,7 +16,7 @@ Versions follow semver; 0.x releases may still change the API.
 6. **Umbrel.** In `umbrel/yakitori-browserpier/`:
    - **Pin the image:** in `docker-compose.yml`, set it to `ghcr.io/oni-giri/browser-pier:X.Y.Z@sha256:<digest>`. The digest is the multi-arch index's, from `docker buildx imagetools inspect ghcr.io/oni-giri/browser-pier:X.Y.Z`.
    - **Pin the browser image:** set `BROWSERPIER_BROWSER_IMAGE` the same way, with `browser-pier-chromium`'s digest.
-   - **Version:** set `version:` in `umbrel-app.yml` to `X.Y.Z`, and fill in `releaseNotes`.
+   - **Version:** set `version:` in `umbrel-app.yml` to `X.Y.Z`, fill in `releaseNotes`, and check `description:` for any architecture notes (remove single-arch caveats on multi-arch releases; add one for single-arch fallback builds).
    - **Publish:** commit to `main`, then copy the folder into the app store repository, `Oni-giri/yakitoris-app-store`.
 
 ## When CI is unavailable (manual fallback)
