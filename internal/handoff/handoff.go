@@ -285,6 +285,9 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 	if sess.State != sessions.Running {
 		return Handoff{}, "", ErrNotRunning
 	}
+	if sess.HumanControl {
+		return Handoff{}, "", sessions.ErrHumanDriving
+	}
 	p, err := s.m.Profiles().Get(ctx, sess.Profile)
 	if err != nil {
 		return Handoff{}, "", err
@@ -327,7 +330,9 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 	s.mu.Unlock()
 	if err != nil {
 		// No handoff, so no help: the browser is the agent's again.
-		_, _ = s.m.EndHandoff(sessionID, epoch)
+		if _, rerr := s.m.EndHandoff(sessionID, epoch); rerr != nil && !errors.Is(rerr, sessions.ErrNotRunning) && !errors.Is(rerr, sessions.ErrHandoffEnded) {
+			s.log.Warn("rolling back help after failed handoff insert", "handoff", h.ID, "session", sessionID, "err", rerr)
+		}
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: handoffs.session_id") {
 			return Handoff{}, "", ErrOpen // another Create got in first
 		}
