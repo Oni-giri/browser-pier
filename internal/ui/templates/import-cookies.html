@@ -1,0 +1,116 @@
+{{define "content"}}{{with .Data}}
+<div class="page">
+  <div class="crumbs" style="margin-bottom:20px"><a href="/profiles">Profiles</a><span class="sep">/</span><h1>Import cookies</h1></div>
+  <div class="cell" style="max-width:640px;padding:0">{{template "fields" .}}</div>
+</div>
+{{end}}{{end}}
+
+{{define "form"}}
+<dialog data-open aria-labelledby="import-cookies-title">{{template "fields" .}}</dialog>
+{{end}}
+
+{{define "fields"}}
+{{- if eq .Stage "review"}}
+<form method="post" action="/profiles/import-cookies/confirm"
+  {{if .Modal}}hx-post="/profiles/import-cookies/confirm" hx-target="closest dialog" hx-swap="outerHTML"{{end}} data-busy="Importing offline…">
+  <div class="dlg-head">
+    <div>
+      <h2 id="import-cookies-title">Review cookies to import</h2>
+      <p>Detected {{.FormatLabel}}. Choose only the domains this profile needs.</p>
+    </div>
+    {{if .Modal}}<button class="close" type="button" data-close aria-label="Close">✕</button>{{end}}
+  </div>
+  <div class="dlg-body">
+    {{with .Error}}<p class="errors" role="alert">{{.}}</p>{{end}}
+    <p class="notice">{{.Warning}}</p>
+    {{if .Dropped}}
+    <div class="notice">
+      <b>Skipped items ({{.TotalDropped}})</b>
+      <ul class="drop-list">{{range .Dropped}}<li>{{.Count}} · {{.Reason}}</li>{{end}}</ul>
+    </div>
+    {{end}}
+    <fieldset class="field" style="border:0;padding:0;margin:0 0 18px">
+      <legend class="label" style="font-weight:500;margin-bottom:8px">Domains to import</legend>
+      <div class="domain-list">
+        {{range .Domains}}
+        <label class="domain-item">
+          <input type="checkbox" name="domain" value="{{.Domain}}"{{if index $.Selected .Domain}} checked{{end}}>
+          <span>
+            <b>{{.Domain}}</b>
+            <small>
+              {{- if .Cookies}}{{.Cookies}} {{plural .Cookies "cookie" "cookies"}} ({{.HTTPOnly}} HttpOnly, {{.Secure}} Secure){{else}}0 cookies{{end -}}
+              {{- if .SessionDropped}} · {{.SessionDropped}} session {{plural .SessionDropped "cookie" "cookies"}} dropped{{end -}}
+              {{- if not .LatestExpiry.IsZero}} · latest expiry {{.LatestExpiry.Format "2006-01-02"}}{{end -}}
+              {{- if .HasLocalStorage}} · localStorage ({{.StorageKeys}} {{plural .StorageKeys "key" "keys"}}){{end -}}
+            </small>
+          </span>
+        </label>
+        {{end}}
+      </div>
+      <span class="hint">All domains start unticked. Session cookies can't be imported and were already dropped.</span>
+    </fieldset>
+    <fieldset class="field" style="border:0;padding:0;margin:0 0 18px">
+      <legend class="label" style="font-weight:500;margin-bottom:8px">Destination</legend>
+      <div class="radio-card with-choices">
+        <label>
+          <input id="ci-target-new" type="radio" name="target" value="new"{{if ne .Target "existing"}} checked{{end}}>
+          <span><b>New profile</b><span class="rec">Recommended</span><small>Creates a fresh profile with your default settings. If the import fails, the profile is removed.</small></span>
+        </label>
+        <div style="margin:10px 0 2px 28px">
+          <label class="prefix"><span>/profiles/</span><input name="new_name" value="{{.NewName}}" pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" maxlength="32" autocomplete="off" spellcheck="false" placeholder="github" data-select="#ci-target-new"></label>
+        </div>
+      </div>
+      <div class="radio-card with-choices">
+        <label>
+          <input id="ci-target-existing" type="radio" name="target" value="existing"{{if eq .Target "existing"}} checked{{end}}{{if not .Stopped}} disabled{{end}}>
+          <span><b>Existing stopped profile</b><small>Merges in: cookies with the same name, domain and path are replaced; other cookies and localStorage keys are kept.</small></span>
+        </label>
+        {{if .Stopped}}
+        <div style="margin:10px 0 2px 28px">
+          <select class="input" name="existing_name" aria-label="Stopped profile">
+            <option value="">Choose a stopped profile…</option>
+            {{range .Stopped}}<option value="{{.}}"{{if eq . $.ExistingName}} selected{{end}}>{{.}}</option>{{end}}
+          </select>
+        </div>
+        {{else}}
+        <p class="caption" style="margin:8px 0 2px 28px">No stopped profiles available to merge into.</p>
+        {{end}}
+      </div>
+    </fieldset>
+  </div>
+  <div class="dlg-foot">
+    {{if .Modal}}<button class="btn" type="button" data-close>Cancel</button>{{else}}<a class="btn" href="/profiles">Cancel</a>{{end}}
+    <button class="btn primary" type="submit">Import selected</button>
+  </div>
+</form>
+{{- else}}
+<form method="post" action="/profiles/import-cookies/upload" enctype="multipart/form-data"
+  {{if .Modal}}hx-post="/profiles/import-cookies/upload" hx-encoding="multipart/form-data" hx-target="closest dialog" hx-swap="outerHTML"{{end}} data-busy="Reading…">
+  <div class="dlg-head">
+    <div>
+      <h2 id="import-cookies-title">Import cookies</h2>
+      <p>Seed a profile with logins exported from your own browser. Nothing is written until you review and confirm.</p>
+    </div>
+    {{if .Modal}}<button class="close" type="button" data-close aria-label="Close">✕</button>{{end}}
+  </div>
+  <div class="dlg-body">
+    {{with .Error}}<p class="errors" role="alert">{{.}}</p>{{end}}
+    {{if .Dropped}}
+    <div class="notice">
+      <b>Skipped items ({{.TotalDropped}})</b>
+      <ul class="drop-list">{{range .Dropped}}<li>{{.Count}} · {{.Reason}}</li>{{end}}</ul>
+    </div>
+    {{end}}
+    <label class="field">
+      <span class="label">Export file</span>
+      <input class="input" name="file" type="file" accept=".json,.txt" required style="padding:8px 10px">
+      <span class="hint">Playwright <code>storageState</code> JSON, Cookie-Editor / EditThisCookie JSON, or Netscape <code>cookies.txt</code>. Up to 5 MiB, parsed in memory only.</span>
+    </label>
+  </div>
+  <div class="dlg-foot">
+    {{if .Modal}}<button class="btn" type="button" data-close>Cancel</button>{{else}}<a class="btn" href="/profiles">Cancel</a>{{end}}
+    <button class="btn primary" type="submit">Review domains</button>
+  </div>
+</form>
+{{- end}}
+{{end}}

@@ -249,12 +249,20 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		profile, cid string
 		state        State
 		agents       []string
+		importing    bool
 	}
 	m.mu.Lock()
 	var entries []entry
 	for _, l := range m.live {
 		s := l.snapshotLocked()
-		entries = append(entries, entry{s.Profile, s.ContainerID, s.State, s.InUseBy})
+		entries = append(entries, entry{profile: s.Profile, cid: s.ContainerID, state: s.State, agents: s.InUseBy})
+	}
+	for _, imp := range m.importing {
+		st := Starting
+		if imp.ready {
+			st = Running
+		}
+		entries = append(entries, entry{profile: imp.profile, cid: imp.cid, state: st, importing: true})
 	}
 	m.mu.Unlock()
 	sort.Slice(entries, func(i, j int) bool { return entries[i].profile < entries[j].profile })
@@ -275,7 +283,9 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		}
 		total += used
 		why := string(e.state)
-		if len(e.agents) > 0 {
+		if e.importing {
+			why = "importing"
+		} else if len(e.agents) > 0 {
 			why = "in use by " + strings.Join(e.agents, ", ")
 		} else if e.state == NeedsHelp {
 			why = "a person has it"

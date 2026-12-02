@@ -183,6 +183,7 @@ var (
 		"BROWSERPIER_TZ_OVERRIDE",
 		"BROWSERPIER_LOCALE_OVERRIDE",
 		"BROWSERPIER_LOCAL_NETWORK",
+		"BROWSERPIER_NO_NETWORK", // true refuses all egress and skips geo lookup (#127)
 		"BROWSERPIER_HOST_IPS",
 		"BROWSERPIER_BLOCK_ADS",
 		"BROWSERPIER_MODE", // api or visual (PROJ-150); the entrypoint refuses any other

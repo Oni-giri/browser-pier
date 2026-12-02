@@ -93,6 +93,12 @@ func TestGuardAcceptsWhatTheBuildersMake(t *testing.T) {
 	if err := c.checkCreate(kindBrowser, c.browserCreateOptions("", goldenSpec())); err != nil {
 		t.Errorf("keep-id with options: %v", err)
 	}
+	// Offline import browser sets BROWSERPIER_NO_NETWORK=true (#127).
+	offline := goldenSpec()
+	offline.Env = append(slices.Clone(offline.Env), "BROWSERPIER_NO_NETWORK=true")
+	if err := guardClient(t, false, appArmorPlan{}).checkCreate(kindBrowser, guardClient(t, false, appArmorPlan{}).browserCreateOptions("", offline)); err != nil {
+		t.Errorf("offline import env refused: %v", err)
+	}
 	// Each environment variable is optional but the first two, and a
 	// value may be empty.
 	spec := goldenSpec()

@@ -93,6 +93,19 @@ func TestDecideGeo(t *testing.T) {
 	if called || g.Source != "override" || g.TimeZone != "Asia/Tokyo" || strings.Join(g.Accept, ",") != "ja-JP,ja,en-US,en" {
 		t.Fatalf("override: %+v (lookup called: %t)", g, called)
 	}
+	// NoNetwork skips lookup even for a proxied profile with no stored location.
+	offline := config{GeoURL: "https://ifconfig.co/json", NoNetwork: true}
+	called = false
+	g, err = decideGeo(offline, true, func() (string, string, string, error) { called = true; return "", "", "", nil })
+	if err != nil || called || g.Source != "none" {
+		t.Fatalf("offline proxied without stored: %+v, err=%v, called=%t", g, err, called)
+	}
+	offlineStored := offline
+	offlineStored.StoredCountry, offlineStored.StoredTZ = "DE", "Europe/Berlin"
+	g, err = decideGeo(offlineStored, true, func() (string, string, string, error) { called = true; return "", "", "", nil })
+	if err != nil || called || g.Source != "stored" || g.TimeZone != "Europe/Berlin" {
+		t.Fatalf("offline proxied with stored: %+v, err=%v, called=%t", g, err, called)
+	}
 }
 
 func TestLocaleFor(t *testing.T) {

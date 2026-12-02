@@ -213,6 +213,25 @@ func TestBrandLogoConsistency(t *testing.T) {
 	if !bytes.Equal(staticIcon, umbrelIcon) {
 		t.Fatalf("umbrel/yakitori-browserpier/icon.svg differs from internal/ui/static/icon.svg")
 	}
+	siteFavicon, err := os.ReadFile("../../site/public/favicon.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(staticIcon, siteFavicon) {
+		t.Fatalf("site/public/favicon.svg differs from internal/ui/static/icon.svg")
+	}
+	for path, wantSVG := range map[string]string{
+		"../../site/src/assets/logo-light.svg": `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28"><rect width="28" height="28" rx="7" fill="#0F172A"/><path d="M5.5 13.8h17M8.5 5.6v13M14 13.8v4.8M19.5 13.8v4.8" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/><polygon points="10.8,5.4 21.5,5.4 19,8.1 21.5,10.8 10.8,10.8" fill="#2F6BFF"/><path d="M5.5 22.2q4.25-1.5 8.5 0t8.5 0" fill="none" stroke="#2F6BFF" stroke-width="2" stroke-linecap="round"/></svg>`,
+		"../../site/src/assets/logo-dark.svg":  `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28"><rect width="28" height="28" rx="7" fill="#E8EDF5"/><path d="M5.5 13.8h17M8.5 5.6v13M14 13.8v4.8M19.5 13.8v4.8" fill="none" stroke="#111A2E" stroke-width="2" stroke-linecap="round"/><polygon points="10.8,5.4 21.5,5.4 19,8.1 21.5,10.8 10.8,10.8" fill="#2F6BFF"/><path d="M5.5 22.2q4.25-1.5 8.5 0t8.5 0" fill="none" stroke="#2F6BFF" stroke-width="2" stroke-linecap="round"/></svg>`,
+	} {
+		b, err := os.ReadFile(path) //nolint:gosec // fixed repo paths in test
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if strings.TrimSpace(string(b)) != wantSVG {
+			t.Errorf("%s does not match the canonical navy logo SVG:\ngot:  %s\nwant: %s", path, strings.TrimSpace(string(b)), wantSVG)
+		}
+	}
 	iconStr := string(staticIcon)
 	for _, needle := range []string{
 		`viewBox="0 0 28 28"`,
