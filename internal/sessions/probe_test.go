@@ -1087,3 +1087,46 @@ func TestHelpThatNeverOpenedIsNotLoggedAsCancelled(t *testing.T) {
 		}
 	}
 }
+
+// Start called while the previous session has already reached Failed or Stopped
+// (still in m.live until its in-flight socket ops finish) must wait for it to
+// finish ending and start a fresh browser, never attaching to the dead one or
+// failing with the previous browser's exit error.
+func TestStartWaitsForSessionThatIsEnding(t *testing.T) {
+	for name, endIt := range map[string]func(f *fixture, s Session){
+		"crashed": func(f *fixture, s Session) { f.rt.Exit(s.ContainerID, 1) },
+		"stopped": func(f *fixture, s Session) {
+			go func() { _, _ = f.m.Stop(context.Background(), s.ID) }()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			s := f.start(f.m)
+			ending, release := f.holdEnd()
+			defer release()
+			endIt(f, s)
+			eventually(t, "the session to be ending", ending)
+
+			type res struct {
+				s        Session
+				attached bool
+				err      error
+			}
+			started := make(chan res, 1)
+			go func() {
+				next, attached, err := f.m.Start(context.Background(), "google", "")
+				started <- res{next, attached, err}
+			}()
+			select {
+			case got := <-started:
+				t.Fatalf("Start returned before the ending session released the profile: %+v", got)
+			case <-time.After(30 * time.Millisecond):
+			}
+			release()
+			got := within(t, "Start after ending session releases", started)
+			if got.err != nil || got.attached || got.s.State != Running || got.s.ID == s.ID {
+				t.Fatalf("Start = %+v, want a fresh Running session (prev %s)", got, s.ID)
+			}
+		})
+	}
+}

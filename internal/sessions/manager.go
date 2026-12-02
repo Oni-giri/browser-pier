@@ -467,15 +467,28 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 	for {
 		m.mu.Lock()
 		l, ok := m.live[profile]
+		var st State
+		if ok {
+			st = l.sess.State
+		}
 		m.mu.Unlock()
 		if ok {
-			if m.snapshot(l).State == Stopping {
+			if st == Stopping || !st.Live() {
 				if err := m.wait(ctx, l.done); err != nil {
 					return Session{}, false, err
 				}
 				continue
 			}
 			s, attached, err := m.awaitStart(ctx, l, true)
+			if st != Starting && (s.State == Stopping || !s.State.Live()) {
+				// The browser we tried to attach to had already started
+				// and ended (stopped or crashed) as we attached: wait
+				// for it to finish releasing the profile and start fresh.
+				if err := m.wait(ctx, l.done); err != nil {
+					return Session{}, false, err
+				}
+				continue
+			}
 			if err == nil && opts.AllowAds && s.BlockAds {
 				s = m.allowAds(ctx, l)
 			} else if err == nil && opts.AllowAds && s.AdListMissing {
