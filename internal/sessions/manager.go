@@ -227,6 +227,14 @@ type live struct {
 	lastActivity time.Time
 	// lastAgentInput is when an agent last clicked or typed.
 	lastAgentInput time.Time
+	// wantControl is when a person was first refused Take control while
+	// an agent was driving, and wantControlSeen is the last such refusal:
+	// once takeOverYield has passed without a gap of takeOverClaim, the
+	// next Take control breaks off short inputs and breakable page calls
+	// and bypasses agentQuiet so rapid agent actions cannot starve a
+	// person (#201).
+	wantControl     time.Time
+	wantControlSeen time.Time
 	// inputs are agent input actions under way (AgentInput leases).
 	inputs map[*lease]struct{}
 	// leases are BrowserPier's own calls into the page under way
@@ -1758,6 +1766,7 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 		// can open: the person's input mustn't be kept.
 		m.personTookLocked(l)
 		if to == NeedsHelp {
+			l.wantControl, l.wantControlSeen = time.Time{}, time.Time{}
 			// The agent is paused while a person has the browser: its
 			// connections close, and new ones are refused until hand-back.
 			l.disconnectLocked()

@@ -2085,3 +2085,172 @@ func TestOpenHelpRefusesWhenStopBeginsDuringLeaseWait(t *testing.T) {
 		}
 	})
 }
+
+// TestTakeControlNotStarvedByRapidAgentInputs (#201): an agent sending short
+// inputs 2 s apart (< agentQuiet) cannot starve a person requesting Take
+// control indefinitely. Once takeOverYield has elapsed from the person's first
+// refused TakeControl, the next TakeControl succeeds (breaking off any short
+// input or breakable page call under way) and the agent's next input gets
+// ErrHumanDriving.
+func TestTakeControlNotStarvedByRapidAgentInputs(t *testing.T) {
+	t.Run("inputs 2s apart yield within takeOverYield", func(t *testing.T) {
+		f := newFixture(t)
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		f.m.now = func() time.Time { return now }
+		s := f.start(f.m)
+		ctx := context.Background()
+
+		// Agent sends an input at t=0.
+		_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+
+		// Person clicks Take control at t=1s: refused, arms the fairness timer.
+		now = now.Add(time.Second)
+		if err := f.m.TakeControl(s.ID, AdminHolder); !errors.Is(err, ErrAgentDriving) {
+			t.Fatalf("t=1s TakeControl = %v, want ErrAgentDriving", err)
+		}
+
+		// Agent keeps clicking every 2s (< agentQuiet) while the person retries.
+		firstAsk := now
+		var tookAt time.Time
+		for step := 1; step <= 6; step++ {
+			now = now.Add(time.Second) // t=2, 4, 6, ...
+			_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+			if err != nil {
+				t.Fatalf("step %d AgentInput before takeover: %v", step, err)
+			}
+			done()
+
+			now = now.Add(time.Second) // t=3, 5, 7, ...
+			err = f.m.TakeControl(s.ID, AdminHolder)
+			if err == nil {
+				tookAt = now
+				break
+			}
+			if !errors.Is(err, ErrAgentDriving) {
+				t.Fatalf("step %d TakeControl = %v, want ErrAgentDriving", step, err)
+			}
+		}
+		if tookAt.IsZero() {
+			t.Fatal("TakeControl was starved by agent inputs 2s apart")
+		}
+		if waited := tookAt.Sub(firstAsk); waited > takeOverYield+2*time.Second {
+			t.Fatalf("TakeControl waited %s, want within %s", waited, takeOverYield+2*time.Second)
+		}
+		// Agent's very next input is refused with ErrHumanDriving (HTTP 409).
+		if _, _, err := f.m.AgentInput(ctx, s.ID, "tok"); !errors.Is(err, ErrHumanDriving) {
+			t.Fatalf("agent input after takeover = %v, want ErrHumanDriving", err)
+		}
+	})
+
+	t.Run("breaks off in-flight short input after takeOverYield", func(t *testing.T) {
+		f := newFixture(t)
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		f.m.now = func() time.Time { return now }
+		s := f.start(f.m)
+		ctx := context.Background()
+
+		_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if err := f.m.TakeControl(s.ID, AdminHolder); !errors.Is(err, ErrAgentDriving) {
+			t.Fatalf("first TakeControl = %v, want ErrAgentDriving", err)
+		}
+
+		// Advance to takeOverYield and start a brand-new short input (< takeOverAfter).
+		now = now.Add(takeOverYield)
+		inCtx, inDone, err := f.m.AgentInput(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		took := make(chan error, 1)
+		go func() { took <- f.m.TakeControl(s.ID, AdminHolder) }()
+		select {
+		case <-inCtx.Done():
+			if !errors.Is(context.Cause(inCtx), ErrTookControl) {
+				t.Fatalf("input cancel cause = %v, want ErrTookControl", context.Cause(inCtx))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("TakeControl did not break off short input after takeOverYield")
+		}
+		inDone()
+		select {
+		case err := <-took:
+			if err != nil {
+				t.Fatalf("TakeControl = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("TakeControl hung after input finished")
+		}
+		if _, _, err := f.m.AgentInput(ctx, s.ID, "tok"); !errors.Is(err, ErrHumanDriving) {
+			t.Fatalf("next AgentInput = %v, want ErrHumanDriving", err)
+		}
+	})
+
+	t.Run("claim expires after takeOverClaim", func(t *testing.T) {
+		f := newFixture(t)
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		f.m.now = func() time.Time { return now }
+		s := f.start(f.m)
+		ctx := context.Background()
+
+		_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if err := f.m.TakeControl(s.ID, AdminHolder); !errors.Is(err, ErrAgentDriving) {
+			t.Fatalf("first TakeControl = %v, want ErrAgentDriving", err)
+		}
+
+		// Person walks away past takeOverClaim; a new agent input starts fresh.
+		now = now.Add(takeOverClaim)
+		_, done, err = f.m.AgentInput(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if err := f.m.TakeControl(s.ID, AdminHolder); !errors.Is(err, ErrAgentDriving) {
+			t.Fatalf("TakeControl after expired claim = %v, want ErrAgentDriving", err)
+		}
+	})
+
+	t.Run("non-breakable page read still finishes before takeover", func(t *testing.T) {
+		f := newFixture(t)
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		f.m.now = func() time.Time { return now }
+		s := f.start(f.m)
+		ctx := context.Background()
+
+		_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if err := f.m.TakeControl(s.ID, AdminHolder); !errors.Is(err, ErrAgentDriving) {
+			t.Fatalf("first TakeControl = %v, want ErrAgentDriving", err)
+		}
+
+		now = now.Add(takeOverYield)
+		read, err := f.m.PageLease(ctx, s.ID, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.m.TakeControl(s.ID, AdminHolder); !errors.Is(err, ErrAgentDriving) {
+			t.Fatalf("TakeControl during non-breakable read = %v, want ErrAgentDriving", err)
+		}
+		if read.Ctx.Err() != nil {
+			t.Fatal("non-breakable PageLease was cancelled")
+		}
+		read.Release()
+		// Even though Release stamped lastAgentInput, the warm claim wins immediately.
+		if err := f.m.TakeControl(s.ID, AdminHolder); err != nil {
+			t.Fatalf("TakeControl right after read release = %v", err)
+		}
+	})
+}

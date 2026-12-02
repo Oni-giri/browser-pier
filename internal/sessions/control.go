@@ -21,6 +21,18 @@ const agentQuiet = 5 * time.Second
 // click is over well within it, a long human-paced type isn't.
 const takeOverAfter = 3 * time.Second
 
+// takeOverYield is how long after a person's first refused Take control
+// request repeated short agent inputs or breakable page calls can still
+// hold them off: once takeOverYield has elapsed (without a gap of
+// takeOverClaim between attempts), Take control breaks off short inputs
+// and breakable calls and bypasses agentQuiet so an agent sending rapid
+// actions cannot starve a person indefinitely (#201).
+const takeOverYield = agentQuiet
+
+// takeOverClaim is how long a refused Take control request stays active
+// between retries before a later attempt starts a fresh wait.
+const takeOverClaim = 15 * time.Second
+
 // AgentInput records an agent's click or keystroke. It fails while a
 // person has control, and with ErrInputBusy while another is under way:
 // one at a time per session, so an agent can't queue up minutes of input.
@@ -184,7 +196,12 @@ func (m *Manager) registerInput(ctx context.Context, id, tokenID string, gen *ui
 // under way or just ended, or with an input action, or a page call marked
 // Breakable (act), under way for less than takeOverAfter. One that has
 // run longer (a long human-paced type, or act's steps) is broken off, as
-// a handoff breaks it off, and TakeControl waits for it to end. A page
+// a handoff breaks it off, and TakeControl waits for it to end. Once a
+// person has been refused while an agent is driving, repeated short
+// inputs and breakable page calls hold them off for at most takeOverYield
+// from that first request (remembered for takeOverClaim between retries),
+// after which TakeControl breaks them off and takes the browser without
+// waiting for agentQuiet (#201). A page
 // call not marked Breakable (the page tools' reads, bounded by their own
 // timeouts) is never broken off: Take control is refused while it runs.
 // A read lease (ReadLease, Visual mode's tree) is broken off at once, but
@@ -276,34 +293,42 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	if handoffOver() {
 		return 0, ErrHandoffEnded
 	}
+	if l.human {
+		return 0, ErrHumanDriving // one person at a time
+	}
 	now := m.now()
 	breakOff, breakReads := false, false
 	if l.sess.State == Running {
-		if len(l.conns) > 0 {
+		yielded := !l.wantControl.IsZero() && now.Sub(l.wantControl) >= takeOverYield && now.Sub(l.wantControlSeen) < takeOverClaim
+		refuse := func() (uint64, error) {
+			if l.wantControl.IsZero() || now.Sub(l.wantControlSeen) >= takeOverClaim {
+				l.wantControl = now
+			}
+			l.wantControlSeen = now
 			return 0, ErrAgentDriving
+		}
+		if len(l.conns) > 0 {
+			return refuse()
 		}
 		for ls := range l.leases {
 			if ls.yields {
 				breakReads = true // a read: the person goes first, after the quiet time
 				continue
 			}
-			if !ls.breakable || now.Sub(ls.started) < takeOverAfter {
-				return 0, ErrAgentDriving
+			if !ls.breakable || (!yielded && now.Sub(ls.started) < takeOverAfter) {
+				return refuse()
 			}
 			breakOff = true
 		}
 		for in := range l.inputs {
-			if now.Sub(in.started) < takeOverAfter {
-				return 0, ErrAgentDriving
+			if !yielded && now.Sub(in.started) < takeOverAfter {
+				return refuse()
 			}
 			breakOff = true
 		}
-		if !breakOff && now.Sub(l.lastAgentInput) < agentQuiet {
-			return 0, ErrAgentDriving
+		if !breakOff && !yielded && now.Sub(l.lastAgentInput) < agentQuiet {
+			return refuse()
 		}
-	}
-	if l.human {
-		return 0, ErrHumanDriving // one person at a time
 	}
 	// The takeover's generation is saved before it is handed out, so a
 	// restart always knows the highest one the browser may have seen:
@@ -313,6 +338,7 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	}
 	l.generation++
 	l.human, l.holder = true, holder
+	l.wantControl, l.wantControlSeen = time.Time{}, time.Time{}
 	// Recording stops here, under m.mu and before anything else: no
 	// fragment the browser sends from now on is kept, and HumanInput,
 	// which the live view needs before it forwards any input, can't see
