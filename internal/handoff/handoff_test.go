@@ -2193,3 +2193,50 @@ func TestOpenRefusedWhileAdminHasControl(t *testing.T) {
 		t.Fatal("admin lost direct control")
 	}
 }
+
+// TestCreateRollsBackOpenHelpOnInsertError checks that when INSERT INTO
+// handoffs fails after OpenHelp has transitioned the session to NeedsHelp,
+// Open rolls the session back to Running (both live and in SQLite) so the
+// browser is not stranded in NeedsHelp and a subsequent Create succeeds.
+func TestCreateRollsBackOpenHelpOnInsertError(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	s := f.running()
+
+	if _, err := f.svc.db.Exec(`CREATE TRIGGER fail_handoff_insert BEFORE INSERT ON handoffs BEGIN SELECT RAISE(ABORT, 'insert failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.svc.Create(ctx, s.ID, "research-bot", Captcha, "solve it", ""); err == nil {
+		t.Fatal("Create succeeded despite failing INSERT trigger")
+	}
+
+	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.Running {
+		t.Fatalf("live session after failed insert: ok=%v state=%s, want Running", ok, cur.State)
+	}
+	var dbState string
+	if err := f.svc.db.QueryRow(`SELECT state FROM sessions WHERE id = ?`, s.ID).Scan(&dbState); err != nil || dbState != string(sessions.Running) {
+		t.Fatalf("persisted session state = %q, %v; want %q", dbState, err, sessions.Running)
+	}
+	var count int
+	if err := f.svc.db.QueryRow(`SELECT COUNT(*) FROM handoffs WHERE session_id = ?`, s.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stored handoffs = %d, %v; want 0", count, err)
+	}
+	// Agent can immediately act again (not stuck in NeedsHelp).
+	_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+	if err != nil {
+		t.Fatalf("AgentInput after rollback = %v", err)
+	}
+	done()
+
+	// Once the DB error clears, a subsequent Create opens cleanly.
+	if _, err := f.svc.db.Exec(`DROP TRIGGER fail_handoff_insert`); err != nil {
+		t.Fatal(err)
+	}
+	h, token, err := f.svc.Create(ctx, s.ID, "research-bot", Captcha, "solve it", "")
+	if err != nil || h.ID == "" || token == "" {
+		t.Fatalf("subsequent Create after rollback = (%+v, token=%v, err=%v)", h, token != "", err)
+	}
+	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.NeedsHelp {
+		t.Fatalf("live session after subsequent Create: ok=%v state=%s, want NeedsHelp", ok, cur.State)
+	}
+}
