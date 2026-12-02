@@ -38,9 +38,10 @@ type lease struct {
 	// started is when an agent input action (AgentInput) or a page call
 	// (PageLease) began.
 	started time.Time
-	// admitted: the lease's token was checked again (checkToken). Before
-	// that it is registered, so it can be cancelled, but is not the agent
-	// acting: it keeps no recording going.
+	// admitted: the lease's token was checked again (checkToken), and for
+	// an input no probe is under way any more. Before that it is
+	// registered, so it can be cancelled, but is not the agent acting: it
+	// keeps no recording going.
 	admitted bool
 	// breakable: a page call the person in the live view may break off
 	// once it has run for takeOverAfter (Lease.Breakable).
@@ -182,6 +183,11 @@ func (m *Manager) grantLease(ctx context.Context, id, tokenID string, read bool)
 		l.queued = map[*lease]struct{}{}
 	}
 	l.queued[waiting] = struct{}{}
+	// Queued, it keeps watches' probes off from now on (probeRefusal);
+	// those under way let go before it goes on. What was checked above is
+	// checked again once it has its turn.
+	l.cancelProbesLocked(ErrProbeYields)
+	m.waitProbesLocked(cctx, l)
 	m.mu.Unlock()
 
 	// One call at a time per session.
@@ -311,8 +317,8 @@ func leaseRefusal(l *live) error {
 }
 
 // actingLocked reports whether a page call or an agent input admitted is
-// under way: one still having its token checked isn't the agent acting
-// yet.
+// under way: one still having its token checked, or waiting for probes to
+// let go, isn't the agent acting yet, and a probe (ProbeLease) never is.
 func (l *live) actingLocked() bool {
 	for _, set := range []map[*lease]struct{}{l.leases, l.inputs} {
 		for ls := range set {
@@ -324,15 +330,16 @@ func (l *live) actingLocked() bool {
 	return false
 }
 
-// cancelLeasesLocked cancels every page call under way, for why.
+// cancelLeasesLocked cancels every page call and probe under way, for why.
 func (l *live) cancelLeasesLocked(why error) {
 	for ls := range l.leases {
 		ls.cancel(why)
 	}
+	l.cancelProbesLocked(why)
 }
 
-// cancelAllLocked cancels every page call and agent input action under
-// way, for why: the agent loses the browser (a handoff or a stop).
+// cancelAllLocked cancels every page call, probe and agent input action
+// under way, for why: the agent loses the browser (a handoff or a stop).
 func (l *live) cancelAllLocked(why error) {
 	l.cancelLeasesLocked(why)
 	for in := range l.inputs {
@@ -341,18 +348,19 @@ func (l *live) cancelAllLocked(why error) {
 }
 
 // waitLeasesLocked waits, with m.mu held (Wait lets go of it meanwhile),
-// until no page call or agent input is under way.
+// until no page call, probe or agent input is under way.
 func (m *Manager) waitLeasesLocked(l *live) {
-	for len(l.inputs) > 0 || len(l.leases) > 0 {
+	for len(l.inputs) > 0 || len(l.leases) > 0 || len(l.probes) > 0 {
 		m.inputsDone.Wait()
 	}
 }
 
-// HoldSession keeps BrowserPier's page calls (PageLease) off a running
-// session until release is called: calls under way are cancelled and
-// waited for, and new ones are refused with ErrSessionHeld. It is for
-// work that needs the page to itself, such as a check that must see
-// nothing else attached (PROJ-57). Holds nest.
+// HoldSession keeps BrowserPier's page calls (PageLease) and watches'
+// probes (ProbeLease) off a running session until release is called:
+// those under way are cancelled and waited for, and new ones are refused
+// with ErrSessionHeld. It is for work that needs the page to itself, such
+// as a check that must see nothing else attached (PROJ-57). Holds nest.
+// A session that ends while it waits is ErrNotRunning.
 func (m *Manager) HoldSession(id string) (release func(), err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -362,8 +370,12 @@ func (m *Manager) HoldSession(id string) (release func(), err error) {
 	}
 	l.holds++
 	l.cancelLeasesLocked(ErrSessionHeld)
-	for len(l.leases) > 0 {
+	for len(l.leases) > 0 || len(l.probes) > 0 {
 		m.inputsDone.Wait()
+	}
+	if m.findLocked(id) != l || !l.sess.State.Live() {
+		l.holds-- // it ended as the wait let go of the lock
+		return nil, ErrNotRunning
 	}
 	return sync.OnceFunc(func() {
 		m.mu.Lock()

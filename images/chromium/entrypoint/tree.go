@@ -90,6 +90,7 @@ const (
 	roleForm         = 87
 	roleDocumentWeb  = 95
 	roleLandmark     = 110
+	roleStatic       = 116
 )
 
 // AT-SPI states (AtspiStateType), as bits of a node's States.
@@ -113,10 +114,15 @@ type treeLimits struct {
 	Depth  int           // below the document
 	String int           // bytes of one string
 	Time   time.Duration // the whole read
+	// Name is the bytes of one name in a verified read, and LongNames
+	// those of all its names longer than String, beyond which they are cut
+	// there: an ordinary long paragraph is read whole, and a page can't
+	// make an answer much bigger.
+	Name, LongNames int
 }
 
 // defaultLimits: about 20,000 nodes is what 2 s reads (see ANTI-BOT.md).
-var defaultLimits = treeLimits{Nodes: 20000, Depth: 128, String: 1000, Time: 2 * time.Second}
+var defaultLimits = treeLimits{Nodes: 20000, Depth: 128, String: 1000, Time: 2 * time.Second, Name: 64 << 10, LongNames: 4 << 20}
 
 // inFlight is how many nodes the reader reads at once: Chromium answers
 // in turn, but a call waiting for the last one's answer leaves it idle.
@@ -147,6 +153,12 @@ type treeNode struct {
 	AttrsRead bool `json:"attrs_read,omitempty"`
 	// Kids is how many children it has, read or not.
 	Kids int `json:"kids,omitempty"`
+	// Display, only with ?verify=1, is the element's computed CSS display,
+	// by which its text runs on with what is around it or doesn't
+	// (PROJ-214). "" for text, which has none, and if it couldn't be read.
+	Display string `json:"display,omitempty"`
+	// NameCut, only with ?verify=1: Name is cut short.
+	NameCut bool `json:"name_cut,omitempty"`
 }
 
 // treeDoc is the document read.
@@ -170,6 +182,15 @@ type treeRead struct {
 	// Cut says why the read stopped short: nodes, depth or time; "" if
 	// it read the whole document.
 	Cut string `json:"cut,omitempty"`
+	// Whole, only with ?verify=1: Nodes is all of Doc, and of Doc alone
+	// (wholeRead), though some of its names may be cut (NameCut). Text
+	// watches ask (PROJ-214): what isn't among the nodes of a whole read,
+	// none of whose text is cut, isn't in its tree. Nothing else does, as
+	// it costs more calls (the elements' attributes, and a second look at
+	// the document). It says nothing of whether the page has finished
+	// loading, which Chromium doesn't publish
+	// (images/chromium/ANTI-BOT.md).
+	Whole bool `json:"whole,omitempty"`
 }
 
 // busConn is a connection to the bus: godbus's, or a test's fake.
@@ -562,6 +583,8 @@ type walk struct {
 	ctx    context.Context
 	app    string
 	limits treeLimits
+	// verify: it reads what a text watch needs too (?verify=1).
+	verify bool
 
 	mu    sync.Mutex
 	cond  *sync.Cond
@@ -576,6 +599,11 @@ type walk struct {
 	busyInView    int
 	cut           string
 	failed        error
+	// unread: something couldn't be read, though it may still be there
+	// (gone).
+	unread bool
+	// longNames is the bytes of the names longer than limits.String.
+	longNames int
 }
 
 // job is a node to read, or a cursor over a parent's children, which
@@ -831,7 +859,7 @@ func (w *walk) worker() {
 			if err = w.r.call(w.ctx, w.app, parentPath, ifAccessible+".GetChildAtIndex", []any{i32(index)}, &k); err == nil {
 				path = k.Path
 				if path == nullPath || path == "" {
-					path, err = "", errors.New("no such child")
+					path, err = "", errNoChild
 				}
 			}
 		}
@@ -839,10 +867,11 @@ func (w *walk) worker() {
 		var kids []objRef
 		count := 0
 		if err == nil {
-			n, kids, count, err = w.r.readNode(w.ctx, w.app, path, w.limits.String)
+			n, kids, count, err = w.r.readNode(w.ctx, w.app, path, w.limits, w.verify)
 		}
 
 		w.mu.Lock()
+		w.unread = w.unread || err != nil && !gone(err)
 		w.busy--
 		if fromView {
 			w.busyInView--
@@ -854,6 +883,11 @@ func (w *walk) worker() {
 		case err != nil && i == 0 && w.ctx.Err() == nil:
 			w.failed = err // the document itself
 		case err == nil:
+			if len(n.Name) > w.limits.String {
+				if w.longNames += len(n.Name); w.longNames > w.limits.LongNames {
+					n.Name, n.NameCut = capBytes(n.Name, w.limits.String), true
+				}
+			}
 			n.ID = string(path)
 			n.Depth = w.nodes[i].Depth
 			n.Kids = count
@@ -903,12 +937,29 @@ func (w *walk) worker() {
 	}
 }
 
+// errNoChild: a parent has no child at an index (the null object).
+var errNoChild = errors.New("no such child")
+
+// gone reports whether what couldn't be read isn't there any more, by the
+// error: its parent has no such child, or the bus doesn't know its object,
+// which is how Chromium's bridge (libatk-bridge's droute) answers any call
+// on one that is no longer registered. No other error says so: a timeout, a
+// closed connection, a malformed answer, or a failure in Chromium.
+func gone(err error) bool {
+	var e dbus.Error
+	return errors.Is(err, errNoChild) || errors.As(err, &e) && e.Name == "org.freedesktop.DBus.Error.UnknownObject"
+}
+
 // readNode reads one element: role, states, name, extents and children,
 // and for fields and landmarks what judges them.
 //
 // It lists the children when there are at most fewKids, and otherwise
 // only counts them (kids is nil), for the walk to ask for each by index.
-func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectPath, limit int) (n treeNode, kids []objRef, count int, err error) {
+//
+// verify: it reads longer names, says if one is cut, and reads how each
+// element but text is displayed.
+func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectPath, limits treeLimits, verify bool) (n treeNode, kids []objRef, count int, err error) {
+	limit := limits.String
 	role, err := r.role(ctx, app, path)
 	if err != nil {
 		return n, nil, 0, err
@@ -917,17 +968,25 @@ func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectP
 	if n.States, err = r.states(ctx, app, path); err != nil {
 		return n, nil, 0, err
 	}
-	name, err := r.name(ctx, app, path)
+	v, err := r.prop(ctx, app, path, ifAccessible, "Name")
 	if err != nil {
 		return n, nil, 0, err
 	}
-	n.Name = capBytes(name, limit)
+	name, isString := v.(string)
+	if verify && !isString {
+		return n, nil, 0, errors.New("a name that isn't text")
+	}
+	if verify {
+		n.Name = capBytes(name, max(limit, limits.Name))
+		n.NameCut = len(n.Name) < len(name)
+	} else {
+		n.Name = capBytes(name, limit)
+	}
 	e, err := r.extents(ctx, app, path)
 	if err == nil {
 		n.X, n.Y, n.W, n.H = e.X, e.Y, e.W, e.H
 	}
-	v, err := r.prop(ctx, app, path, ifAccessible, "ChildCount")
-	if err != nil {
+	if v, err = r.prop(ctx, app, path, ifAccessible, "ChildCount"); err != nil {
 		return n, nil, 0, err
 	}
 	c, _ := v.(int32)
@@ -938,6 +997,7 @@ func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectP
 		}
 		count = len(kids)
 	}
+	var display string
 	switch role {
 	case rolePasswordText:
 		// Never its text, nor its length (Chromium gives one bullet a
@@ -948,9 +1008,9 @@ func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectP
 			filled = c > 0
 		}
 		n.Filled = &filled
-		n.Attrs, n.AttrsRead = r.attrs(ctx, app, path, limit)
+		n.Attrs, display, n.AttrsRead = r.attrs(ctx, app, path, limit)
 	case roleEntry, roleText, roleComboBox, roleSpinButton:
-		n.Attrs, n.AttrsRead = r.attrs(ctx, app, path, limit)
+		n.Attrs, display, n.AttrsRead = r.attrs(ctx, app, path, limit)
 		var text string
 		if r.call(ctx, app, path, ifText+".GetText", []any{int32(0), i32(limit)}, &text) == nil {
 			n.Text = capBytes(text, limit)
@@ -958,9 +1018,9 @@ func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectP
 	case roleSlider:
 		// Like every role whose value the orchestrator prints, its secret
 		// check needs the input's name and id as much as a text field's.
-		n.Attrs, n.AttrsRead = r.attrs(ctx, app, path, limit)
+		n.Attrs, display, n.AttrsRead = r.attrs(ctx, app, path, limit)
 	case roleLandmark, roleDialog, roleForm:
-		n.Attrs, n.AttrsRead = r.attrs(ctx, app, path, limit)
+		n.Attrs, display, n.AttrsRead = r.attrs(ctx, app, path, limit)
 	}
 	switch role {
 	case roleSlider, roleSpinButton, roleProgressBar:
@@ -970,15 +1030,23 @@ func (r *treeReader) readNode(ctx context.Context, app string, path dbus.ObjectP
 			}
 		}
 	}
+	if verify {
+		// Text has no element of its own, but an inline one (em, code) can
+		// have its role, and what it holds as its children.
+		if !n.AttrsRead && (role != roleStatic || count > 0) {
+			_, display, _ = r.attrs(ctx, app, path, limit)
+		}
+		n.Display = display
+	}
 	return n, kids, count, nil
 }
 
-// attrs reads the object attributes in attrKeys; ok is false when they
-// couldn't be read.
-func (r *treeReader) attrs(ctx context.Context, app string, path dbus.ObjectPath, limit int) (_ map[string]string, ok bool) {
+// attrs reads the object attributes in attrKeys, and the CSS display; ok
+// is false when they couldn't be read.
+func (r *treeReader) attrs(ctx context.Context, app string, path dbus.ObjectPath, limit int) (_ map[string]string, display string, ok bool) {
 	var all map[string]string
 	if r.call(ctx, app, path, ifAccessible+".GetAttributes", nil, &all) != nil {
-		return nil, false
+		return nil, "", false
 	}
 	var out map[string]string
 	for _, k := range attrKeys {
@@ -989,7 +1057,7 @@ func (r *treeReader) attrs(ctx context.Context, app string, path dbus.ObjectPath
 			out[k] = capBytes(v, min(limit, 200))
 		}
 	}
-	return out, true
+	return out, capBytes(all["display"], min(limit, 50)), true
 }
 
 // output lists the nodes read in document order (depth first), each
@@ -1067,13 +1135,17 @@ func (r *treeReader) serveTree(w http.ResponseWriter, req *http.Request) {
 	// The URL and title first: once the time is up, Chromium may still
 	// be busy with the walk's last calls.
 	info := r.docInfo(ctx, app, doc, ext, limits.String)
-	wk := &walk{r: r, ctx: ctx, app: app, limits: limits}
+	verify := req.URL.Query().Get("verify") == "1"
+	wk := &walk{r: r, ctx: ctx, app: app, limits: limits, verify: verify}
 	wk.read(doc)
 	if wk.failed != nil {
 		r.fail(w, req, wk.failed)
 		return
 	}
 	out := treeRead{Doc: info, ScreenWidth: r.width, ScreenHeight: r.height, Nodes: wk.output(), Cut: wk.cut}
+	if verify {
+		out.Whole = r.wholeRead(ctx, wk, app, doc)
+	}
 	if ctx.Err() != nil && req.Context().Err() == nil {
 		out.Cut = "time"
 	}
@@ -1082,6 +1154,27 @@ func (r *treeReader) serveTree(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	writeTreeJSON(w, out)
+}
+
+// wholeRead reports whether a walk read all that is still there of its
+// document, and the document is still the one showing now that it has
+// ended. What went as it was read is gone (gone), or defunct, and doesn't
+// count: a page where something always changes would otherwise keep every
+// read from being whole, and a second pop-up from being told of (PROJ-214).
+// At worst, text that was replaced or moved is passed over, and told of
+// again. What couldn't be read for any other reason may still be there.
+//
+// A navigation during a walk takes the old document's elements away under
+// it, as if each had gone, but the document too, which then isn't the one
+// showing. A read it can't tell of isn't whole.
+func (r *treeReader) wholeRead(ctx context.Context, wk *walk, app string, doc dbus.ObjectPath) bool {
+	// A walk that is stopped leaves children it hadn't begun in cursors.
+	if wk.cut != "" || wk.unread || len(wk.inView)+len(wk.later) > 0 {
+		return false
+	}
+	// findDoc passes over a document that is defunct or isn't showing.
+	nowApp, now, _, err := r.findDoc(ctx)
+	return err == nil && nowApp == app && now == doc && ctx.Err() == nil
 }
 
 // fail answers a read that failed: the bus's error, which can quote the

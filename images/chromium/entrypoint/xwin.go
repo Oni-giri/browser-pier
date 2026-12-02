@@ -17,10 +17,12 @@ import (
 // tells Chromium's browser window from a pop-up window a page opened at
 // the same place and size. It only reads: the window tree, geometry,
 // attributes and properties. It sends no input and changes nothing, and
-// it never talks to the page: X knows windows, not documents.
+// it never talks to the page: X knows windows, not documents. The pixel
+// grid reads the screen with it too (grid.go).
 type xconn struct {
 	c     net.Conn
 	root  uint32
+	setup []byte            // the setup's reply, past its first 8 bytes
 	atoms map[string]uint32 // interned once per connection
 	stop  func() bool       // ends the watch on the request's context
 }
@@ -124,7 +126,7 @@ func xSetup(c net.Conn) (*xconn, error) {
 	if len(data) < off+4 {
 		return nil, errors.New("x11 setup: no screen")
 	}
-	return &xconn{c: c, root: binary.LittleEndian.Uint32(data[off : off+4])}, nil
+	return &xconn{c: c, root: binary.LittleEndian.Uint32(data[off : off+4]), setup: data}, nil
 }
 
 func pad4(n int) int { return (n + 3) &^ 3 }
@@ -154,42 +156,57 @@ func isBadWindow(err error) bool {
 	return errors.As(err, &xe) && xe.code == 3
 }
 
-// request sends one request and reads its reply. Requests go one at a
-// time, so the next reply or error is this request's; events (none are
-// selected) are skipped.
+// request sends one request and reads its reply.
 func (x *xconn) request(opcode, b1 byte, body []byte) ([]byte, error) {
+	if err := x.send(opcode, b1, body); err != nil {
+		return nil, err
+	}
+	r, n, err := x.reply()
+	if err != nil {
+		return nil, err
+	}
+	if n > 1<<18 {
+		return nil, errors.New("x11 reply too long")
+	}
+	rest := make([]byte, n*4)
+	if _, err := io.ReadFull(x.c, rest); err != nil {
+		return nil, err
+	}
+	return append(r, rest...), nil
+}
+
+// send sends one request. Requests go one at a time, so the next reply
+// or error is this request's.
+func (x *xconn) send(opcode, b1 byte, body []byte) error {
 	if len(body) > maxRequest {
-		return nil, errors.New("x11 request too long")
+		return errors.New("x11 request too long")
 	}
 	msg := make([]byte, 4+pad4(len(body)))
 	msg[0], msg[1] = opcode, b1
 	binary.LittleEndian.PutUint16(msg[2:4], uint16(len(msg)/4)) //nolint:gosec // at most maxRequest/4+1
 	copy(msg[4:], body)
-	if _, err := x.c.Write(msg); err != nil {
-		return nil, err
-	}
+	_, err := x.c.Write(msg)
+	return err
+}
+
+// reply reads the start of the request's reply, 32 bytes, and says how
+// many more 4-byte units it has, for the caller to check and read. Events
+// (none are selected) are skipped.
+func (x *xconn) reply() (head []byte, more uint32, err error) {
 	for {
 		r := make([]byte, 32)
 		if _, err := io.ReadFull(x.c, r); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		switch r[0] {
 		case 0:
-			return nil, xError{r[1], r[10]}
+			return nil, 0, xError{r[1], r[10]}
 		case 1:
-			n := binary.LittleEndian.Uint32(r[4:8])
-			if n > 1<<18 {
-				return nil, errors.New("x11 reply too long")
-			}
-			rest := make([]byte, n*4)
-			if _, err := io.ReadFull(x.c, rest); err != nil {
-				return nil, err
-			}
-			return append(r, rest...), nil
+			return r, binary.LittleEndian.Uint32(r[4:8]), nil
 		case 35: // a generic event carries more
 			if n := binary.LittleEndian.Uint32(r[4:8]); n > 0 {
 				if _, err := io.CopyN(io.Discard, x.c, int64(n)*4); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 		}

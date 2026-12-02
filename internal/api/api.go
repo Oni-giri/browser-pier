@@ -29,6 +29,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/settings"
 	"github.com/Oni-giri/browser-pier/internal/visualtree"
+	"github.com/Oni-giri/browser-pier/internal/watch"
 )
 
 // API is the agent-facing HTTP API.
@@ -58,6 +59,7 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 	}
 	a := &API{m: m, web: web, files: fs, log: log, public: strings.TrimRight(publicURL, "/"), tools: tools, tree: visualtree.New(m)}
 	m.OnEnd(a.choosers.forget)
+	m.SetWatchSources(watch.New(m))
 	if web != nil {
 		m.SetTokenCheck(a.checkToken)
 	}
@@ -137,6 +139,7 @@ func (a *API) Register(mux Router) {
 	mux.Handle("POST /api/sessions/{id}/cdp-ticket", t(a.cdpTicket))
 	a.registerPageTools(mux)
 	a.registerVisualTree(mux)
+	a.registerWatches(mux)
 	if a.handoffs != nil {
 		a.registerHandoffs(mux)
 	}
@@ -345,9 +348,16 @@ type sessionJSON struct {
 	CDPURL      string   `json:"cdp_url,omitempty"`
 	LiveViewURL string   `json:"live_view_url"`
 	InUseBy     []string `json:"in_use_by,omitempty"`
-	Error       string   `json:"error,omitempty"`
-	LastLog     string   `json:"last_log,omitempty"`
-	BlockAds    bool     `json:"block_ads"`
+	// HeldByWatch names the tokens whose keep_alive watches keep the
+	// browser from stopping as idle, while no agent is connected and no
+	// person has it.
+	HeldByWatch []string `json:"held_by_watch,omitempty"`
+	// Screen is what the browser was started with, whatever the profile
+	// says since; left out if it isn't known.
+	Screen   *screenJSON `json:"screen,omitempty"`
+	Error    string      `json:"error,omitempty"`
+	LastLog  string      `json:"last_log,omitempty"`
+	BlockAds bool        `json:"block_ads"`
 	// AdListMissing: the session was to block, but no list had been
 	// downloaded yet when it started, so block_ads is false.
 	AdListMissing bool      `json:"ad_list_missing,omitempty"`
@@ -359,7 +369,10 @@ func (a *API) sessionOut(r *http.Request, s sessions.Session, attached bool) ses
 	out := sessionJSON{
 		ID: s.ID, Profile: s.Profile, Mode: string(s.Mode), State: string(s.State), Attached: attached,
 		LiveViewURL: base + "/profiles/" + url.PathEscape(s.Profile),
-		InUseBy:     s.InUseBy, Error: s.Error, CreatedAt: s.CreatedAt, BlockAds: s.BlockAds, AdListMissing: s.AdListMissing,
+		InUseBy:     s.InUseBy, HeldByWatch: s.HeldByWatch, Error: s.Error, CreatedAt: s.CreatedAt, BlockAds: s.BlockAds, AdListMissing: s.AdListMissing,
+	}
+	if s.Width > 0 && s.Height > 0 {
+		out.Screen = &screenJSON{s.Width, s.Height}
 	}
 	// The browser container's words, which a compromised page could have
 	// written: fenced like page text.

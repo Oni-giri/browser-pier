@@ -53,6 +53,11 @@ var toolArgs = map[string]map[string]any{
 	"call_status":      {"session_id": "s1", "call_id": "c1"},
 	"session_status":   {"session_id": "s1"},
 	"read_docs":        {"query": "handoff"},
+	"watch":            {"session_id": "s1", "kind": "text", "text": "x"},
+	"list_watches":     {"session_id": "s1"},
+	"cancel_watch":     {"session_id": "s1", "watch_id": "w1"},
+	"renew_watch":      {"session_id": "s1", "watch_id": "w1"},
+	"wait_for_event":   {"session_id": "s1", "after": 1, "wait_seconds": 1},
 }
 
 // ownText are the tools whose results come from the binary alone (the
@@ -85,7 +90,9 @@ func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		"text": s, "error": s, "name": s, "id": s, "profile": s, "mode": "api", "state": s, "status": s,
 		"cdp_url": s, "live_view_url": s, "url": s, "path": s, "note": s, "message": s, "origin": s, "reason": s,
 		"in_use_by": []string{s}, "profiles": []map[string]any{{"name": s, "status": s, "default_mode": s, "session_id": s}},
-		"files": []map[string]any{{"name": s, "size": 3}},
+		"files": []map[string]any{{"name": s, "size": 3}}, "kind": s,
+		"watches": []map[string]any{{"id": s, "kind": s, "text": s}},
+		"events":  []map[string]any{{"cursor": 2, "watch_id": s, "kind": s, "event": s, "what": s, "screenshot_missing": s}}, "cursor": 2,
 	})
 }
 
