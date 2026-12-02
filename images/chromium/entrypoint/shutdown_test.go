@@ -313,3 +313,65 @@ func TestCloseChromiumStillClosesWhenTrimFails(t *testing.T) {
 		t.Fatalf("closeChromium failed when trim failed: %v", err)
 	}
 }
+
+func TestTrimTabsDoesNotBlockOnWebSocketCloseHandshake(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		pages = []string{"p1", "p2", "p3", "p4", "p5", "p6"}
+	)
+	holdWS := make(chan struct{})
+	defer close(holdWS)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			mu.Lock()
+			out := make([]map[string]string, len(pages))
+			for i, id := range pages {
+				out[i] = map[string]string{"id": id, "type": "page"}
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		case "/json/version":
+			_, _ = fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/abc"}`, srv.Listener.Addr())
+		case "/devtools/browser/abc":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			_, b, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int `json:"id"`
+				Params struct {
+					TargetID string `json:"targetId"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(b, &req)
+			mu.Lock()
+			pages = slices.DeleteFunc(pages, func(id string) bool { return id == req.Params.TargetID })
+			mu.Unlock()
+			_ = conn.Write(r.Context(), websocket.MessageText, fmt.Appendf(nil, `{"id":%d,"result":{"success":true}}`, req.ID))
+			// Never read again, so a graceful Close handshake would stall for
+			// coder/websocket's 5 s timeout instead of completing within ctx.
+			<-holdWS
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if err := trimTabs(ctx, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
+		t.Fatalf("trimTabs: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("trimTabs took %v, expected immediate close without 5 s handshake", elapsed)
+	}
+}

@@ -158,14 +158,15 @@ func (w *Web) Register(mux *http.ServeMux) {
 }
 
 type view struct {
-	Step      string // pin, control, ending, other, ended
-	H         Handoff
-	Token     string
-	Reason    string
-	Error     string
-	TriesLeft int
-	Ended     string // done, auto, cant, cancelled, expired, missing, insecure
-	ExpiresMs int64
+	Step        string // pin, control, ending, other, ended
+	H           Handoff
+	Token       string
+	Reason      string
+	Error       string
+	TriesLeft   int
+	Ended       string // done, auto, cant, cancelled, expired, missing, insecure
+	ExpiresMs   int64
+	RemainingMs int64
 	// Width and Height are the browser's screen, which the live view
 	// takes the shape of.
 	Width, Height int
@@ -187,6 +188,9 @@ func (w *Web) render(rw http.ResponseWriter, r *http.Request, status int, v view
 	v.Reason = v.H.Reason.Label()
 	v.Theme = theme.Of(r)
 	v.ExpiresMs = v.H.ExpiresAt.UnixMilli()
+	if !v.H.ExpiresAt.IsZero() {
+		v.RemainingMs = max(int64(0), v.H.ExpiresAt.Sub(w.svc.now()).Milliseconds())
+	}
 	if err := page.Execute(rw, v); err != nil {
 		w.log.Error("rendering the handoff page", "err", err)
 	}
@@ -610,7 +614,8 @@ func (w *Web) status(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	out := map[string]any{"handoff": h.Status, "state": string(sessions.Stopped), "expires_ms": h.ExpiresAt.UnixMilli()}
+	remaining := max(int64(0), h.ExpiresAt.Sub(w.svc.now()).Milliseconds())
+	out := map[string]any{"handoff": h.Status, "state": string(sessions.Stopped), "expires_ms": h.ExpiresAt.UnixMilli(), "remaining_ms": remaining}
 	if s, ok := w.m.Live(h.Profile); ok && s.ID == h.SessionID {
 		out["state"], out["human_control"] = string(s.State), s.HumanControl
 	}

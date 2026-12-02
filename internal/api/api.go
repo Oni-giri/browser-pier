@@ -446,6 +446,9 @@ func (a *API) startSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no profile named "+strconv.Quote(in.Profile))
 		return
 	case errors.Is(err, sessions.ErrStartFailed):
+		if s.Error == "" {
+			s.Error = err.Error()
+		}
 		writeJSON(w, http.StatusBadGateway, a.sessionOut(r, s, attached))
 		return
 	case errors.Is(err, sessions.ErrClosed):
@@ -496,7 +499,7 @@ func noRoomMessage(err error, tok auth.Token) string {
 	var mine []string
 	others := 0
 	for _, u := range full.Running {
-		if tok.Allows(u.Profile) {
+		if u.Profile != "" && tok.Allows(u.Profile) {
 			mine = append(mine, u.String())
 		} else {
 			others++

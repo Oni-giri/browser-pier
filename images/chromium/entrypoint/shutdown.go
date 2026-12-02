@@ -125,7 +125,9 @@ func trimTabs(ctx context.Context, cdp string, keep int) error {
 			return err
 		}
 	}
-	_ = conn.Close(websocket.StatusNormalClosure, "")
+	// Close the WebSocket immediately rather than running a close handshake
+	// with coder/websocket's 5 s read timeout, so trimTabs stays within ctx.
+	_ = conn.CloseNow()
 
 	// Wait briefly for Chromium's tab strip to drop the closed pages before
 	// Browser.close snapshots the session.

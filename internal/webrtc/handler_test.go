@@ -388,3 +388,69 @@ func TestLiveJSRechecksHandingBackBeforeReload(t *testing.T) {
 		t.Fatalf("reload timer callback doesn't re-check handingBack and status.ending:\n%s", cb)
 	}
 }
+
+// TestLiveJSControlAndHandoffDisconnectGuards verifies three live.js invariants:
+//   - Ambiguous disconnects on handoff pages require an explicit user reload
+//     ("Connection lost") rather than auto-reloading and stealing control back,
+//     while explicit "replaced" messages still show "Opened in another tab".
+//   - Status polls capture a monotonic controlSeq before fetch, discard stale
+//     responses, and call lift() before clearing local control on an open dc.
+//   - Late control grants are ignored once window.__bpHandingBack is set.
+func TestLiveJSControlAndHandoffDisconnectGuards(t *testing.T) {
+	src := string(liveJS)
+
+	// 1. Handoff ambiguous disconnect calls failed("Connection lost") without reload.
+	pcIdx := strings.Index(src, "pc.onconnectionstatechange =")
+	if pcIdx < 0 {
+		t.Fatal("pc.onconnectionstatechange missing in live.js")
+	}
+	pcBlock := src[pcIdx:]
+	if end := strings.Index(pcBlock, "await pc.setLocalDescription"); end > 0 {
+		pcBlock = pcBlock[:end]
+	}
+	handoffIdx := strings.Index(pcBlock, "if (isHandoff)")
+	if handoffIdx < 0 {
+		t.Fatal("handoff disconnect branch missing in pc.onconnectionstatechange")
+	}
+	timeoutIdx := strings.Index(pcBlock, "setTimeout(")
+	if timeoutIdx < 0 || handoffIdx > timeoutIdx {
+		t.Fatal("handoff disconnect branch must precede admin auto-reload timer")
+	}
+	handoffBranch := pcBlock[handoffIdx:timeoutIdx]
+	if !strings.Contains(handoffBranch, `failed("Connection lost")`) || !strings.Contains(handoffBranch, "return;") {
+		t.Fatalf("handoff disconnect branch does not fail without auto-reload:\n%s", handoffBranch)
+	}
+	if strings.Contains(handoffBranch, "location.reload") {
+		t.Fatalf("handoff disconnect branch must never auto-reload:\n%s", handoffBranch)
+	}
+	if !strings.Contains(src, `failed("Opened in another tab")`) {
+		t.Fatal(`missing "Opened in another tab" message for replaced handoff tab`)
+	}
+
+	// 2. Out-of-order status poll guard + lift before clearing control.
+	pollIdx := strings.Index(src, "async function poll()")
+	if pollIdx < 0 {
+		t.Fatal("poll() missing in live.js")
+	}
+	pollEnd := strings.Index(src[pollIdx:], "async function iceServers()")
+	if pollEnd < 0 {
+		t.Fatal("iceServers() missing after poll() in live.js")
+	}
+	pollBlock := src[pollIdx : pollIdx+pollEnd]
+	for _, want := range []string{"const seq = controlSeq;", "seq !== controlSeq", "lift()"} {
+		if !strings.Contains(pollBlock, want) {
+			t.Fatalf("poll() missing %q:\n%s", want, pollBlock)
+		}
+	}
+	if strings.Index(pollBlock, "lift()") > strings.Index(pollBlock, "control = false;") {
+		t.Fatalf("poll() must call lift() before clearing control:\n%s", pollBlock)
+	}
+
+	// 3. Late control grant guard for window.__bpHandingBack.
+	if !strings.Contains(src, "window.__bpHandingBack") {
+		t.Fatal("live.js does not check window.__bpHandingBack")
+	}
+	if !strings.Contains(src, "if (answer.control && !isHandingBack())") {
+		t.Fatal("connect() does not guard answer.control against isHandingBack()")
+	}
+}
