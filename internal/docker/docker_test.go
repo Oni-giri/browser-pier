@@ -380,7 +380,8 @@ func TestOutdated(t *testing.T) {
 		{settled, "10;apparmor=browserpier", true}, // before PROJ-195
 		{settled, "11;apparmor=browserpier", true}, // before PROJ-196's takeover fence
 		{settled, "12;apparmor=browserpier", true}, // before #210's tab cap at stop
-		{settled, "13;apparmor=browserpier", true}, // before #281's /grid and /tree?verify=1
+		{settled, "13;apparmor=browserpier", true}, // before #127's offline import mode
+		{settled, "14;apparmor=browserpier", true}, // before #281's /grid and /tree?verify=1
 		{settled, "", true},
 		// Until the choice is known, a browser under any choice runs on;
 		// not an older definition, though.
@@ -396,6 +397,7 @@ func TestOutdated(t *testing.T) {
 		{unsettled, "11", true},
 		{unsettled, "12", true},
 		{unsettled, "13", true},
+		{unsettled, "14", true},
 	} {
 		if got := c.client.Outdated(c.spec); got != c.want {
 			t.Errorf("settled %t, Outdated(%q) = %t", c.client.apparmorSettled, c.spec, got)

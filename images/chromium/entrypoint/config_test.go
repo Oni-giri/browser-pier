@@ -36,6 +36,7 @@ func TestLoadConfigFromEnv(t *testing.T) {
 		"BROWSERPIER_CHOOSER_TIMEOUT": "3s",
 		"BROWSERPIER_MOUNT_CHECK":     "s1",
 		"BROWSERPIER_LOCAL_NETWORK":   "true",
+		"BROWSERPIER_NO_NETWORK":      "true",
 		"BROWSERPIER_HOST_IPS":        "203.0.113.4, 2001:db8::4",
 		"BROWSERPIER_BLOCK_ADS":       "true",
 		"BROWSERPIER_BLOCKLIST_FILE":  "/s/list.txt",
@@ -43,7 +44,7 @@ func TestLoadConfigFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := config{Width: 1280, Height: 800, ProfileDir: "/p", ControlSocket: "/s/c.sock", StopTimeout: 45 * time.Second, MountCheck: "s1", ProxyFile: "/run/browserpier/proxy.json", LocalNetwork: true, BlockAds: true, BlockFile: "/s/list.txt", ChooserTimeout: 3 * time.Second,
+	want := config{Width: 1280, Height: 800, ProfileDir: "/p", ControlSocket: "/s/c.sock", StopTimeout: 45 * time.Second, MountCheck: "s1", ProxyFile: "/run/browserpier/proxy.json", LocalNetwork: true, NoNetwork: true, BlockAds: true, BlockFile: "/s/list.txt", ChooserTimeout: 3 * time.Second,
 		HostIPs: []netip.Addr{netip.MustParseAddr("203.0.113.4"), netip.MustParseAddr("2001:db8::4")}}
 	if !reflect.DeepEqual(c, want) {
 		t.Fatalf("got %+v, want %+v", c, want)
@@ -63,6 +64,7 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		{"BROWSERPIER_PROFILE_DIR": ""},
 		{"BROWSERPIER_CONTROL_SOCKET": ""},
 		{"BROWSERPIER_LOCAL_NETWORK": "lan"},
+		{"BROWSERPIER_NO_NETWORK": "offline"},
 		{"BROWSERPIER_BLOCK_ADS": "some"},
 		{"BROWSERPIER_HOST_IPS": "example.com"},
 	} {

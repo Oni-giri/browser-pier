@@ -38,6 +38,10 @@ type config struct {
 	// LocalNetwork (BROWSERPIER_LOCAL_NETWORK) lets pages reach private
 	// addresses: the LAN, the Docker host. Off by default.
 	LocalNetwork bool
+	// NoNetwork (BROWSERPIER_NO_NETWORK) refuses every outgoing connection
+	// in the forwarder and skips the location lookup: used for offline
+	// cookie/localStorage imports (#127). Off by default.
+	NoNetwork bool
 	// HostIPs (BROWSERPIER_HOST_IPS, comma separated) are the Docker
 	// host's own addresses, which count as the local network.
 	HostIPs []netip.Addr
@@ -87,6 +91,9 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 	var err error
 	if c.LocalNetwork, err = strconv.ParseBool(get("BROWSERPIER_LOCAL_NETWORK", "false")); err != nil {
 		return config{}, fmt.Errorf("BROWSERPIER_LOCAL_NETWORK: want true or false, got %q", get("BROWSERPIER_LOCAL_NETWORK", ""))
+	}
+	if c.NoNetwork, err = strconv.ParseBool(get("BROWSERPIER_NO_NETWORK", "false")); err != nil {
+		return config{}, fmt.Errorf("BROWSERPIER_NO_NETWORK: want true or false, got %q", get("BROWSERPIER_NO_NETWORK", ""))
 	}
 	if c.BlockAds, err = strconv.ParseBool(get("BROWSERPIER_BLOCK_ADS", "false")); err != nil {
 		return config{}, fmt.Errorf("BROWSERPIER_BLOCK_ADS: want true or false, got %q", get("BROWSERPIER_BLOCK_ADS", ""))

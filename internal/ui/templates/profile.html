@@ -17,6 +17,12 @@
       {{template "menu" (pageMenu .)}}
     </div>
   </div>
+  {{if eq .ImportState "interrupted"}}
+  <div class="notice notice-row" role="status">
+    <span>A previous cookie import was interrupted before it finished. Some domains may not have been written.</span>
+    <form method="post" action="/profiles/{{.Name}}/dismiss-import"><button class="btn small" type="submit">Dismiss</button></form>
+  </div>
+  {{end}}
   <div class="live">
     <section class="viewer" aria-label="Browser" data-viewer>
       <div class="viewer-bar">
