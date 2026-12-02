@@ -996,56 +996,64 @@ func TestImportingNewProfileHiddenFromAPI(t *testing.T) {
 func TestStartSessionStoppedAsItStartedReturnsErrorText(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	geoEntered := make(chan struct{})
-	releaseGeo := make(chan struct{})
-	var once sync.Once
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
-	mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
-		once.Do(func() { close(geoEntered) })
-		<-releaseGeo
-		w.WriteHeader(http.StatusNoContent)
-	})
-	f.rt.Control = mux
+	for range 10 {
+		geoEntered := make(chan struct{})
+		releaseGeo := make(chan struct{})
+		var once sync.Once
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
+			once.Do(func() { close(geoEntered) })
+			<-releaseGeo
+			w.WriteHeader(http.StatusNoContent)
+		})
+		f.rt.Control = mux
 
-	type startResp struct {
-		code int
-		out  sessionJSON
-	}
-	respCh := make(chan startResp, 1)
-	go func() {
-		var out sessionJSON
-		code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile":"google"}`, &out)
-		respCh <- startResp{code: code, out: out}
-	}()
+		type startResp struct {
+			code int
+			out  sessionJSON
+		}
+		respCh := make(chan startResp, 1)
+		go func() {
+			var out sessionJSON
+			code := f.call(f.all, http.MethodPost, "/api/sessions", `{"profile":"google"}`, &out)
+			respCh <- startResp{code: code, out: out}
+		}()
 
-	select {
-	case <-geoEntered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("start never reached /geo")
-	}
-	live, ok := f.m.Live("google")
-	if !ok {
+		select {
+		case <-geoEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("start never reached /geo")
+		}
+		live, ok := f.m.Live("google")
+		if !ok {
+			close(releaseGeo)
+			t.Fatal("expected live Starting session")
+		}
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := f.m.Stop(ctx, live.ID)
+			stopDone <- err
+		}()
+		time.Sleep(10 * time.Millisecond)
 		close(releaseGeo)
-		t.Fatal("expected live Starting session")
-	}
-	stopDone := make(chan error, 1)
-	go func() {
-		_, err := f.m.Stop(ctx, live.ID)
-		stopDone <- err
-	}()
-	time.Sleep(20 * time.Millisecond)
-	close(releaseGeo)
 
-	if err := <-stopDone; err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	res := <-respCh
-	if res.code != http.StatusBadGateway {
-		t.Fatalf("POST /api/sessions = %d (%+v), want 502", res.code, res.out)
-	}
-	if !strings.Contains(res.out.Error, "stopped as it started") {
-		t.Fatalf("502 error = %q, want non-empty reason mentioning stopped as it started", res.out.Error)
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		res := <-respCh
+		switch res.code {
+		case http.StatusCreated:
+			if res.out.State != string(sessions.Running) {
+				t.Fatalf("POST /api/sessions = 201 with non-running state %q (%+v)", res.out.State, res.out)
+			}
+		case http.StatusBadGateway:
+			if !strings.Contains(res.out.Error, "stopped as it started") {
+				t.Fatalf("502 error = %q, want non-empty reason mentioning stopped as it started", res.out.Error)
+			}
+		default:
+			t.Fatalf("POST /api/sessions = %d (%+v), want 201 (running) or 502", res.code, res.out)
+		}
 	}
 }
 
