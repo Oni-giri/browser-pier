@@ -276,9 +276,40 @@ func (s *Server) callRaw(ctx context.Context, extra *sdk.RequestExtra, method, p
 	}
 	req.RemoteAddr = h.Get(peerHeader)
 	req.Host = h.Get(hostHeader)
-	rec := httptest.NewRecorder()
+	rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
 	s.api.ServeHTTP(rec, req)
+	if !rec.wrote && ctx.Err() != nil {
+		return apiReply{}, ctx.Err()
+	}
 	return apiReply{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}, nil
+}
+
+// statusRecorder wraps httptest.ResponseRecorder so callRaw can tell a
+// real 200 answer from a handler that returned without writing anything
+// when its context ended.
+type statusRecorder struct {
+	*httptest.ResponseRecorder
+	wrote bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.wrote = true
+	r.ResponseRecorder.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	r.wrote = true
+	return r.ResponseRecorder.Write(p)
+}
+
+func (r *statusRecorder) WriteString(s string) (int, error) {
+	r.wrote = true
+	return r.ResponseRecorder.WriteString(s)
+}
+
+func (r *statusRecorder) Flush() {
+	r.wrote = true
+	r.ResponseRecorder.Flush()
 }
 
 // callJSON is call, decoding a successful answer into out.

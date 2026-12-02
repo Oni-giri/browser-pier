@@ -88,7 +88,7 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 	case path == "" && upgrade:
 		browser, err := a.browserTarget(r.Context(), profile)
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "can't reach the browser: "+err.Error())
+			a.browserUnreachable(w, r, profile, s.ID, "reading browser CDP target", err)
 			return
 		}
 		target = browser
@@ -131,7 +131,7 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 			pr.Out.Header.Del("Origin")
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			writeError(w, http.StatusBadGateway, "can't reach the browser: "+err.Error())
+			a.browserUnreachable(w, r, profile, s.ID, "proxying CDP", err)
 		},
 	}
 	proxy.ServeHTTP(w, r.WithContext(ctx))
@@ -194,7 +194,7 @@ func (a *API) cdpJSON(w http.ResponseWriter, r *http.Request, profile, path stri
 	}
 	resp, err := a.control(r.Context(), profile, http.MethodGet, "/cdp/"+path, nil)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "can't reach the browser: "+err.Error())
+		a.browserUnreachable(w, r, profile, "", "reading CDP metadata", err)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()

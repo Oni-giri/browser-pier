@@ -219,7 +219,7 @@ func (a *API) getHandoff(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, handoffOut(h))
 }
 
-// handoffError answers a handoff call that failed. Nothing when the agent
+// handoffError answers a handoff call that failed. 409 when the caller
 // went away; 503 when the browser is still being handed back, a wait ran
 // out or BrowserPier is shutting down (ask again shortly), never an
 // internal error; otherwise 500.
@@ -230,7 +230,7 @@ func (a *API) handoffError(w http.ResponseWriter, r *http.Request, what string, 
 		// an empty answer.
 		writeError(w, http.StatusServiceUnavailable, handoff.ErrClosing.Error())
 	case r.Context().Err() != nil:
-		// the agent gave up waiting
+		writeError(w, http.StatusConflict, "the caller went away")
 	case errors.Is(err, handoff.ErrHandingBack), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeError(w, http.StatusServiceUnavailable, handoff.ErrHandingBack.Error())
 	default:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,7 +27,8 @@ type Caller struct {
 
 // Tools serves Visual mode's element tree for every session.
 type Tools struct {
-	m *sessions.Manager
+	m   *sessions.Manager
+	log *slog.Logger
 
 	mu     sync.Mutex
 	states map[string]*state // by session ID
@@ -51,6 +53,9 @@ func New(m *sessions.Manager) *Tools {
 	}
 	return t
 }
+
+// SetLogger sets the logger for control-socket transport errors.
+func (t *Tools) SetLogger(log *slog.Logger) { t.log = log }
 
 func (t *Tools) forget(id string) {
 	t.mu.Lock()
@@ -141,7 +146,12 @@ func (t *Tools) read(ctx context.Context, s sessions.Session, who Caller, f func
 	if errors.As(err, &e) {
 		return e
 	}
-	return &Error{Status: http.StatusBadGateway, Msg: "can't reach the browser's element tree: " + fenceError(err.Error())}
+	log := t.log
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Warn("reading the element tree", "session", s.ID, "profile", s.Profile, "err", err)
+	return &Error{Status: http.StatusBadGateway, Msg: "couldn't reach the browser"}
 }
 
 // Snapshot reads the page of the active tab from the accessibility bus:

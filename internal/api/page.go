@@ -78,8 +78,11 @@ func pageToolWith[In any](a *API, f pageFunc[In], notice bool) http.HandlerFunc 
 			}
 			writeError(w, pe.Status, msg)
 			return
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			return // the client went away
+		case err != nil && (r.Context().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+			// Answer all the same: MCP calls this in-process, where no
+			// status leaves 200.
+			writeError(w, http.StatusConflict, "the caller went away")
+			return
 		case err != nil:
 			a.pageInternal(w, s, "a page tool", err)
 			return

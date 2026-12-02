@@ -370,8 +370,14 @@ func (c *call) fail(err error) error {
 		// Chromium's own words, which can quote the page (a URL, say).
 		return &Error{Status: http.StatusBadGateway, Msg: "the browser refused: " + fence.Wrap("browser error", ce.Message)}
 	}
-	// The error's words can carry the page's (a script error's text).
-	return &Error{Status: http.StatusBadGateway, Msg: "can't reach the browser: " + fence.Wrap("browser error", err.Error())}
+	if c.t.log != nil {
+		msg := err.Error()
+		if c.t.m != nil {
+			msg = c.t.m.Scrubber(func(p string) bool { return p == c.sess.Profile }).String(msg)
+		}
+		c.t.log.Warn("reaching the browser", "session", c.sess.ID, "profile", c.sess.Profile, "err", msg)
+	}
+	return &Error{Status: http.StatusBadGateway, Msg: "couldn't reach the browser"}
 }
 
 // browser sends a browser-level method (Target.*), with the quick
