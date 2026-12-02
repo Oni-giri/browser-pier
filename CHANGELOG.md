@@ -5,7 +5,7 @@
 **Before you update:**
 - The browser definition changed (restored-tab capping on graceful stop, offline cookie-import mode, and watch screen/page readers), so browsers started by 0.6.x are closed gracefully on the first start of 0.7.0, logins kept, and start again under the new definition the next time they're used.
 - **arm64 images and multi-arch `latest` are back:** `ghcr.io/oni-giri/browser-pier` and `ghcr.io/oni-giri/browser-pier-chromium` are published for both `amd64` and `arm64` again, and `latest` moves to 0.7.0.
-- **No going back to 0.6.x:** 0.7.0 adds to the database for cookie imports, and 0.6.x won't open it afterwards. Back up `./data` first.
+- **No going back to 0.6.x:** 0.7.0 adds to the database for cookie imports and watches, and 0.6.x won't open it afterwards. Back up `./data` first.
 
 **Changed for people running BrowserPier**
 - **Seed a profile by importing cookies and localStorage:** on the Profiles page, **Import cookies** (admin-only, never exposed to agents) imports Playwright `storageState`, Cookie-Editor / EditThisCookie JSON, or Netscape `cookies.txt` into a new or stopped profile. It previews domains and counts before confirming, runs an isolated offline browser with no network egress to write the data, and verifies what was stored.
