@@ -26,6 +26,10 @@ const maxImport = 8 << 30
 // agent API.
 func (u *UI) exportProfile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	if _, err := u.getProfile(r.Context(), name); err != nil {
+		http.NotFound(w, r)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	pass := r.PostFormValue("passphrase")
 	switch {
@@ -39,7 +43,7 @@ func (u *UI) exportProfile(w http.ResponseWriter, r *http.Request) {
 		done(w, r, "/profiles", "Use a passphrase of at most 1024 characters.", true)
 		return
 	}
-	// Held before it's read: a profile deleted meanwhile mustn't export
+	// Held before it's read again: a profile deleted meanwhile mustn't export
 	// as its old settings with no logins.
 	release, err := u.m.Hold(name)
 	switch {

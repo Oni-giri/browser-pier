@@ -497,6 +497,71 @@ func TestPreviewDoesNotCountAsUse(t *testing.T) {
 	}
 }
 
+func TestPreviewCacheScopedToLiveSession(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	var mu sync.Mutex
+	shot := []byte("PNG-SESSION-1")
+	f.rt.Control = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case "/screenshot":
+			mu.Lock()
+			b := shot
+			mu.Unlock()
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	f.profile("reused")
+	s1, _, err := f.m.Start(ctx, "reused", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.get("/profiles/reused/preview.png")
+	if r.code != http.StatusOK || r.body != "PNG-SESSION-1" {
+		t.Fatalf("session 1 preview = %d %q, want 200 PNG-SESSION-1", r.code, r.body)
+	}
+
+	// Within 8s for the same live session, the cached PNG is served.
+	mu.Lock()
+	shot = []byte("PNG-SESSION-1-NEXT")
+	mu.Unlock()
+	r = f.get("/profiles/reused/preview.png")
+	if r.code != http.StatusOK || r.body != "PNG-SESSION-1" {
+		t.Fatalf("cached preview = %d %q, want 200 PNG-SESSION-1", r.code, r.body)
+	}
+
+	// Stop and delete the profile within 8s: preview must immediately return 404.
+	if _, err := f.m.Stop(ctx, s1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DeleteProfile(ctx, "reused"); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.get("/profiles/reused/preview.png"); r.code != http.StatusNotFound {
+		t.Fatalf("preview after delete within cache TTL = %d %q, want 404", r.code, r.body)
+	}
+
+	// Recreate and start a new session under the same profile name within 8s:
+	// preview must never serve the old session's cached PNG.
+	mu.Lock()
+	shot = []byte("PNG-SESSION-2")
+	mu.Unlock()
+	f.profile("reused")
+	if _, _, err := f.m.Start(ctx, "reused", ""); err != nil {
+		t.Fatal(err)
+	}
+	r = f.get("/profiles/reused/preview.png")
+	if r.code != http.StatusOK || r.body != "PNG-SESSION-2" {
+		t.Fatalf("recreated profile preview = %d %q, want 200 PNG-SESSION-2", r.code, r.body)
+	}
+}
+
 func TestHandBackFinishesTheHandoff(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

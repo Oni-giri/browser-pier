@@ -519,7 +519,7 @@ func validateOrigin(raw string) (origin, regDomain string, err error) {
 		return "", "", errors.New("localStorage origin must be http(s) with no path")
 	}
 	host := strings.ToLower(u.Hostname())
-	reg, _, err := classifyHost(host)
+	normHost, reg, _, err := classifyHost(host)
 	if err != nil {
 		return "", "", errors.New("localStorage origin has an invalid host or public suffix")
 	}
@@ -535,49 +535,94 @@ func validateOrigin(raw string) (origin, regDomain string, err error) {
 			port = strconv.Itoa(p)
 		}
 	}
-	normHost := host
-	if strings.Contains(host, ":") {
-		normHost = "[" + host + "]"
-	}
 	if port != "" {
 		return scheme + "://" + normHost + ":" + port, reg, nil
 	}
 	return scheme + "://" + normHost, reg, nil
 }
 
-// classifyHost validates bare (lowercase, no leading/trailing dot) and returns
-// its registrable domain (eTLD+1) and whether it must be host-only (IP literal
-// or single-label host).
-func classifyHost(bare string) (regDomain string, forceHostOnly bool, err error) {
-	if bare == "" || len(bare) > 253 {
-		return "", false, errors.New("invalid host")
+func parseIPLiteral(bare string) (netip.Addr, bool) {
+	bracketed := strings.HasPrefix(bare, "[") && strings.HasSuffix(bare, "]")
+	raw := bare
+	if bracketed {
+		raw = bare[1 : len(bare)-1]
 	}
-	unbracketed := strings.TrimPrefix(strings.TrimSuffix(bare, "]"), "[")
-	if ip, ipErr := netip.ParseAddr(unbracketed); ipErr == nil {
-		if ip.Zone() != "" {
-			return "", false, errors.New("invalid host")
+	ip, err := netip.ParseAddr(raw)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	if bracketed && !ip.Is6() {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
+// classifyHost validates bare (lowercase, no leading/trailing dot) and returns
+// its canonical host (with IPv6 literals bracketed in RFC 5952 form to match
+// Chromium's GURL::host()), its registrable domain (eTLD+1, or canonical IP /
+// single-label host), and whether it must be host-only.
+func classifyHost(bare string) (canonHost, regDomain string, forceHostOnly bool, err error) {
+	if bare == "" || len(bare) > 253 {
+		return "", "", false, errors.New("invalid host")
+	}
+	if ip, ok := parseIPLiteral(bare); ok {
+		canon := ip.String()
+		if ip.Is6() {
+			canon = "[" + canon + "]"
 		}
-		return ip.String(), true, nil
+		return canon, canon, true, nil
 	}
 	if !strings.Contains(bare, ".") {
 		if !validDNSLabel(bare) {
-			return "", false, errors.New("invalid host")
+			return "", "", false, errors.New("invalid host")
 		}
 		if _, icann := publicsuffix.PublicSuffix(bare); icann {
-			return "", false, errors.New("public suffix")
+			return "", "", false, errors.New("public suffix")
 		}
-		return bare, true, nil
+		return bare, bare, true, nil
 	}
 	for label := range strings.SplitSeq(bare, ".") {
 		if !validDNSLabel(label) {
-			return "", false, errors.New("invalid host")
+			return "", "", false, errors.New("invalid host")
 		}
 	}
 	reg, err := publicsuffix.EffectiveTLDPlusOne(bare)
 	if err != nil {
-		return "", false, errors.New("public suffix")
+		return "", "", false, errors.New("public suffix")
 	}
-	return reg, false, nil
+	return bare, reg, false, nil
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// isHostPrefixed and isSecurePrefixed match Chromium's case-insensitive
+// cookie prefix checks (net/cookies/cookie_util.cc).
+func isHostPrefixed(name string) bool   { return hasPrefixFold(name, "__Host-") }
+func isSecurePrefixed(name string) bool { return hasPrefixFold(name, "__Secure-") }
+
+// normalizeCookieKey canonicalizes a cookie key's domain (lowercasing,
+// stripping trailing dots, and bracketing/compressing IPv6 literals) and
+// returns its registrable domain for cap accounting and verification.
+func normalizeCookieKey(k CookieKey) (CookieKey, string) {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(k.Domain), "."))
+	leadingDot := strings.HasPrefix(d, ".")
+	bare := strings.TrimPrefix(d, ".")
+	canonHost, reg, forceHostOnly, err := classifyHost(bare)
+	if err != nil {
+		return CookieKey{Name: k.Name, Domain: d, Path: k.Path}, bare
+	}
+	normDomain := canonHost
+	if leadingDot && !forceHostOnly {
+		normDomain = "." + canonHost
+	}
+	return CookieKey{Name: k.Name, Domain: normDomain, Path: k.Path}, reg
+}
+
+func canonicalCookieDomain(domain string) string {
+	norm, _ := normalizeCookieKey(CookieKey{Domain: domain})
+	return norm.Domain
 }
 
 func validDNSLabel(s string) bool {
@@ -640,7 +685,7 @@ func buildParsed(format Format, rawCookies []rawCookie, storage []OriginStorage,
 			continue
 		}
 		bare := strings.TrimPrefix(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rc.domain), ".")), ".")
-		reg, forceHostOnly, err := classifyHost(bare)
+		canonHost, reg, forceHostOnly, err := classifyHost(bare)
 		if err != nil {
 			dropped["public suffix or invalid domain"]++
 			continue
@@ -654,11 +699,11 @@ func buildParsed(format Format, rawCookies []rawCookie, storage []OriginStorage,
 			dropped["invalid cookie path"]++
 			continue
 		}
-		if strings.HasPrefix(rc.name, "__Host-") && (!hostOnly || !rc.secure || path != "/") {
+		if isHostPrefixed(rc.name) && (!hostOnly || !rc.secure || path != "/") {
 			dropped["invalid __Host- cookie"]++
 			continue
 		}
-		if strings.HasPrefix(rc.name, "__Secure-") && !rc.secure {
+		if isSecurePrefixed(rc.name) && !rc.secure {
 			dropped["invalid __Secure- cookie"]++
 			continue
 		}
@@ -677,9 +722,9 @@ func buildParsed(format Format, rawCookies []rawCookie, storage []OriginStorage,
 			continue
 		}
 
-		canonicalDomain := bare
+		canonicalDomain := canonHost
 		if !hostOnly {
-			canonicalDomain = "." + bare
+			canonicalDomain = "." + canonHost
 		}
 		c := Cookie{
 			Name:         rc.name,
@@ -779,25 +824,15 @@ func (p *Parsed) FilterDomains(selected []string) ([]Cookie, []OriginStorage) {
 func CheckCaps(existing []CookieKey, selected []Cookie) error {
 	merged := make(map[CookieKey]string, len(existing)+len(selected))
 	for _, k := range existing {
-		norm := CookieKey{
-			Name:   k.Name,
-			Domain: strings.ToLower(k.Domain),
-			Path:   k.Path,
-		}
-		bare := strings.TrimPrefix(strings.TrimSuffix(norm.Domain, "."), ".")
-		reg, _, err := classifyHost(bare)
-		if err != nil {
-			reg = bare
-		}
+		norm, reg := normalizeCookieKey(k)
 		merged[norm] = reg
 	}
 	for _, c := range selected {
-		norm := CookieKey{
-			Name:   c.Name,
-			Domain: strings.ToLower(c.Domain),
-			Path:   c.Path,
+		norm, reg := normalizeCookieKey(CookieKey{Name: c.Name, Domain: c.Domain, Path: c.Path})
+		if reg == "" {
+			reg = c.RegDomain
 		}
-		merged[norm] = c.RegDomain
+		merged[norm] = reg
 	}
 
 	perDomain := map[string]int{}

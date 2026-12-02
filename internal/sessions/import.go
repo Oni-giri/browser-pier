@@ -18,6 +18,7 @@ import (
 // memoryInUse and stopped gracefully on orchestrator shutdown.
 type importBrowser struct {
 	profile string
+	isNew   bool
 	cid     string
 	ready   bool
 	cancel  context.CancelFunc
@@ -116,6 +117,10 @@ func (m *Manager) RunImport(ctx context.Context, profile string, newProfile *pro
 			m.admit.Unlock()
 			return err
 		}
+		if p.ImportState == profiles.ImportNew {
+			m.admit.Unlock()
+			return profiles.ErrNotFound
+		}
 	} else {
 		if _, gerr := m.profiles.Get(ctx, profile); gerr == nil {
 			m.admit.Unlock()
@@ -148,16 +153,8 @@ func (m *Manager) RunImport(ctx context.Context, profile string, newProfile *pro
 		return err
 	}
 	if newProfile != nil {
-		p, err = m.profiles.Create(ctx, *newProfile)
+		p, err = m.profiles.CreateWithImportState(ctx, *newProfile, profiles.ImportNew)
 		if err != nil {
-			m.mu.Unlock()
-			stopParent()
-			impCancel()
-			m.admit.Unlock()
-			return err
-		}
-		if err := m.profiles.SetImportState(ctx, profile, profiles.ImportNew); err != nil {
-			_ = m.profiles.Delete(context.Background(), profile)
 			m.mu.Unlock()
 			stopParent()
 			impCancel()
@@ -173,7 +170,7 @@ func (m *Manager) RunImport(ctx context.Context, profile string, newProfile *pro
 			return err
 		}
 	}
-	imp := &importBrowser{profile: profile, cancel: impCancel, done: make(chan struct{})}
+	imp := &importBrowser{profile: profile, isNew: newProfile != nil, cancel: impCancel, done: make(chan struct{})}
 	m.importing[profile] = imp
 	m.mu.Unlock()
 	m.admit.Unlock()
@@ -190,8 +187,19 @@ func (m *Manager) RunImport(ctx context.Context, profile string, newProfile *pro
 	defer bgCancel()
 
 	if runErr == nil && !interrupted {
+		// Clearing import_state is the commit point: if it fails, propagate the
+		// error and roll back a new profile so callers never report success for
+		// a profile that stays hidden and would be deleted on restart.
 		if err := m.profiles.SetImportState(bgCtx, profile, profiles.ImportNone); err != nil {
 			m.log.Warn("clearing profile import_state", "profile", profile, "err", err)
+			if newProfile != nil {
+				m.deleteImportingProfile(bgCtx, profile)
+			} else {
+				m.mu.Lock()
+				delete(m.importing, profile)
+				m.mu.Unlock()
+			}
+			return fmt.Errorf("committing imported profile: %w", err)
 		}
 		m.mu.Lock()
 		delete(m.importing, profile)

@@ -347,3 +347,80 @@ func TestValidateOriginDefaultPortsAndInvalidPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestIPv6CanonicalizationAndCaseInsensitivePrefixes(t *testing.T) {
+	exp := futureExp()
+	src := fmt.Sprintf(`{
+		"cookies": [
+			{"name":"__Host-bare","value":"1","domain":"2001:db8::1","path":"/","secure":true,"expires":%d},
+			{"name":"__hOsT-expanded","value":"2","domain":"[2001:0DB8:0000::0001]","path":"/","secure":true,"expires":%d},
+			{"name":"__HOST-bad-path","value":"3","domain":"example.com","path":"/sub","secure":true,"expires":%d},
+			{"name":"__host-bad-dom","value":"4","domain":".example.com","path":"/","secure":true,"expires":%d},
+			{"name":"__host-bad-sec","value":"5","domain":"example.com","path":"/","secure":false,"expires":%d},
+			{"name":"__SeCuRe-bad","value":"6","domain":".example.com","path":"/","secure":false,"expires":%d},
+			{"name":"__sEcUrE-ok","value":"7","domain":".example.com","path":"/","secure":true,"expires":%d},
+			{"name":"bad-bracket","value":"8","domain":"[2001:db8::1","path":"/","secure":true,"expires":%d},
+			{"name":"bad-v4-bracket","value":"9","domain":"[192.168.1.5]","path":"/","secure":true,"expires":%d},
+			{"name":"bad-zone","value":"10","domain":"2001:db8::1%%eth0","path":"/","secure":true,"expires":%d}
+		],
+		"origins": [
+			{"origin":"https://[2001:0DB8::0001]:443","localStorage":[{"name":"k","value":"v"}]}
+		]
+	}`, exp, exp, exp, exp, exp, exp, exp, exp, exp, exp)
+
+	p, err := Parse(strings.NewReader(src), fixedNow)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if p.TotalCookies != 3 {
+		t.Fatalf("TotalCookies = %d, want 3 (2 IPv6 + 1 __sEcUrE-ok); dropped=%+v", p.TotalCookies, p.Dropped)
+	}
+	v6 := p.CookiesByDomain["[2001:db8::1]"]
+	if len(v6) != 2 {
+		t.Fatalf("IPv6 cookies = %+v, want 2 under [2001:db8::1]", v6)
+	}
+	for _, ck := range v6 {
+		if !ck.HostOnly || ck.Domain != "[2001:db8::1]" || ck.RegDomain != "[2001:db8::1]" {
+			t.Errorf("canonical IPv6 cookie = %+v, want host-only [2001:db8::1]", ck)
+		}
+	}
+	if st := p.StorageByDomain["[2001:db8::1]"]; len(st) != 1 || st[0].Origin != "https://[2001:db8::1]" {
+		t.Fatalf("IPv6 localStorage = %+v, want single https://[2001:db8::1]", st)
+	}
+
+	gotDropped := map[string]int{}
+	for _, d := range p.Dropped {
+		gotDropped[d.Reason] = d.Count
+	}
+	for reason, want := range map[string]int{
+		"invalid __Host- cookie":          3,
+		"invalid __Secure- cookie":        1,
+		"public suffix or invalid domain": 3,
+	} {
+		if gotDropped[reason] != want {
+			t.Errorf("dropped[%q] = %d, want %d (all: %+v)", reason, gotDropped[reason], want, gotDropped)
+		}
+	}
+
+	// CheckCaps deduplicates and counts bare vs bracketed/expanded IPv6 together.
+	var existing []CookieKey
+	for i := range 149 {
+		existing = append(existing, CookieKey{Name: fmt.Sprintf("e%d", i), Domain: "[2001:db8::1]", Path: "/"})
+	}
+	// Replacing e0 via bare IPv6 spelling plus 1 new cookie fits at 150.
+	fit := []Cookie{
+		{Name: "e0", Domain: "2001:0DB8::0001", Path: "/", RegDomain: "2001:db8::1"},
+		{Name: "new1", Domain: "2001:db8::1", Path: "/", RegDomain: "2001:db8::1"},
+	}
+	if err := CheckCaps(existing, fit); err != nil {
+		t.Fatalf("CheckCaps IPv6 dedup at 150 failed: %v", err)
+	}
+	// Two new cookies via bare IPv6 spelling push [2001:db8::1] to 151 -> refused.
+	over := []Cookie{
+		{Name: "new1", Domain: "2001:db8::1", Path: "/", RegDomain: "2001:db8::1"},
+		{Name: "new2", Domain: "[2001:0db8::1]", Path: "/", RegDomain: "[2001:db8::1]"},
+	}
+	if err := CheckCaps(existing, over); err == nil || !strings.Contains(err.Error(), "[2001:db8::1]") {
+		t.Fatalf("CheckCaps IPv6 over cap = %v, want error naming [2001:db8::1]", err)
+	}
+}

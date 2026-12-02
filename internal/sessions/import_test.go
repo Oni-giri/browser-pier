@@ -229,3 +229,85 @@ func TestReconcileCleansUpInterruptedImports(t *testing.T) {
 		t.Fatalf("existing profile import_state = %q, err=%v; want interrupted", p.ImportState, err)
 	}
 }
+
+func TestRunImportAtomicInsertAndCommitFailurePropagation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Verify RunImport inserts new profiles with importing_new in one SQL statement.
+	if _, err := f.m.db.ExecContext(ctx, `
+		CREATE TRIGGER require_atomic_import_new BEFORE INSERT ON profiles
+		WHEN NEW.name = 'atomic-new' AND NEW.import_state != 'importing_new'
+		BEGIN
+			SELECT RAISE(ABORT, 'new import inserted without importing_new');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	np := profiles.New("atomic-new")
+	err := f.m.RunImport(ctx, "atomic-new", &np, func(ctx context.Context, _ string) error {
+		p, gerr := f.m.Profiles().Get(ctx, "atomic-new")
+		if gerr != nil || p.ImportState != profiles.ImportNew {
+			t.Fatalf("inside fn: profile = (%+v, %v), want ImportNew", p, gerr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RunImport atomic-new: %v", err)
+	}
+	if p, gerr := f.m.Profiles().Get(ctx, "atomic-new"); gerr != nil || p.ImportState != profiles.ImportNone {
+		t.Fatalf("committed atomic-new = (%+v, %v), want ImportNone", p, gerr)
+	}
+
+	// Clearing import_state is the commit point: failure must propagate and
+	// roll back a new profile so callers never report success for a hidden row.
+	if _, err := f.m.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_new_commit BEFORE UPDATE OF import_state ON profiles
+		WHEN NEW.name = 'commit-fail-new' AND NEW.import_state = ''
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated commit failure');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	failNew := profiles.New("commit-fail-new")
+	err = f.m.RunImport(ctx, "commit-fail-new", &failNew, func(context.Context, string) error {
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "simulated commit failure") {
+		t.Fatalf("RunImport with failed commit = %v, want propagated commit error", err)
+	}
+	if f.m.IsImporting("commit-fail-new") || f.m.ImportingCount() != 0 {
+		t.Fatal("importing tracking not cleared after commit failure")
+	}
+	if _, gerr := f.m.Profiles().Get(ctx, "commit-fail-new"); !errors.Is(gerr, profiles.ErrNotFound) {
+		t.Fatalf("new profile survived commit failure: %v", gerr)
+	}
+	if _, serr := os.Stat(f.layout.dir("commit-fail-new")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("new profile folder survived commit failure: %v", serr)
+	}
+
+	// For an existing profile, commit-clear failure must also propagate and
+	// release the import lock without deleting the existing profile.
+	if _, err := f.m.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_existing_commit BEFORE UPDATE OF import_state ON profiles
+		WHEN NEW.name = 'google' AND NEW.import_state = ''
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated existing commit failure');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	err = f.m.RunImport(ctx, "google", nil, func(context.Context, string) error {
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "simulated existing commit failure") {
+		t.Fatalf("RunImport existing with failed commit = %v, want propagated commit error", err)
+	}
+	if f.m.IsImporting("google") || f.m.ImportingCount() != 0 {
+		t.Fatal("importing tracking not cleared after existing commit failure")
+	}
+	if p, gerr := f.m.Profiles().Get(ctx, "google"); gerr != nil || p.ImportState != profiles.ImportExisting {
+		t.Fatalf("existing profile after commit failure = (%+v, %v), want existing row kept", p, gerr)
+	}
+}

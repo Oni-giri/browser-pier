@@ -261,3 +261,54 @@ func TestImportState(t *testing.T) {
 		t.Fatalf("missing profile = %v, want ErrNotFound", err)
 	}
 }
+
+func TestCreateWithImportState(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+
+	// Guard at the SQLite INSERT level that the row arrives with importing_new
+	// in a single statement, never briefly visible with empty import_state.
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TRIGGER require_import_new BEFORE INSERT ON profiles
+		WHEN NEW.name = 'staged' AND NEW.import_state != 'importing_new'
+		BEGIN
+			SELECT RAISE(ABORT, 'inserted without importing_new');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := s.CreateWithImportState(ctx, New("staged"), ImportNew)
+	if err != nil {
+		t.Fatalf("CreateWithImportState: %v", err)
+	}
+	if created.ImportState != ImportNew {
+		t.Fatalf("returned ImportState = %q, want %q", created.ImportState, ImportNew)
+	}
+	got, err := s.Get(ctx, "staged")
+	if err != nil || got.ImportState != ImportNew {
+		t.Fatalf("Get = (%+v, %v), want ImportNew", got, err)
+	}
+
+	if _, err := s.CreateWithImportState(ctx, New("staged"), ImportNew); !errors.Is(err, ErrExists) {
+		t.Fatalf("duplicate CreateWithImportState = %v, want ErrExists", err)
+	}
+	if _, err := s.CreateWithImportState(ctx, New("bad-state"), "bogus"); err == nil {
+		t.Fatal("CreateWithImportState accepted invalid import state")
+	}
+
+	// Normal Create always inserts ImportNone even if caller set ImportState.
+	p := New("normal")
+	p.ImportState = ImportNew
+	norm, err := s.Create(ctx, p)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if norm.ImportState != ImportNone {
+		t.Fatalf("Create returned ImportState = %q, want empty", norm.ImportState)
+	}
+	gotNorm, err := s.Get(ctx, "normal")
+	if err != nil || gotNorm.ImportState != ImportNone {
+		t.Fatalf("Get normal = (%+v, %v), want empty ImportState", gotNorm, err)
+	}
+}

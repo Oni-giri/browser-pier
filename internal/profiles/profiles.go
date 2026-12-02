@@ -241,7 +241,30 @@ const columns = `name, default_mode, auto_stop_minutes, screen_width, screen_hei
 // Create adds a new profile. SiteInferred and StickyToken are kept as
 // given, for an imported profile; a profile without a token gets one.
 func (s *Store) Create(ctx context.Context, p Profile) (Profile, error) {
+	return s.create(ctx, p, ImportNone)
+}
+
+// CreateWithImportState adds a new profile with the given initial import_state
+// in a single SQL statement, so concurrent readers never observe an uncommitted
+// import as a normal profile (#127).
+func (s *Store) CreateWithImportState(ctx context.Context, p Profile, state ImportState) (Profile, error) {
+	return s.create(ctx, p, state)
+}
+
+func validImportState(state ImportState) error {
+	switch state {
+	case ImportNone, ImportNew, ImportExisting, ImportInterrupted:
+		return nil
+	default:
+		return fmt.Errorf("invalid import state %q", state)
+	}
+}
+
+func (s *Store) create(ctx context.Context, p Profile, state ImportState) (Profile, error) {
 	if err := p.Validate(); err != nil {
+		return Profile{}, err
+	}
+	if err := validImportState(state); err != nil {
 		return Profile{}, err
 	}
 	if p.StickyToken == "" {
@@ -252,13 +275,14 @@ func (s *Store) Create(ctx context.Context, p Profile) (Profile, error) {
 	}
 	now := s.now().Truncate(time.Millisecond)
 	p.CreatedAt, p.UpdatedAt = now, now
+	p.ImportState = state
 	res, err := s.db.ExecContext(ctx, `INSERT INTO profiles (name, default_mode, auto_stop_minutes, screen_width, screen_height,
 		proxy, handoff_policy, created_at, updated_at, tz_override, locale_override, local_network,
-		site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (name) DO NOTHING`,
 		p.Name, p.DefaultMode, int(p.AutoStop/time.Minute), p.Width, p.Height, p.Proxy, p.HandoffPolicy,
 		now.UnixMilli(), now.UnixMilli(), p.TimeZone, p.Locale, p.LocalNetwork,
-		p.Site, p.SiteInferred, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.StickyToken)
+		p.Site, p.SiteInferred, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.StickyToken, string(state))
 	if err != nil {
 		return Profile{}, err
 	}
@@ -308,10 +332,8 @@ func (s *Store) SetSiteInferred(ctx context.Context, name, site string) error {
 
 // SetImportState records or clears the profile's cookie import state (#127).
 func (s *Store) SetImportState(ctx context.Context, name string, state ImportState) error {
-	switch state {
-	case ImportNone, ImportNew, ImportExisting, ImportInterrupted:
-	default:
-		return fmt.Errorf("invalid import state %q", state)
+	if err := validImportState(state); err != nil {
+		return err
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET import_state = ? WHERE name = ?`, string(state), name)
 	if err != nil {

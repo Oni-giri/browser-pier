@@ -270,20 +270,44 @@ func (u *UI) preview(w http.ResponseWriter, r *http.Request) {
 // previewPNG is a running browser's screenshot for its card, taken at most
 // every few seconds however many pages ask.
 func (u *UI) previewPNG(ctx context.Context, profile string) ([]byte, error) {
+	s, ok := u.m.Live(profile)
+	if !ok || (s.State != sessions.Running && s.State != sessions.NeedsHelp) {
+		u.prevMu.Lock()
+		u.dropPreviewsLocked(profile)
+		u.prevMu.Unlock()
+		return nil, sessions.ErrNotRunning
+	}
+	key := previewKey{profile: profile, sessionID: s.ID}
 	u.prevMu.Lock()
 	defer u.prevMu.Unlock()
-	if p, ok := u.previews[profile]; ok && time.Since(p.at) < 8*time.Second {
+	if p, ok := u.previews[key]; ok && time.Since(p.at) < 8*time.Second {
 		return p.png, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	png, err := u.m.Screenshot(ctx, profile, 640)
 	if err != nil {
-		delete(u.previews, profile)
+		delete(u.previews, key)
 		return nil, err
 	}
-	u.previews[profile] = cachedPreview{png: png, at: time.Now()}
+	u.dropPreviewsLocked(profile)
+	if cur, ok := u.m.Live(profile); ok && cur.ID == s.ID && (cur.State == sessions.Running || cur.State == sessions.NeedsHelp) {
+		u.previews[key] = cachedPreview{png: png, at: time.Now()}
+	}
 	return png, nil
+}
+
+func (u *UI) dropPreviewsLocked(profile string) {
+	for k := range u.previews {
+		if k.profile == profile {
+			delete(u.previews, k)
+		}
+	}
+}
+
+type previewKey struct {
+	profile   string
+	sessionID string
 }
 
 type cachedPreview struct {

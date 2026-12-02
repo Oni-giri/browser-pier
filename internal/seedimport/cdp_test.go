@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -89,17 +90,58 @@ func (f *fakeImportBrowser) server(t *testing.T) *httptest.Server {
 					f.batches++
 					f.rawSetCookies = append(f.rawSetCookies, raw.Cookies...)
 					fail := false
-					invalidHost := false
+					invalidCookie := false
+					var parsed []cdpCookieParam
 					for _, ck := range p.Cookies {
-						if f.failDomain != "" && strings.Contains(ck.Domain, f.failDomain) {
+						if f.failDomain != "" && (strings.Contains(ck.Domain, f.failDomain) || strings.Contains(ck.URL, f.failDomain)) {
 							fail = true
 						}
-						// Match Chromium's CreateSanitizedCookie rule for __Host- cookies.
-						if strings.HasPrefix(ck.Name, "__Host-") && (ck.Domain != "" || !strings.HasPrefix(ck.URL, "https://") || !ck.Secure || ck.Path != "/") {
-							invalidHost = true
+						// Model Chromium's NetworkHandler::MakeCookieFromProtocolValues:
+						// when url is omitted, synthesize it from domain and treat an
+						// undotted domain as host-only (empty domain attribute).
+						// Non-empty domains are allowed on non-__Host- cookies.
+						urlSpec := ck.URL
+						domainAttr := ck.Domain
+						if urlSpec == "" && domainAttr != "" {
+							scheme := "http://"
+							if ck.Secure {
+								scheme = "https://"
+							}
+							urlSpec = scheme + strings.TrimPrefix(domainAttr, ".") + "/"
+							if !strings.HasPrefix(domainAttr, ".") {
+								domainAttr = ""
+							}
 						}
+						u, uerr := url.Parse(urlSpec)
+						if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+							invalidCookie = true
+							continue
+						}
+						// Match Chromium's case-insensitive __Host- and __Secure- prefix rules.
+						if isHostPrefixed(ck.Name) && (domainAttr != "" || u.Scheme != "https" || !ck.Secure || ck.Path != "/") {
+							invalidCookie = true
+						}
+						if isSecurePrefixed(ck.Name) && (u.Scheme != "https" || !ck.Secure) {
+							invalidCookie = true
+						}
+						if ck.SameSite == "None" && !ck.Secure {
+							invalidCookie = true
+						}
+						// Chromium's GURL::host() returns IPv6 literals bracketed in RFC 5952 form.
+						host := strings.ToLower(u.Hostname())
+						if ip, ipErr := netip.ParseAddr(host); ipErr == nil && ip.Is6() {
+							host = "[" + ip.String() + "]"
+						}
+						stored := ck
+						stored.URL = ""
+						if domainAttr != "" {
+							stored.Domain = strings.ToLower(domainAttr)
+						} else {
+							stored.Domain = host
+						}
+						parsed = append(parsed, stored)
 					}
-					if invalidHost {
+					if invalidCookie {
 						f.mu.Unlock()
 						send(map[string]any{"id": req.ID, "error": map[string]any{"code": -32602, "message": "Invalid cookie fields"}})
 						continue
@@ -110,12 +152,7 @@ func (f *fakeImportBrowser) server(t *testing.T) *httptest.Server {
 						send(map[string]any{"id": req.ID, "error": map[string]any{"code": -32000, "message": "failed for " + p.Cookies[0].Name + "=" + p.Cookies[0].Value}})
 						continue
 					}
-					for _, ck := range p.Cookies {
-						if ck.Domain == "" && ck.URL != "" {
-							if u, uerr := url.Parse(ck.URL); uerr == nil {
-								ck.Domain = u.Hostname()
-							}
-						}
+					for _, ck := range parsed {
 						replaced := false
 						for i := range f.cookies {
 							if f.cookies[i].Name == ck.Name && f.cookies[i].Domain == ck.Domain && f.cookies[i].Path == ck.Path {
@@ -341,5 +378,99 @@ func TestApplyHostPrefixedCookieUsesURLWithoutDomain(t *testing.T) {
 	}
 	if _, hasURL := normCk["url"]; hasURL {
 		t.Errorf("normal unexpectedly set url=%v", normCk["url"])
+	}
+}
+
+func TestApplyIPv6AndMixedCasePrefixesRoundTrip(t *testing.T) {
+	exp := futureExp()
+	// Mix bare, uncompressed, and bracketed IPv6 inputs alongside mixed-case
+	// __Host- and __Secure- cookies through Parse -> applyVia -> verify.
+	src := fmt.Sprintf(`[
+		{"domain":"2001:db8::1","name":"__Host-v6bare","value":"v1","path":"/","secure":true,"httpOnly":true,"hostOnly":true,"expirationDate":%d},
+		{"domain":"[2001:0DB8::0001]","name":"__hOsT-v6br","value":"v2","path":"/","secure":true,"hostOnly":true,"expirationDate":%d},
+		{"domain":"2001:db8::1","name":"plain_v6","value":"v3","path":"/app","secure":true,"hostOnly":true,"expirationDate":%d},
+		{"domain":"app.example.test","name":"__hOsT-dns","value":"v4","path":"/","secure":true,"hostOnly":true,"expirationDate":%d},
+		{"domain":".example.test","name":"__sEcUrE-dom","value":"v5","path":"/","secure":true,"hostOnly":false,"expirationDate":%d}
+	]`, exp, exp, exp, exp, exp)
+
+	parsed, err := Parse(strings.NewReader(src), fixedNow)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	cookies, storage := parsed.FilterDomains([]string{"[2001:db8::1]", "example.test"})
+	if len(cookies) != 5 {
+		t.Fatalf("filtered %d cookies, want 5: %+v", len(cookies), cookies)
+	}
+
+	fb := &fakeImportBrowser{}
+	srv := fb.server(t)
+	res, err := applyVia(context.Background(), srv.Client(), srv.URL, cookies, storage, nil)
+	if err != nil {
+		t.Fatalf("applyVia: %v", err)
+	}
+	if res.CookiesWritten != 5 {
+		t.Fatalf("CookiesWritten = %d, want 5", res.CookiesWritten)
+	}
+
+	fb.mu.Lock()
+	raw := slices.Clone(fb.rawSetCookies)
+	stored := slices.Clone(fb.cookies)
+	fb.mu.Unlock()
+
+	byName := map[string]map[string]any{}
+	for _, entry := range raw {
+		var m map[string]any
+		if err := json.Unmarshal(entry, &m); err != nil {
+			t.Fatalf("unmarshal raw cookie %s: %v", entry, err)
+		}
+		byName[m["name"].(string)] = m
+	}
+	for _, name := range []string{"__Host-v6bare", "__hOsT-v6br"} {
+		if byName[name]["url"] != "https://[2001:db8::1]/" {
+			t.Errorf("%s url = %v, want https://[2001:db8::1]/", name, byName[name]["url"])
+		}
+		if _, hasDomain := byName[name]["domain"]; hasDomain {
+			t.Errorf("%s unexpectedly set domain=%v", name, byName[name]["domain"])
+		}
+	}
+	if byName["plain_v6"]["domain"] != "[2001:db8::1]" {
+		t.Errorf("plain_v6 domain = %v, want [2001:db8::1]", byName["plain_v6"]["domain"])
+	}
+	if byName["__hOsT-dns"]["url"] != "https://app.example.test/" {
+		t.Errorf("__hOsT-dns url = %v, want https://app.example.test/", byName["__hOsT-dns"]["url"])
+	}
+	if _, hasDomain := byName["__hOsT-dns"]["domain"]; hasDomain {
+		t.Errorf("__hOsT-dns unexpectedly set domain=%v", byName["__hOsT-dns"]["domain"])
+	}
+	if byName["__sEcUrE-dom"]["domain"] != ".example.test" {
+		t.Errorf("__sEcUrE-dom domain = %v, want .example.test", byName["__sEcUrE-dom"]["domain"])
+	}
+
+	// Verify fake browser returned Chromium's bracketed IPv6 host.
+	for _, ck := range stored {
+		if strings.Contains(ck.Domain, ":") && ck.Domain != "[2001:db8::1]" {
+			t.Errorf("stored IPv6 cookie %s has domain %q, want [2001:db8::1]", ck.Name, ck.Domain)
+		}
+	}
+
+	// Even if a caller passes a bare IPv6 Cookie directly to applyVia, both
+	// write and Step 4 verification canonicalize it cleanly.
+	direct := []Cookie{
+		{Name: "__HOST-direct", Value: "d1", Domain: "2001:db8::1", Path: "/", HostOnly: true, Secure: true, Expires: float64(exp), RegDomain: "[2001:db8::1]"},
+		{Name: "bare-direct", Value: "d2", Domain: "2001:0DB8::0001", Path: "/", HostOnly: true, Secure: true, Expires: float64(exp), RegDomain: "[2001:db8::1]"},
+	}
+	if _, err := applyVia(context.Background(), srv.Client(), srv.URL, direct, nil, nil); err != nil {
+		t.Fatalf("direct bare IPv6 applyVia: %v", err)
+	}
+
+	// Confirm fakeImportBrowser enforces Chromium's case-insensitive prefix
+	// rejections if an invalid mixed-case cookie ever reaches CDP directly.
+	for _, bad := range []Cookie{
+		{Name: "__hOsT-badpath", Value: "x", Domain: "app.example.test", Path: "/sub", HostOnly: true, Secure: true, Expires: float64(exp), RegDomain: "example.test"},
+		{Name: "__sEcUrE-nosec", Value: "x", Domain: ".example.test", Path: "/", Secure: false, Expires: float64(exp), RegDomain: "example.test"},
+	} {
+		if _, err := applyVia(context.Background(), srv.Client(), srv.URL, []Cookie{bad}, nil, nil); err == nil {
+			t.Errorf("fakeImportBrowser accepted invalid %s cookie", bad.Name)
+		}
 	}
 }
