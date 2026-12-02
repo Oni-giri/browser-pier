@@ -15,12 +15,17 @@ RUN npm run build
 
 # The binary is cross-compiled on the build platform, so multi-arch builds need no emulation.
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
-ARG TARGETOS TARGETARCH VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
 COPY --from=docs /src/site/dist/ ./internal/docs/site/
+# Test the embedded built docs site (titles, descriptions, heading anchors and CSP hashes)
+# natively on $BUILDPLATFORM before cross-compiling the binary.
+RUN out=$(CGO_ENABLED=0 go test -count=1 -v ./internal/docs/...) || { printf '%s\n' "$out"; exit 1; }; \
+    printf '%s\n' "$out"; \
+    printf '%s\n' "$out" | grep -q '^--- PASS: TestBuiltSite '
+ARG TARGETOS TARGETARCH VERSION=dev
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/browserpier ./cmd/browserpier \
  && mkdir /out/data
