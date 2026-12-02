@@ -108,7 +108,7 @@ func TestVisualSnapshot(t *testing.T) {
 	if code, snap := f.vsnapshot(f.all, s.ID, `{"max_chars": 0}`); code != http.StatusOK || strings.Contains(snap, "textbox") {
 		t.Fatalf("max_chars 0: %d %s", code, snap)
 	}
-	for _, body := range []string{`{"max_chars": 20001}`, `{"max_chars": -1}`, `{"query": "x", "max_chars": 0}`, `{"nope": 1}`, `{"query": "` + strings.Repeat("q", 201) + `"}`} {
+	for _, body := range []string{`{"max_chars": 20001}`, `{"max_chars": -1}`, `{"query": "x", "max_chars": 0}`, `{"nope": 1}`, `{"query": "` + strings.Repeat("q", 201) + `"}`, `{} {}`, `{} trailing`} {
 		if code, msg := f.vsnapshot(f.all, s.ID, body); code != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", body, code, msg)
 		}
