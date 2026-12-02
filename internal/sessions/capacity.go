@@ -163,14 +163,20 @@ type NoRoomError struct {
 	Running       []Usage
 }
 
-// Usage is one live browser's share of memory.
+// Usage is one live browser's share of memory. Profile is empty for an
+// anonymous entry (such as an uncommitted new-profile import).
 type Usage struct {
 	Profile string
 	Bytes   int64
 	Why     string // "in use by claude", "held by a watch (its token)", "a person has it", "starting"…
 }
 
-func (u Usage) String() string { return fmt.Sprintf("%s (%s, %s)", u.Profile, gb(u.Bytes), u.Why) }
+func (u Usage) String() string {
+	if u.Profile == "" {
+		return fmt.Sprintf("%s (%s)", u.Why, gb(u.Bytes))
+	}
+	return fmt.Sprintf("%s (%s, %s)", u.Profile, gb(u.Bytes), u.Why)
+}
 
 func (e *NoRoomError) Error() string { return fmt.Sprintf("%v: %s", ErrNoRoom, e.Why()) }
 
@@ -267,10 +273,21 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		if imp.ready {
 			st = Running
 		}
-		entries = append(entries, entry{profile: imp.profile, cid: imp.cid, state: st, importing: true})
+		// Uncommitted new-profile imports are counted anonymously so their
+		// profile name never leaks via memory reports or ErrNoRoom messages.
+		prof := imp.profile
+		if imp.isNew {
+			prof = ""
+		}
+		entries = append(entries, entry{profile: prof, cid: imp.cid, state: st, importing: true})
 	}
 	m.mu.Unlock()
-	sort.Slice(entries, func(i, j int) bool { return entries[i].profile < entries[j].profile })
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].profile != entries[j].profile {
+			return entries[i].profile < entries[j].profile
+		}
+		return entries[i].cid < entries[j].cid
+	})
 	for _, e := range entries {
 		used, read := each, int64(0)
 		if e.cid != "" {

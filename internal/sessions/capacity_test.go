@@ -325,3 +325,54 @@ func TestHostWithNothingFreeRefuses(t *testing.T) {
 		t.Fatal("a container was created on a host with nothing free")
 	}
 }
+
+func TestNewImportCountedAnonymouslyInMemoryAndNoRoom(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	const gib = 1 << 30
+	f.rt.Memory = 800 << 20
+	f.m.SetMemoryLimit(gib, gib) // room for one browser only
+
+	inImport := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	np := profiles.New("secret-new")
+	go func() {
+		done <- f.m.RunImport(ctx, "secret-new", &np, func(context.Context, string) error {
+			close(inImport)
+			<-release
+			return nil
+		})
+	}()
+	<-inImport
+
+	// Memory report counts the import's RAM anonymously.
+	rep := f.m.Memory(ctx)
+	if rep.Used != 800<<20 || len(rep.Browsers) != 1 {
+		t.Fatalf("Memory during new import = %+v", rep)
+	}
+	if rep.Browsers[0].Profile != "" || rep.Browsers[0].Why != "importing" {
+		t.Fatalf("Memory browser entry = %+v, want anonymous importing entry", rep.Browsers[0])
+	}
+	if strings.Contains(rep.Browsers[0].String(), "secret-new") {
+		t.Fatalf("Usage.String() leaked uncommitted profile name: %q", rep.Browsers[0].String())
+	}
+
+	// Refusing another start for lack of memory also omits the uncommitted name.
+	_, _, err := f.m.Start(ctx, "google", "")
+	var full *NoRoomError
+	if !errors.As(err, &full) {
+		t.Fatalf("Start with no room = %v, want *NoRoomError", err)
+	}
+	if len(full.Running) != 1 || full.Running[0].Profile != "" {
+		t.Fatalf("NoRoomError.Running = %+v, want single anonymous entry", full.Running)
+	}
+	if strings.Contains(full.Error(), "secret-new") || strings.Contains(full.Running[0].String(), "secret-new") {
+		t.Fatalf("NoRoomError leaked uncommitted profile name: err=%q usage=%q", full.Error(), full.Running[0].String())
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("RunImport: %v", err)
+	}
+}
