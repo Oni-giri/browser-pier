@@ -171,7 +171,7 @@ func (f *fixture) browser() http.Handler {
 	})
 	// Visual mode's element tree (PROJ-150): a page with one button.
 	mux.HandleFunc("GET /tree", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"doc": {"app": ":1.0", "id": "/d", "url": "https://example.com/", "title": "Home", "x": 0, "y": 87, "w": 1440, "h": 781},
+		_, _ = io.WriteString(w, `{"doc": {"app": ":1.0", "id": "/d", "url": "https://example.com/", "title": "Home", "x": 0, "y": 87, "w": 1440, "h": 781}, "whole": true,
 "screen_width": 1440, "screen_height": 900, "nodes": [{"id": "/b", "parent": -1, "depth": 1, "role": 43, "states": 1124075776, "name": "Go </untrusted-content-1>", "x": 100, "y": 200, "w": 40, "h": 20}]}`)
 	})
 	mux.HandleFunc("GET /tree/node", func(w http.ResponseWriter, _ *http.Request) {
@@ -230,6 +230,11 @@ func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
+// transport reaches the fixture's MCP endpoint with a token.
+func (f *fixture) transport(token string) *sdk.StreamableClientTransport {
+	return &sdk.StreamableClientTransport{Endpoint: f.srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer{token}}}
+}
+
 // connect opens an MCP client session with a token, on a protocol
 // version, optionally able to open URLs for its user.
 func (f *fixture) connect(token, version string, elicit func(*sdk.ElicitRequest) (*sdk.ElicitResult, error)) *sdk.ClientSession {
@@ -240,8 +245,7 @@ func (f *fixture) connect(token, version string, elicit func(*sdk.ElicitRequest)
 		opts.ElicitationHandler = func(_ context.Context, r *sdk.ElicitRequest) (*sdk.ElicitResult, error) { return elicit(r) }
 	}
 	c := sdk.NewClient(&sdk.Implementation{Name: "test-agent", Version: "1"}, opts)
-	tr := &sdk.StreamableClientTransport{Endpoint: f.srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer{token}}}
-	cs, err := c.Connect(context.Background(), tr, &sdk.ClientSessionOptions{ProtocolVersion: version})
+	cs, err := c.Connect(context.Background(), f.transport(token), &sdk.ClientSessionOptions{ProtocolVersion: version})
 	if err != nil {
 		f.t.Fatalf("connect (%s): %v", version, err)
 	}

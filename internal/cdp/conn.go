@@ -268,10 +268,7 @@ func (c *Conn) read() {
 			ID     int64           `json:"id"`
 			Method string          `json:"method"`
 			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+			Error  *wireError      `json:"error"`
 		}
 		if json.Unmarshal(data, &msg) != nil || msg.ID == 0 {
 			continue // an event: nothing is enabled, so nothing to follow
@@ -289,6 +286,11 @@ func (c *Conn) read() {
 		}
 		ch <- r
 	}
+}
+
+type wireError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 // fastReplyID reads the call ID from the header of a large CDP result
@@ -398,9 +400,13 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 			if needsRecord(method) {
 				var env struct {
 					Result json.RawMessage `json:"result"`
+					Error  *wireError      `json:"error"`
 				}
 				if err := json.Unmarshal(r.raw, &env); err != nil {
 					return err
+				}
+				if env.Error != nil {
+					return &Error{Method: method, Code: env.Error.Code, Message: env.Error.Message}
 				}
 				c.record(sessionID, method, raw, env.Result)
 				if out != nil && len(env.Result) > 0 {
@@ -409,9 +415,24 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 				return nil
 			}
 			if out != nil {
-				return json.Unmarshal(r.raw, &struct {
-					Result any `json:"result"`
-				}{Result: out})
+				env := struct {
+					Result any        `json:"result"`
+					Error  *wireError `json:"error"`
+				}{Result: out}
+				err := json.Unmarshal(r.raw, &env)
+				if env.Error != nil {
+					return &Error{Method: method, Code: env.Error.Code, Message: env.Error.Message}
+				}
+				return err
+			}
+			var env struct {
+				Error *wireError `json:"error"`
+			}
+			if err := json.Unmarshal(r.raw, &env); err != nil {
+				return err
+			}
+			if env.Error != nil {
+				return &Error{Method: method, Code: env.Error.Code, Message: env.Error.Message}
 			}
 			return nil
 		}

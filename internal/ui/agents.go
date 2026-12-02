@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 )
 
 type agentsData struct {
@@ -42,6 +43,9 @@ func (u *UI) agentsData(r *http.Request) (agentsData, error) {
 		return d, err
 	}
 	for _, p := range all {
+		if p.ImportState == profiles.ImportNew {
+			continue
+		}
 		d.Profiles = append(d.Profiles, p.Name)
 	}
 	changed, err := u.web.Admin().PINChangedAt(r.Context())

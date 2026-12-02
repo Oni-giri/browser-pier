@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
@@ -80,6 +81,52 @@ type Web struct {
 	// picker answers a page's file chooser for the link's holder
 	// (PROJ-181); nil refuses it.
 	picker *picker.Picker
+	// offerMu guards offering, which serialises concurrent /offer calls for
+	// one handoff so a page reloaded mid-offer waits for the earlier offer
+	// to register its viewer (or finish releasing control) before
+	// replaceViewers runs.
+	offerMu  sync.Mutex
+	offering map[string]chan struct{}
+}
+
+// beginOffer reserves the one offer slot for handoff id until the returned
+// function runs. If wait is non-nil when releasing, the slot stays held until
+// wait closes (an offer cancelled mid-connect still releasing its turn).
+func (w *Web) beginOffer(ctx context.Context, id string) (func(wait <-chan struct{}), bool) {
+	for {
+		w.offerMu.Lock()
+		if w.offering == nil {
+			w.offering = map[string]chan struct{}{}
+		}
+		busy, ok := w.offering[id]
+		if !ok {
+			done := make(chan struct{})
+			w.offering[id] = done
+			w.offerMu.Unlock()
+			return func(wait <-chan struct{}) {
+				finish := func() {
+					w.offerMu.Lock()
+					delete(w.offering, id)
+					w.offerMu.Unlock()
+					close(done)
+				}
+				if wait == nil {
+					finish()
+					return
+				}
+				go func() {
+					<-wait
+					finish()
+				}()
+			}, true
+		}
+		w.offerMu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
 }
 
 // SetPicker lets the link's holder answer the page's file choosers.
@@ -449,6 +496,15 @@ func (w *Web) offer(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "this link isn't open here", http.StatusForbidden)
 		return
 	}
+	releaseOffer, ok := w.beginOffer(r.Context(), h.ID)
+	if !ok {
+		if ShuttingDown(r.Context()) {
+			http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	var released <-chan struct{}
+	defer func() { releaseOffer(released) }()
 	// Which time the browser went to Needs help, read while the handoff
 	// is open: read first, then the handoff found still open, so it is
 	// this handoff's (or a later one's, which only refuses). The take
@@ -479,7 +535,8 @@ func (w *Web) offer(rw http.ResponseWriter, r *http.Request) {
 			cur, err := w.svc.Get(ctx, id)
 			return err == nil && cur.Status == Pending && !w.svc.isEnding(id)
 		},
-		Opened: func(v *webrtc.Viewer) { w.svc.track(id, v) },
+		Opened:   func(v *webrtc.Viewer) { w.svc.track(id, v) },
+		Released: func(ch <-chan struct{}) { released = ch },
 		// The session this link is for: if it ended and another started
 		// on the profile meanwhile, the offer is refused, and that one is
 		// never taken.

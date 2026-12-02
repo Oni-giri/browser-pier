@@ -59,6 +59,9 @@ type visual struct {
 	// long as the display, so memory is enough.
 	leftover       []keyRun
 	leftoverPerKey int
+	// grid reads the screen as a small grid, for screen watches, in both
+	// modes (PROJ-214).
+	grid *gridReader
 	// tree reads the page from the accessibility bus, in Visual-mode
 	// sessions only (PROJ-150); nil in API mode, where /tree is 404.
 	tree *treeReader
@@ -161,7 +164,7 @@ func newVisual(width, height int) *visual {
 	live := newLiveInput(width, height)
 	v := &visual{width: width, height: height, run: runCommand, output: runStdout, mot: motion.NewRandom(), live: live,
 		clip: clipState{hold: holdClipboard, read: readSelection}, now: time.Now, sleep: sleepCtx, look: lookAt, chromium: installedChromium(chromiumVersionFile),
-		keymap: dialKeyboard, bindSettle: keymapSettle, log: slog.New(slog.NewTextHandler(os.Stderr, nil)), fence: live.fence}
+		keymap: dialKeyboard, bindSettle: keymapSettle, log: slog.New(slog.NewTextHandler(os.Stderr, nil)), fence: live.fence, grid: newGridReader()}
 	v.live.runSync = func(args ...string) error {
 		_, err := v.run(context.Background(), "xdotool", args...)
 		return err
@@ -171,6 +174,7 @@ func newVisual(width, height int) *visual {
 
 func (v *visual) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /screenshot", v.screenshot)
+	v.grid.register(mux)
 	mux.HandleFunc("POST /input/click", v.click)
 	mux.HandleFunc("POST /input/type", v.typeText)
 	mux.HandleFunc("POST /input/live-type", v.liveType)

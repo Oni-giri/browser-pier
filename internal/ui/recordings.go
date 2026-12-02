@@ -155,7 +155,7 @@ func (u *UI) deleteRecordings(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, err := u.m.Profiles().Get(r.Context(), name); err != nil {
+	if _, err := u.getProfile(r.Context(), name); err != nil {
 		http.NotFound(w, r)
 		return
 	}

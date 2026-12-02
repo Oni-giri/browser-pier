@@ -94,7 +94,7 @@ func (u *UI) testProxy(w http.ResponseWriter, r *http.Request) {
 	var p profiles.Profile
 	if name != "" {
 		var err error
-		if p, err = u.m.Profiles().Get(r.Context(), name); err != nil {
+		if p, err = u.getProfile(r.Context(), name); err != nil {
 			u.proxyAnswer(w, http.StatusNotFound, proxyResultView{Problem: proxyNotFound})
 			return
 		}

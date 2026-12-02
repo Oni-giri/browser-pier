@@ -48,6 +48,7 @@ func (s *Server) addTools(srv *sdk.Server) {
 	s.addHandoffTools(srv)
 	s.addCallTools(srv)
 	s.addDocsTool(srv)
+	s.addWatchTools(srv)
 }
 
 // text is a result of one text block.

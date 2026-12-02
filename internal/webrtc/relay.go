@@ -204,13 +204,25 @@ func (v *Viewer) Close() {
 // Stop tells the viewer the browser stopped (if its input channel is
 // open) and hangs up. Safe to call more than once.
 func (v *Viewer) Stop() {
-	v.stopOnce.Do(func() {
+	v.endWith(`{"type":"stopped"}`, true)
+}
+
+// Replace tells the viewer another tab took over its live view (if its
+// input channel is open) and hangs up. Safe to call more than once.
+func (v *Viewer) Replace() {
+	v.endWith(`{"type":"replaced"}`, false)
+}
+
+func (v *Viewer) endWith(msg string, stopped bool) {
+	if stopped {
 		v.stopped.Store(true)
+	}
+	v.stopOnce.Do(func() {
 		v.dcMu.Lock()
 		dc := v.dc
 		v.dcMu.Unlock()
 		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
-			_ = dc.SendText(`{"type":"stopped"}`)
+			_ = dc.SendText(msg)
 			time.Sleep(stopFlush)
 		}
 		v.Close()

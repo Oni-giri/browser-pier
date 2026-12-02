@@ -415,3 +415,21 @@ func TestHandoffWaitAnswers503AsItShutsDown(t *testing.T) {
 		t.Fatalf("a long-poll as BrowserPier shuts down: %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCreateHandoffRefusedWhileAdminDrives(t *testing.T) {
+	f := newFixture(t)
+	if err := f.web.Admin().SetPIN(context.Background(), "4821"); err != nil {
+		t.Fatal(err)
+	}
+	s := f.start(f.all, "github", "visual")
+	if err := f.m.TakeControl(s.ID, sessions.AdminHolder); err != nil {
+		t.Fatal(err)
+	}
+	var e struct{ Error string }
+	if code := f.call(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/handoff", `{"reason": "captcha"}`, &e); code != http.StatusConflict {
+		t.Fatalf("POST /handoff while admin drives = %d %q, want 409", code, e.Error)
+	}
+	if !f.m.ControlledBy(s.ID, sessions.AdminHolder) {
+		t.Fatal("admin lost direct control after 409")
+	}
+}

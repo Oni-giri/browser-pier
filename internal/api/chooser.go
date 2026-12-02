@@ -211,7 +211,7 @@ func (a *API) listChoosers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	case err != nil:
-		writeError(w, http.StatusBadGateway, "couldn't ask the browser: "+err.Error())
+		a.browserUnreachable(w, r, s.Profile, s.ID, "listing file choosers", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"choosers": cs, "text": choosersText(s.ID, cs)})
@@ -288,7 +288,7 @@ func (a *API) choose(w http.ResponseWriter, r *http.Request) {
 			writeError(w, cutStatus(ctx), "input broke off: "+context.Cause(ctx).Error())
 			return
 		}
-		writeError(w, http.StatusBadGateway, "couldn't reach the browser: "+err.Error())
+		a.browserUnreachable(w, r, s.Profile, s.ID, "answering a file chooser", err)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()

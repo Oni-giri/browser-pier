@@ -24,12 +24,17 @@ func (a *API) profileFor(w http.ResponseWriter, r *http.Request) (string, bool) 
 		writeError(w, http.StatusNotFound, "no profile named "+name)
 		return "", false
 	}
-	if _, err := a.m.Profiles().Get(r.Context(), name); err != nil {
+	p, err := a.m.Profiles().Get(r.Context(), name)
+	if err != nil {
 		if errors.Is(err, profiles.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "no profile named "+name)
 		} else {
 			a.internal(w, "loading a profile", err)
 		}
+		return "", false
+	}
+	if p.ImportState == profiles.ImportNew {
+		writeError(w, http.StatusNotFound, "no profile named "+name)
 		return "", false
 	}
 	return name, true

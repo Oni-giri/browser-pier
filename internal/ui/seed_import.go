@@ -318,7 +318,7 @@ func (u *UI) confirmImportCookies(w http.ResponseWriter, r *http.Request) {
 			reviewErr(http.StatusUnprocessableEntity, "Choose a stopped profile to merge into.")
 			return
 		}
-		if _, err := u.m.Profiles().Get(r.Context(), existingName); err != nil {
+		if _, err := u.getProfile(r.Context(), existingName); err != nil {
 			reviewErr(http.StatusUnprocessableEntity, "Profile "+existingName+" was not found.")
 			return
 		}
@@ -389,7 +389,7 @@ func formatImportFlash(profile string, cookies, storageKeys, domains int) string
 // dismissImport clears a profile's "import interrupted" notice (#127).
 func (u *UI) dismissImport(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	p, err := u.m.Profiles().Get(r.Context(), name)
+	p, err := u.getProfile(r.Context(), name)
 	if err != nil {
 		http.NotFound(w, r)
 		return

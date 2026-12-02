@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +32,10 @@ type fakeObj struct {
 	value    *float64
 	// noAttrs: GetAttributes fails.
 	noAttrs bool
+	// fails is what a method (or property, by its name) answers instead,
+	// and badName has Name be no string.
+	fails   map[string]error
+	badName bool
 }
 
 // fakeA11yBus answers the AT-SPI read methods for a tree of fakeObjs, and
@@ -47,6 +54,8 @@ type fakeA11yBus struct {
 	calls     int
 	// onCall, if set, sees each call's context.
 	onCall func(ctx context.Context)
+	// onObject, if set, sees each object read, with the lock held.
+	onObject func(path, method string)
 	// hits counts hit tests; failHit, if set, fails the one with that
 	// number (1 for the first).
 	hits, failHit int
@@ -70,6 +79,33 @@ func (f *fakeA11yBus) add(path string, o *fakeObj) *fakeObj {
 		p.kids = append(p.kids, path)
 	}
 	return o
+}
+
+// busError is an error as the bus answers it.
+func busError(name string) error {
+	return dbus.Error{Name: "org.freedesktop.DBus.Error." + name, Body: []any{"page words"}}
+}
+
+// drop takes an element, and what is in it, out of the tree, as Chromium
+// does when a page removes it, with f.mu held: the object is unknown then,
+// or, while something still holds it (the bridge holds for a while what
+// it names), it is defunct and has nothing left.
+func (f *fakeA11yBus) drop(id string, held bool) {
+	o := f.objs[id]
+	if o == nil {
+		return
+	}
+	for _, k := range o.kids {
+		f.drop(k, held)
+	}
+	if p := f.objs[o.parent]; p != nil {
+		p.kids = slices.DeleteFunc(slices.Clone(p.kids), func(k string) bool { return k == id })
+	}
+	if held {
+		*o = fakeObj{states: 1 << stateDefunct}
+	} else {
+		delete(f.objs, id)
+	}
 }
 
 func (f *fakeA11yBus) close() {}
@@ -104,12 +140,24 @@ func (f *fakeA11yBus) call(ctx context.Context, dest string, path dbus.ObjectPat
 	}
 	o, ok := f.objs[string(path)]
 	if !ok {
-		return nil, errors.New("unknown object")
+		return nil, busError("UnknownObject")
+	}
+	if f.onObject != nil {
+		f.onObject(string(path), method)
+	}
+	what := method
+	if method == ifProperties+".Get" {
+		what, _ = args[1].(string)
+	}
+	if err := o.fails[what]; err != nil {
+		return nil, err
 	}
 	switch method {
 	case ifProperties + ".Get":
 		iface, prop := args[0].(string), args[1].(string)
 		switch {
+		case iface == ifAccessible && prop == "Name" && o.badName:
+			return []any{dbus.MakeVariant(int32(1))}, nil
 		case iface == ifAccessible && prop == "Name":
 			return []any{dbus.MakeVariant(o.name)}, nil
 		case iface == ifAccessible && prop == "Parent":
@@ -786,5 +834,513 @@ func TestTreeNodeRefusesWhenTheHitTestFails(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tree/node?app=:1.0&doc="+p+"30&id="+p+"35", nil))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("the hit test timed out: %d %s, want an error", rec.Code, rec.Body)
+	}
+}
+
+// Asked to verify it, a read says it was whole only if it was: every
+// element read, and the same document still showing at the end. One that
+// a navigation or a page's own changes cut into, which leaves elements
+// out without saying so, isn't whole, though nothing else of its answer
+// says so. Unasked, the answer is what it always was, and costs no more.
+func TestTreeSaysWhetherItsReadWasWhole(t *testing.T) {
+	plain := browserBus(t)
+	loaded, _ := getTree(t, newTestReader(plain), "")
+	if loaded.Whole {
+		t.Error("whole, unasked")
+	}
+	for name, c := range map[string]struct {
+		// during runs as the page's last element is first read.
+		during func(f *fakeA11yBus)
+		query  string
+		want   bool
+	}{
+		"nothing happens": {nil, "?verify=1", true},
+		"the document goes": {func(f *fakeA11yBus) {
+			f.objs[p+"30"].states |= 1 << stateDefunct
+		}, "?verify=1", false},
+		"another takes its place": {func(f *fakeA11yBus) {
+			f.objs[p+"30"].states = 1 << stateVisible
+			f.objs[p+"22"].states = show()
+			f.objs[p+"21"].states = show()
+		}, "?verify=1", false},
+		"a bigger one comes in front, the old one still showing": {func(f *fakeA11yBus) {
+			f.objs[p+"99"] = &fakeObj{role: roleDocumentWeb, states: show(), ext: extents{0, 0, 2000, 2000}, parent: p + "20"}
+			f.objs[p+"20"].kids = append(f.objs[p+"20"].kids, p+"99")
+		}, "?verify=1", false},
+		"an element goes as it is read": {func(f *fakeA11yBus) { delete(f.objs, p+"36") }, "?verify=1", true},
+		// As a navigation does, though what is in it goes one by one here.
+		"the document goes, with all that is in it": {func(f *fakeA11yBus) {
+			f.drop(p+"30", true)
+		}, "?verify=1", false},
+		"another takes its place, all that was in it gone": {func(f *fakeA11yBus) {
+			f.drop(p+"30", false)
+			f.objs[p+"22"].states = show()
+			f.objs[p+"21"].states = show()
+		}, "?verify=1", false},
+		"cut by its limits": {nil, "?verify=1&nodes=3", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := browserBus(t)
+			done := false
+			f.onObject = func(path, _ string) {
+				if path == p+"36" && !done {
+					done = true
+					if c.during != nil {
+						c.during(f)
+					}
+				}
+			}
+			out, code := getTree(t, newTestReader(f), c.query)
+			if code != http.StatusOK || out.Whole != c.want {
+				t.Fatalf("%d, whole %v, want %v (cut %q, %d nodes)", code, out.Whole, c.want, out.Cut, len(out.Nodes))
+			}
+			if out.Doc.ID != loaded.Doc.ID {
+				t.Errorf("it read %s", out.Doc.ID)
+			}
+		})
+	}
+	f := browserBus(t)
+	f.objs[p+"31"].kids = append(f.objs[p+"31"].kids, string(nullPath))
+	if out, code := getTree(t, newTestReader(f), "?verify=1"); code != http.StatusOK || !out.Whole {
+		t.Errorf("with a child that isn't there: %d, whole %v", code, out.Whole)
+	}
+	verified := browserBus(t)
+	if out, _ := getTree(t, newTestReader(verified), "?verify=1"); !out.Whole {
+		t.Error("a verified read isn't whole")
+	}
+	if plain.calls >= verified.calls {
+		t.Errorf("an unverified read made %d calls, a verified one %d", plain.calls, verified.calls)
+	}
+}
+
+// What makes a read not whole, and what doesn't. What goes as it is read
+// doesn't, however the bus says so: it is defunct, unknown, or a child that
+// isn't there (the null object), listed or asked for by its index. Nor do
+// children that come or change places. What can't be read for any other
+// reason does, as it may still be there.
+func TestWhatLeavesAReadWhole(t *testing.T) {
+	const n = 2 * fewKids
+	comes := func(f *fakeA11yBus, at int) {
+		o := f.objs[p+"50"]
+		f.objs[p+"2000"] = &fakeObj{role: 32, name: "another", states: show(), parent: p + "50"}
+		o.kids = slices.Insert(slices.Clone(o.kids), at, p+"2000")
+	}
+	last := func(f *fakeA11yBus) string { return f.objs[p+"50"].kids[n-1] }
+	type change struct {
+		// do changes the page once half of its long list is asked for.
+		do    func(f *fakeA11yBus)
+		whole bool
+	}
+	changes := map[string]change{
+		"nothing happens":   {func(*fakeA11yBus) {}, true},
+		"one comes first":   {func(f *fakeA11yBus) { comes(f, 0) }, true},
+		"one comes last":    {func(f *fakeA11yBus) { comes(f, n) }, true},
+		"one comes between": {func(f *fakeA11yBus) { comes(f, n-1) }, true},
+		"two change places": {func(f *fakeA11yBus) {
+			k := f.objs[p+"50"].kids
+			k[0], k[n-1] = k[n-1], k[0]
+		}, true},
+		"one isn't there":     {func(f *fakeA11yBus) { f.objs[p+"50"].kids[n-1] = string(nullPath) }, true},
+		"one is defunct":      {func(f *fakeA11yBus) { f.objs[last(f)].states |= 1 << stateDefunct }, true},
+		"one isn't known":     {func(f *fakeA11yBus) { delete(f.objs, last(f)) }, true},
+		"its name isn't text": {func(f *fakeA11yBus) { f.objs[last(f)].badName = true }, false},
+		"the next aren't there, for another reason": {func(f *fakeA11yBus) {
+			f.objs[p+"50"].fails = map[string]error{ifAccessible + ".GetChildAtIndex": busError("NoReply")}
+		}, false},
+	}
+	for _, held := range []bool{false, true} {
+		changes[fmt.Sprintf("the last goes, held %v", held)] = change{func(f *fakeA11yBus) { f.drop(last(f), held) }, true}
+		changes[fmt.Sprintf("ten go, held %v", held)] = change{func(f *fakeA11yBus) {
+			for range 10 {
+				f.drop(f.objs[p+"50"].kids[len(f.objs[p+"50"].kids)-10], held)
+			}
+		}, true}
+		changes[fmt.Sprintf("the list itself goes, held %v", held)] = change{func(f *fakeA11yBus) { f.drop(p+"50", held) }, true}
+		// As in a log that keeps its last lines.
+		changes[fmt.Sprintf("the first goes, another comes last, held %v", held)] = change{func(f *fakeA11yBus) {
+			comes(f, n)
+			f.drop(f.objs[p+"50"].kids[0], held)
+		}, true}
+	}
+	// Only the first says that it is gone. The rest are from the bus
+	// itself, the bridge, and this end of the connection.
+	errs := map[string]error{"unknown object": busError("UnknownObject")}
+	for _, name := range []string{"Failed", "NoReply", "Timeout", "TimedOut", "Disconnected", "NoMemory", "LimitsExceeded", "AccessDenied",
+		"ServiceUnknown", "NameHasNoOwner", "InvalidArgs", "UnknownMethod", "UnknownInterface", "UnknownProperty", "NoSuchObject"} {
+		errs[name] = busError(name)
+	}
+	errs["another's unknown object"] = dbus.Error{Name: "org.a11y.atspi.Error.UnknownObject"}
+	errs["its name alone in an error's words"] = errors.New("org.freedesktop.DBus.Error.UnknownObject")
+	errs["closed"] = dbus.ErrClosed
+	errs["no more to read"] = io.EOF
+	for name, err := range errs {
+		for _, method := range []string{ifAccessible + ".GetRole", ifAccessible + ".GetState", "Name", "ChildCount"} {
+			changes[name+" from "+method] = change{func(f *fakeA11yBus) {
+				f.objs[last(f)].fails = map[string]error{method: err}
+			}, name == "unknown object"}
+		}
+		changes[name+" from GetChildren"] = change{func(f *fakeA11yBus) {
+			f.add(p+"3000", &fakeObj{role: 32, states: show(), parent: last(f)})
+			f.objs[last(f)].fails = map[string]error{ifAccessible + ".GetChildren": err}
+		}, name == "unknown object"}
+	}
+	for name, c := range changes {
+		f := browserBus(t)
+		f.add(p+"50", &fakeObj{role: 31, states: show(), parent: p + "30"})
+		for i := range n {
+			f.add(fmt.Sprintf("%s%d", p, 1000+i), &fakeObj{role: 32, name: fmt.Sprint("line ", i), states: show(), parent: p + "50"})
+		}
+		asked := 0
+		f.onObject = func(_, method string) {
+			if method == ifAccessible+".GetChildAtIndex" {
+				if asked++; asked == n/2 {
+					c.do(f)
+				}
+			}
+		}
+		out, code := getTree(t, newTestReader(f), "?verify=1")
+		if code != http.StatusOK || out.Whole != c.whole || asked < n/2 {
+			t.Errorf("%s: %d, whole %v, want %v (%d nodes, %d asked for by index)", name, code, out.Whole, c.whole, len(out.Nodes), asked)
+		}
+	}
+}
+
+// To tell what has gone, a verified read makes no calls that a read of a
+// page with nothing gone doesn't: it asks for each child by its index
+// once, and for its parent's properties as often.
+func TestAVerifiedReadAsksNothingMoreOfWhatHasGone(t *testing.T) {
+	const n = 2 * fewKids
+	calls := func(goes bool) (byIndex, props int) {
+		f := browserBus(t)
+		f.add(p+"50", &fakeObj{role: 31, states: show(), parent: p + "30"})
+		for i := range n {
+			f.add(fmt.Sprintf("%s%d", p, 1000+i), &fakeObj{role: 32, states: show(), parent: p + "50"})
+		}
+		f.onObject = func(path, method string) {
+			switch {
+			case path == p+"50" && method == ifProperties+".Get":
+				props++
+			case method == ifAccessible+".GetChildAtIndex":
+				if byIndex++; byIndex == 1 && goes {
+					f.drop(f.objs[p+"50"].kids[n-1], false)
+				}
+			}
+		}
+		if out, _ := getTree(t, newTestReader(f), "?verify=1"); !out.Whole {
+			t.Errorf("goes %v: not whole", goes)
+		}
+		return byIndex, props
+	}
+	byIndex, props := calls(true)
+	if i, p := calls(false); byIndex != i || props != p || i != n {
+		t.Errorf("%d by index and %d properties, want %d and %d", byIndex, props, i, p)
+	}
+}
+
+// A small parent's children are listed at once, though read one by one
+// later, so none that stays is passed over, whatever goes, comes or
+// changes places among them once they are listed.
+func TestASmallParentsChildrenAreListedAtOnce(t *testing.T) {
+	const n = fewKids - 1
+	child := func(i int) string { return fmt.Sprintf("%s%d", p, 1000+i) }
+	comes := func(f *fakeA11yBus, o *fakeObj) {
+		f.objs[p+"2000"] = &fakeObj{role: 32, states: show(), parent: p + "50"}
+		o.kids = slices.Insert(slices.Clone(o.kids), 0, p+"2000")
+	}
+	for name, change := range map[string]func(f *fakeA11yBus, o *fakeObj){
+		"nothing happens":            func(*fakeA11yBus, *fakeObj) {},
+		"one goes":                   func(f *fakeA11yBus, _ *fakeObj) { f.drop(child(n-1), false) },
+		"one goes, held":             func(f *fakeA11yBus, _ *fakeObj) { f.drop(child(n-1), true) },
+		"one is swapped for another": func(f *fakeA11yBus, o *fakeObj) { f.drop(child(n-1), false); comes(f, o) },
+		"one comes first":            comes,
+		"two change places":          func(_ *fakeA11yBus, o *fakeObj) { o.kids[0], o.kids[n-1] = o.kids[n-1], o.kids[0] },
+	} {
+		f := browserBus(t)
+		list := f.add(p+"50", &fakeObj{role: 31, states: show(), parent: p + "30"})
+		for i := range n {
+			f.add(child(i), &fakeObj{role: 32, states: show(), parent: p + "50"})
+		}
+		changed, byIndex := false, 0
+		f.onObject = func(path, method string) {
+			if strings.HasPrefix(path, p+"10") && len(path) == len(child(0)) && !changed {
+				changed = true // the first of them is read: they are listed
+				change(f, list)
+			}
+			if method == ifAccessible+".GetChildAtIndex" {
+				byIndex++
+			}
+		}
+		out, code := getTree(t, newTestReader(f), "?verify=1")
+		if code != http.StatusOK || !changed || !out.Whole || byIndex != 0 {
+			t.Errorf("%s: %d, changed %v, whole %v, %d asked for by index", name, code, changed, out.Whole, byIndex)
+		}
+		read := map[string]bool{}
+		for _, nd := range out.Nodes {
+			read[nd.ID] = true
+		}
+		for i := range n - 1 { // the last may have gone
+			if !read[child(i)] {
+				t.Errorf("%s: %s was there throughout, and wasn't read", name, child(i))
+			}
+		}
+	}
+}
+
+// mixedBus is a page of small parents and two read by index, each kind on
+// screen and off, with children of their own.
+func mixedBus(t *testing.T) *fakeA11yBus {
+	f := browserBus(t)
+	for i, states := range []uint64{1 << stateVisible, show(), show(), 1 << stateVisible} {
+		parent := fmt.Sprintf("%s%d", p, 50+i)
+		f.add(parent, &fakeObj{role: 31, states: states, parent: p + "30"})
+		kids := 5
+		if i >= 2 {
+			kids = fewKids + 3
+		}
+		for k := range kids {
+			li := fmt.Sprintf("%s%d", parent, 100+k)
+			f.add(li, &fakeObj{role: 32, states: states, parent: parent})
+			f.add(li+"1", &fakeObj{role: roleStatic, states: states, parent: li})
+		}
+	}
+	return f
+}
+
+// A read that leaves any child unread at a limit isn't whole, wherever it
+// stops: with parents' children begun, waiting or not begun. One that ends
+// exactly at the limit with none left is.
+func TestAReadStoppedByALimitIsNeverWhole(t *testing.T) {
+	all, _ := getTree(t, newTestReader(mixedBus(t)), "?verify=1")
+	if !all.Whole || all.Cut != "" {
+		t.Fatalf("with no limit: whole %v, cut %q", all.Whole, all.Cut)
+	}
+	deepest := 0
+	for _, n := range all.Nodes {
+		deepest = max(deepest, n.Depth)
+	}
+	for key, most := range map[string]int{"nodes": len(all.Nodes), "depth": deepest} {
+		for limit := 1; limit <= most+1; limit++ {
+			out, code := getTree(t, newTestReader(mixedBus(t)), fmt.Sprintf("?verify=1&%s=%d", key, limit))
+			cut, whole := key, false
+			if limit >= most {
+				cut, whole = "", true
+			}
+			if code != http.StatusOK || out.Whole != whole || out.Cut != cut || (key == "nodes" && len(out.Nodes) != min(limit, most)) {
+				t.Errorf("%s=%d of %d: %d, whole %v, cut %q, %d nodes", key, limit, most, code, out.Whole, out.Cut, len(out.Nodes))
+			}
+		}
+	}
+}
+
+// stoppedWalk reads p30 of f with a verified walk whose time runs out as
+// the bus is asked for the call numbered at (0: never).
+func stoppedWalk(f *fakeA11yBus, at int) (*treeReader, *walk) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	f.onObject = func(string, string) {
+		if calls++; calls == at {
+			cancel()
+		}
+	}
+	r := newTestReader(f)
+	r.conn = f
+	wk := &walk{r: r, ctx: ctx, app: f.app, limits: defaultLimits, verify: true}
+	wk.read(p + "30")
+	f.onObject = nil
+	return r, wk
+}
+
+// However far a read got as its time ran out, it isn't whole if it left
+// anything unread: not only an element begun, but a parent's children
+// waiting or not begun, when all that had begun were read. The checks at
+// its end are given time here, so only what the walk left can tell.
+func TestAReadOutOfTimeIsNeverWhole(t *testing.T) {
+	_, whole := stoppedWalk(mixedBus(t), 0)
+	total, onlyWaiting, queued := len(whole.nodes), 0, map[string]int{}
+	for at := 1; ; at += 5 {
+		f := mixedBus(t)
+		r, wk := stoppedWalk(f, at)
+		read := true
+		for _, n := range wk.nodes {
+			read = read && n.read
+		}
+		if read && len(wk.nodes) == total {
+			break // too late to leave anything
+		}
+		if read {
+			onlyWaiting++
+		}
+		for what, jobs := range map[string][]job{"on screen": wk.inView, "off screen": wk.later} {
+			for _, j := range jobs {
+				queued[fmt.Sprintf("%s, by index %v, begun %v", what, j.byIndex, j.next > 0)]++
+			}
+		}
+		if wk.cut != "" || r.wholeRead(context.Background(), wk, f.app, p+"30") {
+			t.Fatalf("stopped at call %d with %d of %d elements: cut %q, and whole", at, len(wk.nodes), total, wk.cut)
+		}
+	}
+	t.Logf("%d reads left only what hadn't begun; left waiting: %v", onlyWaiting, queued)
+	if onlyWaiting == 0 {
+		t.Error("no read left only what hadn't begun: this shows nothing")
+	}
+	for _, what := range []string{"on screen, by index true, begun true", "off screen, by index false, begun false", "off screen, by index true, begun false"} {
+		if queued[what] == 0 {
+			t.Errorf("no read left children waiting %s: %v", what, queued)
+		}
+	}
+}
+
+// A verified read that is cancelled ends at once, though all its workers
+// but one wait for that one: an early child on screen that doesn't answer,
+// which its parent's next children wait for, and all that is off screen.
+// The cancel itself wakes them: they end even while that one's call goes on.
+func TestACancelledVerifiedReadEndsAtOnce(t *testing.T) {
+	within := func(what string, done <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: it goes on", what)
+		}
+	}
+	workers := func() int {
+		buf := make([]byte, 1<<20)
+		return strings.Count(string(buf[:runtime.Stack(buf, true)]), ".(*walk).worker(")
+	}
+	for _, c := range []struct {
+		stuck         string // in the lists by index, on screen and off
+		ignoresCancel bool   // its call goes on after the cancel, until it is let go
+	}{{p + "52100", false}, {p + "53100", false}, {p + "52100", true}, {p + "53100", true}} {
+		stuck := c.stuck
+		letGo := make(chan struct{})
+		f := mixedBus(t)
+		f.delayFor = func(path dbus.ObjectPath, _ string) time.Duration {
+			switch {
+			case string(path) != stuck:
+				return 0
+			case c.ignoresCancel:
+				<-letGo
+				return 0
+			}
+			return time.Hour
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := newTestReader(f)
+		r.conn = f
+		wk := &walk{r: r, ctx: ctx, app: f.app, limits: defaultLimits, verify: true}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wk.read(p + "30")
+		}()
+		asked := func() int {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.calls
+		}
+		// Only the one that is stuck is busy, and nothing more is asked.
+		left := 0
+		for last, same, deadline := 0, 0, time.Now().Add(10*time.Second); same < 5; time.Sleep(20 * time.Millisecond) {
+			n, busy := asked(), 0
+			if n > 0 { // it has begun
+				wk.mu.Lock()
+				busy, left = wk.busy, len(wk.inView)+len(wk.later)
+				wk.mu.Unlock()
+			}
+			if same++; busy != 1 || n != last {
+				last, same = n, 0
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the others never waited: %d busy", stuck, busy)
+			}
+		}
+		if stuck == p+"52100" && left == 0 {
+			t.Fatalf("%s: nothing waits for it", stuck)
+		}
+		before := asked()
+		cancel()
+		if c.ignoresCancel {
+			for deadline := time.Now().Add(5 * time.Second); workers() != 1; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Errorf("%s: %d workers left, want the one that is stuck", stuck, workers())
+					break
+				}
+			}
+		}
+		close(letGo)
+		within(stuck, done)
+		if n := asked() - before; n > inFlight {
+			t.Errorf("%s: %d more calls once it was cancelled", stuck, n)
+		}
+		if r.wholeRead(context.Background(), wk, f.app, p+"30") {
+			t.Errorf("%s: whole", stuck)
+		}
+	}
+}
+
+// A verified read reads an ordinary long paragraph whole, up to a limit for
+// each name and one for all the long ones together, and says which are
+// cut. It reads how each element, but no text, is displayed. Any other
+// read does neither.
+func TestAVerifiedReadSendsWholeTextAndHowItIsDisplayed(t *testing.T) {
+	f := browserBus(t)
+	long := func(n int) string { return strings.Repeat("a", n-1) + "z" }
+	text := func(id string, n int) {
+		f.add(p+id, &fakeObj{role: roleStatic, name: long(n), states: show(), parent: p + "60", attrs: map[string]string{"display": "never read"}})
+	}
+	f.add(p+"60", &fakeObj{role: 73, states: show(), parent: p + "30", attrs: map[string]string{"display": "block", "tag": "p"}})
+	text("61", 5000)
+	text("62", defaultLimits.Name)
+	text("63", defaultLimits.Name+1)
+	f.add(p+"64", &fakeObj{role: roleStatic, states: show(), parent: p + "60", attrs: map[string]string{"display": "inline"}}) // an em
+	f.add(p+"65", &fakeObj{role: roleStatic, name: "still", states: show(), parent: p + "64"})
+	f.add(p+"66", &fakeObj{role: 85, states: show(), parent: p + "60", noAttrs: true})
+	read := func(r *treeReader, query string) map[string]treeNode {
+		t.Helper()
+		out, code := getTree(t, r, query)
+		if code != http.StatusOK || out.Whole != (query != "") {
+			t.Fatalf("%q: %d, whole %v", query, code, out.Whole)
+		}
+		byID := map[string]treeNode{}
+		for _, n := range out.Nodes {
+			byID[strings.TrimPrefix(n.ID, p)] = n
+		}
+		return byID
+	}
+	got := read(newTestReader(f), "?verify=1")
+	for id, want := range map[string]struct {
+		size    int
+		cut     bool
+		display string
+	}{
+		"60": {0, false, "block"}, "61": {5000, false, ""}, "62": {defaultLimits.Name, false, ""}, "63": {defaultLimits.Name, true, ""},
+		"64": {0, false, "inline"}, "65": {5, false, ""}, "66": {0, false, ""}, "33": {5, false, "inline-block"},
+	} {
+		if n := got[id]; len(n.Name) != want.size || n.NameCut != want.cut || n.Display != want.display {
+			t.Errorf("%s: %d bytes, cut %v, display %q; want %+v", id, len(n.Name), n.NameCut, n.Display, want)
+		}
+	}
+	for id, n := range read(newTestReader(f), "") {
+		if len(n.Name) > defaultLimits.String || n.NameCut || n.Display != "" {
+			t.Errorf("unasked, %s: %d bytes, cut %v, display %q", id, len(n.Name), n.NameCut, n.Display)
+		}
+	}
+	// All the long names together: those past the limit are cut to what
+	// any other read sends.
+	r := newTestReader(f)
+	r.limits.LongNames = 5000
+	cut, whole := 0, 0
+	for _, id := range []string{"61", "62", "63"} {
+		switch n := read(r, "?verify=1")[id]; {
+		case n.NameCut && len(n.Name) == defaultLimits.String:
+			cut++
+		case !n.NameCut && len(n.Name) == 5000:
+			whole++
+		}
+	}
+	if cut < 2 || cut+whole != 3 {
+		t.Errorf("past the limit for all: %d cut, %d whole", cut, whole)
 	}
 }

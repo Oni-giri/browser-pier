@@ -52,6 +52,7 @@ type testPeer struct {
 	opened   chan struct{}
 	closed   chan struct{}
 	stopped  chan struct{}
+	replaced chan struct{}
 	gotTag   func(byte) bool
 	sawMu    sync.Mutex
 	sawBytes map[byte]int
@@ -77,16 +78,22 @@ func connectTestPeer(t *testing.T, answer func(sdp string) (string, error)) *tes
 		opened:   make(chan struct{}),
 		closed:   make(chan struct{}),
 		stopped:  make(chan struct{}),
+		replaced: make(chan struct{}),
 		sawBytes: map[byte]int{},
 	}
-	var openOnce, closeOnce, stopOnce sync.Once
+	var openOnce, closeOnce, stopOnce, replaceOnce sync.Once
 	dc.OnOpen(func() { openOnce.Do(func() { close(tp.opened) }) })
 	dc.OnMessage(func(msg pion.DataChannelMessage) {
 		var m struct {
 			Type string `json:"type"`
 		}
-		if json.Unmarshal(msg.Data, &m) == nil && m.Type == "stopped" {
-			stopOnce.Do(func() { close(tp.stopped) })
+		if json.Unmarshal(msg.Data, &m) == nil {
+			switch m.Type {
+			case "stopped":
+				stopOnce.Do(func() { close(tp.stopped) })
+			case "replaced":
+				replaceOnce.Do(func() { close(tp.replaced) })
+			}
 		}
 	})
 	pc.OnConnectionStateChange(func(s pion.PeerConnectionState) {
@@ -353,5 +360,47 @@ func TestOfferReturnsConflictWhenSessionEndsDuringConnect(t *testing.T) {
 	}
 	if s, _ := r.m.Live("google"); s.Viewers != 0 {
 		t.Fatalf("failed offer leaked watcher: %+v", s)
+	}
+}
+
+func TestViewerReplaceSendsReplacedAndCloses(t *testing.T) {
+	fb := newFakeBrowser(t)
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, socketStream(func(string) string { return fb.sock }), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relay.Close() }()
+
+	var srvViewer *Viewer
+	tp := connectTestPeer(t, func(sdp string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		v, ans, err := relay.Connect(ctx, "s1", sdp, Input{})
+		srvViewer = v
+		return ans, err
+	})
+	select {
+	case <-tp.opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("data channel never opened")
+	}
+
+	srvViewer.Replace()
+	srvViewer.Replace() // idempotent
+
+	select {
+	case <-tp.replaced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("viewer never received replaced message")
+	}
+	select {
+	case <-tp.stopped:
+		t.Fatal("Replace unexpectedly sent stopped message")
+	default:
+	}
+	select {
+	case <-srvViewer.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Replace did not close viewer")
 	}
 }

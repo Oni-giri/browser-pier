@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,9 +36,7 @@ func (a *API) visualSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(string(body)) != "" {
-		dec := json.NewDecoder(strings.NewReader(string(body)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&in); err != nil {
+		if err := decodeOne(bytes.NewReader(body), &in); err != nil {
 			writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
 			return
 		}
@@ -58,8 +57,10 @@ func (a *API) treeError(w http.ResponseWriter, r *http.Request, s sessions.Sessi
 		return true
 	case errors.As(err, &te):
 		writeError(w, te.Status, te.Msg)
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		// the client went away
+	case r.Context().Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Answer all the same: MCP calls this in-process, where no
+		// status leaves 200.
+		writeError(w, http.StatusConflict, "the caller went away")
 	default:
 		a.pageInternal(w, s, "reading the element tree", err)
 	}

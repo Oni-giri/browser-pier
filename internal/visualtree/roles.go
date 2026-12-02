@@ -8,6 +8,7 @@ const (
 	roleAlert            = 2
 	roleCheckBox         = 7
 	roleCheckMenuItem    = 8
+	roleColumnHeader     = 10
 	roleComboBox         = 11
 	roleDialog           = 16
 	roleImage            = 27
@@ -30,6 +31,7 @@ const (
 	roleSpinButton       = 52
 	roleTableCell        = 56
 	roleText             = 61
+	roleRowHeader        = 47
 	roleToggleButton     = 62
 	roleTree             = 65
 	roleParagraph        = 73

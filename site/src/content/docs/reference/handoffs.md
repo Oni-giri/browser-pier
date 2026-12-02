@@ -58,6 +58,7 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/handoff" \
 | 409 | `no handoff PIN is set: ask the person to set one in Settings, or use require=signin` | Ask the person to set a PIN, or use `"require": "signin"`. |
 | 409 | `a handoff is already open for this browser: …` | Wait on the open one, or withdraw it. The message gives its ID. |
 | 409 | `the session isn't running` | Start the session again. |
+| 409 | `a person has this browser; wait until they hand it back` | A person already holds control; wait for them to hand back. |
 | 400 | `reason: want sensitive_input, captcha, file_upload, review or manual_step` | Use one of these. |
 | 400 | `require: want link, pin or signin` | Use one of these, or leave `require` out. |
 | 400 | `until_url: …` | The rest of the message says what's wrong with the pattern. |

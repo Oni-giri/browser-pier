@@ -63,6 +63,10 @@ type Session struct {
 	Mode        profiles.Mode
 	State       State
 	ContainerID string
+	// Width and Height are the screen its browser was started with, which
+	// a change to the profile's since doesn't change. 0 if it isn't known:
+	// the session is from before it was kept.
+	Width, Height int
 	// LastLog is the container's last log line, kept when it stops or fails.
 	LastLog string
 	// Error says why the session failed, when it did.
@@ -90,6 +94,10 @@ type Session struct {
 	// InUseBy names the agents connected to the browser right now, by
 	// token name. Only live sessions have any; it isn't stored.
 	InUseBy []string
+	// HeldByWatch names the tokens whose keep_alive watches keep the
+	// browser from idling (PROJ-214), while no agent is connected and no
+	// person has it. Not stored.
+	HeldByWatch []string
 	// HumanControl is set while a person drives the browser from the live
 	// view; agents can only watch meanwhile. Not stored.
 	HumanControl bool
@@ -107,14 +115,14 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-const sessionColumns = `id, profile, state, mode, container_id, last_log, error, created_at, updated_at, block_ads`
+const sessionColumns = `id, profile, state, mode, container_id, last_log, error, created_at, updated_at, block_ads, screen_width, screen_height`
 
 // selectColumns are sessionColumns and what is stored on its own.
 const selectColumns = sessionColumns + `, had_fills, takeover_gen, help_epoch`
 
 func insertSession(ctx context.Context, db *sql.DB, s Session) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO sessions (`+sessionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		s.ID, s.Profile, s.State, s.Mode, s.ContainerID, s.LastLog, s.Error, s.CreatedAt.UnixMilli(), s.UpdatedAt.UnixMilli(), s.BlockAds)
+	_, err := db.ExecContext(ctx, `INSERT INTO sessions (`+sessionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.ID, s.Profile, s.State, s.Mode, s.ContainerID, s.LastLog, s.Error, s.CreatedAt.UnixMilli(), s.UpdatedAt.UnixMilli(), s.BlockAds, s.Width, s.Height)
 	return err
 }
 
@@ -174,7 +182,7 @@ func liveSessions(ctx context.Context, db *sql.DB) ([]Session, error) {
 func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	var s Session
 	var created, updated int64
-	err := row.Scan(&s.ID, &s.Profile, &s.State, &s.Mode, &s.ContainerID, &s.LastLog, &s.Error, &created, &updated, &s.BlockAds, &s.HadFills, &s.takeoverGen, &s.helpEpoch)
+	err := row.Scan(&s.ID, &s.Profile, &s.State, &s.Mode, &s.ContainerID, &s.LastLog, &s.Error, &created, &updated, &s.BlockAds, &s.Width, &s.Height, &s.HadFills, &s.takeoverGen, &s.helpEpoch)
 	s.CreatedAt, s.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
 	return s, err
 }

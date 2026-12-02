@@ -39,6 +39,7 @@ import (
 type fixture struct {
 	t     *testing.T
 	m     *sessions.Manager
+	rt    *sessionstest.FakeRuntime
 	svc   *Service
 	admin *auth.Admin
 	srv   *httptest.Server
@@ -183,7 +184,7 @@ func newFixture(t *testing.T, policy profiles.HandoffPolicy, opts auth.WebOption
 	srv := httptest.NewServer(new(http.CrossOriginProtection).Handler(hmux))
 	t.Cleanup(srv.Close)
 	t.Cleanup(svc.Close)
-	return &fixture{t: t, m: m, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs, streamTag: streamTag}
+	return &fixture{t: t, m: m, rt: rt, svc: svc, admin: admin, srv: srv, cdp: b, tabs: tabs, emptied: emptied, onLift: onLift, choosers: choosers, files: fs, streamTag: streamTag}
 }
 
 func (f *fixture) running() sessions.Session {
@@ -613,6 +614,84 @@ func TestSweepCancelsAHandoffWhoseBrowserStopped(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the long-poll didn't wake when the browser stopped")
+	}
+}
+
+// A browser that crashes while a handoff's opening waits for a probe
+// (PROJ-214) opens none: the session's final state is set, though it is
+// kept until the probe lets go. Letting go wakes both, in no set order,
+// so this runs several times: only an opening that goes first finds the
+// session still kept.
+func TestACrashAsAHandoffWaitsForAProbeOpensNone(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	ctx := context.Background()
+	for range 20 {
+		sess := f.running()
+		p, err := f.m.ProbeLease(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened := make(chan error, 1)
+		go func() {
+			_, _, err := f.svc.Create(ctx, sess.ID, "research-bot", SensitiveInput, "", "")
+			opened <- err
+		}()
+		select {
+		case <-p.Ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the opening didn't cancel the probe")
+		}
+		f.rt.Exit(sess.ContainerID, 1)
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			if got, err := f.m.Get(ctx, sess.ID); err == nil && got.State == sessions.Failed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the crash wasn't seen")
+			}
+		}
+		p.Release()
+		select {
+		case err := <-opened:
+			if !errors.Is(err, sessions.ErrNotRunning) {
+				t.Fatalf("opened on a browser that crashed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the opening didn't answer")
+		}
+		var rows int
+		if err := f.svc.db.QueryRow(`SELECT count(*) FROM handoffs`).Scan(&rows); err != nil || rows != 0 {
+			t.Fatalf("%d handoffs stored, %v", rows, err)
+		}
+	}
+}
+
+// A pending handoff whose browser has crashed, as one is if the crash
+// comes just before its row is stored, is never shown as open: the first
+// read of it starts cancelling it.
+func TestAPendingHandoffOfACrashedBrowserIsCancelledAsItIsRead(t *testing.T) {
+	f := newFixture(t, profiles.PolicyPIN, auth.WebOptions{})
+	ctx := context.Background()
+	h, _ := f.open("")
+	sess, err := f.m.Get(ctx, h.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rt.Exit(sess.ContainerID, 1)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, ok := f.m.Live("google"); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the crash wasn't seen")
+		}
+	}
+	var status Status
+	if err := f.svc.db.QueryRow(`SELECT status FROM handoffs WHERE id = ?`, h.ID).Scan(&status); err != nil || status != Pending {
+		t.Fatalf("before it is read: %s, %v", status, err)
+	}
+	if got, err := f.settled(h.ID); err != nil || got.Status != Cancelled {
+		t.Errorf("read after the crash: %s, %v", got.Status, err)
 	}
 }
 
@@ -2088,5 +2167,76 @@ func TestHandoffWebReturns503WhenHolderCheckHitsShutdown(t *testing.T) {
 	muxPIN.ServeHTTP(wPIN, rPIN)
 	if wPIN.Code != http.StatusServiceUnavailable {
 		t.Errorf("POST /h/%s/pin (5th wrong PIN while closing) = %d %s, want 503", pinToken, wPIN.Code, wPIN.Body)
+	}
+}
+
+// TestOpenRefusedWhileAdminHasControl checks that opening a handoff while an
+// admin directly drives the browser fails with sessions.ErrHumanDriving, writes
+// no handoff row, and leaves the admin's control intact.
+func TestOpenRefusedWhileAdminHasControl(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	s := f.running()
+	if err := f.m.TakeControl(s.ID, sessions.AdminHolder); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.svc.Create(context.Background(), s.ID, "research-bot", Captcha, "solve it", ""); !errors.Is(err, sessions.ErrHumanDriving) {
+		t.Fatalf("Create while admin drives = %v, want sessions.ErrHumanDriving", err)
+	}
+	var count int
+	if err := f.svc.db.QueryRow(`SELECT COUNT(*) FROM handoffs WHERE session_id = ?`, s.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stored handoffs = %d, %v; want 0", count, err)
+	}
+	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.Running || !cur.HumanControl {
+		t.Fatalf("session after refused Create: ok=%v state=%s human=%v", ok, cur.State, cur.HumanControl)
+	}
+	if !f.m.ControlledBy(s.ID, sessions.AdminHolder) {
+		t.Fatal("admin lost direct control")
+	}
+}
+
+// TestCreateRollsBackOpenHelpOnInsertError checks that when INSERT INTO
+// handoffs fails after OpenHelp has transitioned the session to NeedsHelp,
+// Open rolls the session back to Running (both live and in SQLite) so the
+// browser is not stranded in NeedsHelp and a subsequent Create succeeds.
+func TestCreateRollsBackOpenHelpOnInsertError(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	ctx := context.Background()
+	s := f.running()
+
+	if _, err := f.svc.db.Exec(`CREATE TRIGGER fail_handoff_insert BEFORE INSERT ON handoffs BEGIN SELECT RAISE(ABORT, 'insert failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.svc.Create(ctx, s.ID, "research-bot", Captcha, "solve it", ""); err == nil {
+		t.Fatal("Create succeeded despite failing INSERT trigger")
+	}
+
+	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.Running {
+		t.Fatalf("live session after failed insert: ok=%v state=%s, want Running", ok, cur.State)
+	}
+	var dbState string
+	if err := f.svc.db.QueryRow(`SELECT state FROM sessions WHERE id = ?`, s.ID).Scan(&dbState); err != nil || dbState != string(sessions.Running) {
+		t.Fatalf("persisted session state = %q, %v; want %q", dbState, err, sessions.Running)
+	}
+	var count int
+	if err := f.svc.db.QueryRow(`SELECT COUNT(*) FROM handoffs WHERE session_id = ?`, s.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stored handoffs = %d, %v; want 0", count, err)
+	}
+	// Agent can immediately act again (not stuck in NeedsHelp).
+	_, done, err := f.m.AgentInput(ctx, s.ID, "tok")
+	if err != nil {
+		t.Fatalf("AgentInput after rollback = %v", err)
+	}
+	done()
+
+	// Once the DB error clears, a subsequent Create opens cleanly.
+	if _, err := f.svc.db.Exec(`DROP TRIGGER fail_handoff_insert`); err != nil {
+		t.Fatal(err)
+	}
+	h, token, err := f.svc.Create(ctx, s.ID, "research-bot", Captcha, "solve it", "")
+	if err != nil || h.ID == "" || token == "" {
+		t.Fatalf("subsequent Create after rollback = (%+v, token=%v, err=%v)", h, token != "", err)
+	}
+	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.NeedsHelp {
+		t.Fatalf("live session after subsequent Create: ok=%v state=%s, want NeedsHelp", ok, cur.State)
 	}
 }
