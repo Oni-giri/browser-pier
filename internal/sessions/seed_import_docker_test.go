@@ -77,12 +77,13 @@ func TestSeedImportPlaywrightLocalStorageAndNoNetwork(t *testing.T) {
 
 	payload := fmt.Sprintf(`{
 		"cookies": [
-			{"name":"session","value":%q,"domain":%q,"path":"/","expires":%d,"httpOnly":true,"secure":false,"sameSite":"Lax"}
+			{"name":"session","value":%q,"domain":%q,"path":"/","expires":%d,"httpOnly":true,"secure":false,"sameSite":"Lax"},
+			{"name":"__Host-sid","value":"tok-host-only","domain":"app.example.test","path":"/","expires":%d,"httpOnly":true,"secure":true,"sameSite":"Lax"}
 		],
 		"origins": [
 			{"origin":%q,"localStorage":[{"name":"theme","value":"navy"},{"name":"user","value":"pier"}]}
 		]
-	}`, token, host, exp, site.URL)
+	}`, token, host, exp, exp, site.URL)
 
 	parsed, err := seedimport.Parse(strings.NewReader(payload), time.Now())
 	if err != nil {
@@ -112,8 +113,8 @@ func TestSeedImportPlaywrightLocalStorageAndNoNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunImport: %v", err)
 	}
-	if res.CookiesWritten != 1 || res.StorageKeysWritten != 2 {
-		t.Fatalf("ApplyResult = %+v, want 1 cookie and 2 storage keys", res)
+	if res.CookiesWritten != 2 || res.StorageKeysWritten != 2 {
+		t.Fatalf("ApplyResult = %+v, want 2 cookies and 2 storage keys", res)
 	}
 	if site.Requests() != 0 {
 		t.Fatalf("site received %d requests during offline import, want 0", site.Requests())

@@ -86,17 +86,30 @@ func applyVia(ctx context.Context, client *http.Client, baseURL string, cookies 
 		batch := byDom[dom]
 		params := make([]cdpCookieParam, 0, len(batch))
 		for _, ck := range batch {
-			params = append(params, cdpCookieParam{
+			p := cdpCookieParam{
 				Name:         ck.Name,
 				Value:        ck.Value,
-				Domain:       ck.Domain,
 				Path:         ck.Path,
 				Secure:       ck.Secure,
 				HTTPOnly:     ck.HTTPOnly,
 				SameSite:     ck.SameSite,
 				Expires:      ck.Expires,
 				PartitionKey: ck.PartitionKey,
-			})
+			}
+			// Chromium's CanonicalCookie::CreateSanitizedCookie requires an
+			// empty domain attribute plus an https:// URL for __Host- cookies;
+			// sending a non-empty domain causes Storage.setCookies to reject
+			// the batch with -32602.
+			if strings.HasPrefix(ck.Name, "__Host-") {
+				host := ck.Domain
+				if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+					host = "[" + host + "]"
+				}
+				p.URL = "https://" + host + "/"
+			} else {
+				p.Domain = ck.Domain
+			}
+			params = append(params, p)
 		}
 		if err := c.call(ctx, "", "Storage.setCookies", map[string]any{"cookies": params}, nil); err != nil {
 			res.FailedStep = "setting cookies"
@@ -172,7 +185,8 @@ func applyVia(ctx context.Context, client *http.Client, baseURL string, cookies 
 type cdpCookieParam struct {
 	Name         string        `json:"name"`
 	Value        string        `json:"value"`
-	Domain       string        `json:"domain"`
+	URL          string        `json:"url,omitempty"`
+	Domain       string        `json:"domain,omitempty"`
 	Path         string        `json:"path"`
 	Secure       bool          `json:"secure"`
 	HTTPOnly     bool          `json:"httpOnly"`
