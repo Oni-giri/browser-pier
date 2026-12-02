@@ -8,10 +8,15 @@
 "use strict";
 (() => {
   const body = document.body;
+  const hasRemaining = "remaining" in body.dataset;
+  const remainingInit = Number(body.dataset.remaining || 0);
   const expires = Number(body.dataset.expires || 0);
   const timer = document.getElementById("timer");
   const statusURL = body.dataset.ending || body.dataset.status || body.dataset.endingStatus;
   let ending = false;
+  let deadline = hasRemaining
+    ? performance.now() + Math.max(0, remainingInit)
+    : (expires ? performance.now() + Math.max(0, expires - Date.now()) : 0);
 
   // pollEnd asks the status with backoff, and reloads once it is final.
   const pollEnd = (delay) => {
@@ -33,9 +38,10 @@
   const showEnding = () => {
     if (ending) return;
     ending = true;
+    window.__bpHandingBack = true;
+    body.dataset.handingBack = "";
     window.__bpLift?.();
     if (timer) timer.textContent = "Handing back…";
-    body.dataset.handingBack = "";
     body.classList.remove("full-open");
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => { /* gone already */ });
@@ -72,15 +78,15 @@
     showEnding();
     return;
   }
-  if (expires && timer) {
-    if (expires <= Date.now()) {
+  if ((hasRemaining || expires) && timer) {
+    if ((hasRemaining && remainingInit <= 0) || (!hasRemaining && expires <= Date.now())) {
       // Past its time on load: never reload, show the end instead.
       showEnding();
       return;
     }
     const tick = () => {
       if (ending) return;
-      const left = Math.max(0, Math.round((expires - Date.now()) / 1000));
+      const left = Math.max(0, Math.round((deadline - performance.now()) / 1000));
       timer.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left`;
       if (left === 0) showEnding();
     };
@@ -96,7 +102,10 @@
         if (!r.ok) return;
         const s = await r.json();
         if (s.ending) { clearInterval(poll); showEnding(); return; }
-        if (s.handoff && s.handoff !== "pending") location.reload();
+        if (s.handoff && s.handoff !== "pending") { location.reload(); return; }
+        if (typeof s.remaining_ms === "number" && Number.isFinite(s.remaining_ms)) {
+          deadline = performance.now() + Math.max(0, s.remaining_ms);
+        }
       } catch (_) { /* try again */ }
     }, 3000);
   }
