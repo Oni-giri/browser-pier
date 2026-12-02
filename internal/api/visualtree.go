@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,9 +36,7 @@ func (a *API) visualSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(string(body)) != "" {
-		dec := json.NewDecoder(strings.NewReader(string(body)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&in); err != nil {
+		if err := decodeOne(bytes.NewReader(body), &in); err != nil {
 			writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
 			return
 		}
