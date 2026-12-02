@@ -1,10 +1,10 @@
 # BrowserPier — Spec
 
 **Version:** v0.4 · 12 Nov 2026
-**Status:** v1 shipped (0.1.5); v1.1 next (see Jira, label `v1.1`)
+**Status:** v1 shipped (0.1.5); v1.1 next (see GitHub Issues, label `v1.1`)
 **Repo:** https://github.com/Oni-giri/browser-pier
 **Images:** `ghcr.io/oni-giri/browser-pier` (orchestrator) and `ghcr.io/oni-giri/browser-pier-chromium` (browser)
-**Tracking:** Jira epic [PROJ-1](https://geistlogic.atlassian.net/browse/PROJ-1)
+**Tracking:** GitHub Issues on `Oni-giri/browser-pier`
 
 Self-hosted, persistent browsers for AI agents. Agents start a browser when they need one, it keeps its cookies and logins, and it stops afterwards to free RAM. A human steps in only to log in or clear a 2FA prompt or a captcha.
 
@@ -763,7 +763,7 @@ Designs live in the repo: `design/DESIGN.md` (tokens, rules, components, routes)
 
 ### Still open
 
-- **Logo:** navy style (v1.1).
+None for v1.1.
 
 ---
 
@@ -788,7 +788,7 @@ Designs live in the repo: `design/DESIGN.md` (tokens, rules, components, routes)
 - Content endpoints: page to Markdown or readability text, screenshot, PDF (done, PROJ-20: see Page content)
 - Token-efficient API-mode tools: accessibility snapshot with stable refs, find, batch, covered-element check (done, PROJ-21: see API-mode page tools)
 - Seed a profile from your own Chrome: cookie and localStorage JSON export/import, so you don't have to log in again inside BrowserPier (done, #127: see §9 Export and import and `docs/import-cookies.md`)
-- Navy-style logo
+- Navy-style logo (done, #119)
 - A signed webhook when a person is needed: handoffs asked for, expired or cancelled by wrong PINs, and optionally failed browsers, for Slack, Discord or your own endpoint (done, PROJ-157: see deploy/README.md, Notifications)
 
 ### Later: useful, not urgent

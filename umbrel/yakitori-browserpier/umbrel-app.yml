@@ -33,14 +33,13 @@ description: >-
 
   - Plan for 1–2 GB of RAM per browser running at once.
 
-  - This build currently targets x86_64 (amd64) Umbrel systems only.
-
   - Live views use port 7438 (UDP, with TCP as the fallback) directly, over your
   network or Tailscale. Addresses are read when the app starts: if you install
   Tailscale later, restart BrowserPier.
 
-  - Agents connect to /api, /cdp and /mcp, and phones open handoff links under /h,
-  without an Umbrel login. BrowserPier checks their own tokens, PIN and links.
+  - Agents connect to /api, /cdp and /mcp, phones open handoff links under /h,
+  and the docs are at /docs, without an Umbrel login. BrowserPier checks tokens,
+  PIN and links itself.
 releaseNotes: >-
   Optional two-step sign-in with an authenticator app, a webhook that tells
   you when an agent needs a person, an activity log that outlives the
