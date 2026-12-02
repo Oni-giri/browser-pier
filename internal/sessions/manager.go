@@ -125,11 +125,13 @@ type Manager struct {
 	// leave the host unchecked.
 	hostFree func() (int64, error)
 
-	ctx    context.Context // ends with Close
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	goMu   sync.Mutex
-	closed bool // set by Close; guarded by goMu
+	ctx            context.Context // ends with Close
+	cancel         context.CancelFunc
+	watchClosed    chan struct{} // closed by CloseWatches or Close to wake long-polling event waits at shutdown
+	watchCloseOnce sync.Once
+	wg             sync.WaitGroup
+	goMu           sync.Mutex
+	closed         bool // set by Close; guarded by goMu
 
 	mu        sync.Mutex
 	live      map[string]*live          // by profile name
@@ -357,6 +359,7 @@ func NewManager(db *sql.DB, rt Runtime, layout Layout, log *slog.Logger) (*Manag
 		now:          func() time.Time { return time.Now().Truncate(time.Millisecond) },
 		ctx:          ctx,
 		cancel:       cancel,
+		watchClosed:  make(chan struct{}),
 		live:         map[string]*live{},
 		held:         map[string]bool{},
 		importing:    map[string]*importBrowser{},
@@ -387,9 +390,17 @@ func (m *Manager) OnFailed(f func(s Session, how EndReason)) {
 	m.onFailed = append(m.onFailed, f)
 }
 
+// CloseWatches wakes long-polling WatchEvents waits with ErrClosed so HTTP and
+// MCP callers flush their shutdown error while their request context is still
+// open, before Close ends the manager itself (#278, #281).
+func (m *Manager) CloseWatches() {
+	m.watchCloseOnce.Do(func() { close(m.watchClosed) })
+}
+
 // Close stops tracking sessions. Browsers keep running; Reconcile picks them
 // up on the next start, so restarting the orchestrator doesn't log anyone out.
 func (m *Manager) Close() {
+	m.CloseWatches()
 	m.goMu.Lock()
 	m.closed = true
 	m.goMu.Unlock()

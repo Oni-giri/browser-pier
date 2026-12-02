@@ -574,3 +574,137 @@ func TestMCPWaitForHandoffOverHTTPGetsErrorAtShutdown(t *testing.T) {
 		t.Fatal("serve did not finish shutdown")
 	}
 }
+
+// TestMCPWaitForEventOverHTTPGetsErrorAtShutdown (#278, #281): a real MCP
+// client waiting on wait_for_event over POST /mcp receives a tool error saying
+// BrowserPier is shutting down (preserving its cursor), rather than an empty
+// 200 flushed when the HTTP request context cancels before the tool returns.
+func TestMCPWaitForEventOverHTTPGetsErrorAtShutdown(t *testing.T) {
+	d, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	log := slog.New(slog.DiscardHandler)
+	admin, err := auth.NewAdmin(context.Background(), d, "the-admin-password", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := auth.NewTokens(d)
+	_, token, err := tokens.Create(context.Background(), "claude", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := auth.NewWeb(admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
+	dir, err := os.MkdirTemp("", "bp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	mgr, err := sessions.NewManager(d, sessionstest.New(dir), sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+	if _, err := mgr.Profiles().Create(context.Background(), profiles.New("google")); err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := mgr.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffs := handoff.New(d, mgr, log)
+	t.Cleanup(handoffs.Close)
+	agentAPI := api.New(mgr, web, files.New(mgr.Layout().FilesDir, 0, os.Getuid(), os.Getgid()), log, "")
+	agentAPI.SetHandoffs(handoffs)
+	baseHandler := newHandler(web, agentAPI, nil, nil, nil, log)
+	waitEntered := make(chan struct{})
+	var markWait sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/mcp" && r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err == nil {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if bytes.Contains(body, []byte("wait_for_event")) {
+					markWait.Do(func() { close(waitEntered) })
+				}
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- serve(srvCtx, ln, handler, func() {
+			handoffs.Close()
+			mgr.CloseWatches()
+		}, log)
+	}()
+
+	client := sdk.NewClient(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := client.Connect(context.Background(), &sdk.StreamableClientTransport{
+		Endpoint:   "http://" + ln.Addr().String() + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: token}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	type callOut struct {
+		res *sdk.CallToolResult
+		err error
+	}
+	called := make(chan callOut, 1)
+	go func() {
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{
+			Name:      "wait_for_event",
+			Arguments: map[string]any{"session_id": sess.ID, "after": 0, "wait_seconds": 60},
+		})
+		called <- callOut{res, err}
+	}()
+
+	select {
+	case <-waitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait_for_event request never reached /mcp")
+	}
+	stopSrv()
+
+	select {
+	case out := <-called:
+		if out.err != nil {
+			t.Fatalf("CallTool over /mcp failed with transport/protocol error: %v", out.err)
+		}
+		if out.res == nil || !out.res.IsError {
+			t.Fatalf("CallTool result = %+v, want IsError=true", out.res)
+		}
+		var sb strings.Builder
+		for _, c := range out.res.Content {
+			if tc, ok := c.(*sdk.TextContent); ok {
+				sb.WriteString(tc.Text)
+			}
+		}
+		got := sb.String()
+		if !strings.Contains(strings.ToLower(got), "shutting down") || !strings.Contains(got, "after=0") {
+			t.Fatalf("tool error = %q, want 'shutting down' and 'after=0'", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool hung across shutdown")
+	}
+
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not finish shutdown")
+	}
+}

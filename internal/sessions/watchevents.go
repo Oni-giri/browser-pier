@@ -537,6 +537,11 @@ var (
 // session ends, its final state set but its watches not ended yet, is told
 // of the end if that comes within its wait. Otherwise the next is.
 func (m *Manager) WatchEvents(ctx context.Context, sessionID, tokenID, agent string, after uint64, wait time.Duration) (WatchEvents, error) {
+	select {
+	case <-m.watchClosed:
+		return WatchEvents{}, ErrClosed
+	default:
+	}
 	m.mu.Lock()
 	l := m.findLocked(sessionID)
 	if l == nil {
@@ -602,6 +607,8 @@ func (m *Manager) WatchEvents(ctx context.Context, sessionID, tokenID, agent str
 			over = true
 		case <-ctx.Done():
 			return WatchEvents{}, ctx.Err()
+		case <-m.watchClosed:
+			return WatchEvents{}, ErrClosed
 		case <-m.ctx.Done():
 			return WatchEvents{}, ErrClosed
 		}

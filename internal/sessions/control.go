@@ -663,7 +663,9 @@ func (m *Manager) endReleaseLocked(l *live, id string) {
 	// The log says so (PROJ-158).
 	if m.findLocked(id) == l {
 		l.noteLocked(l.lastActivity, KindControl, controlHandedBack)
-		m.tellLocked(l, ControlReturned)
+		if l.sess.State.Live() { // else its final event is next
+			m.tellLocked(l, ControlReturned)
+		}
 		m.regateLocked(l)
 	}
 	close(l.released)

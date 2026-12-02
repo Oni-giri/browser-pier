@@ -277,7 +277,10 @@ func run(log *slog.Logger) error {
 	})
 	handoffWeb := handoff.NewWeb(handoffs, web, live, mgr, log)
 	handoffWeb.SetPicker(people)
-	err = serve(ctx, ln, newHandler(web, agentAPI, live, handoffWeb, app, log), handoffs.Close, log)
+	err = serve(ctx, ln, newHandler(web, agentAPI, live, handoffWeb, app, log), func() {
+		handoffs.Close()
+		mgr.CloseWatches()
+	}, log)
 	if cfg.StopBrowsersOnExit {
 		// After serve: no request can start another browser meanwhile.
 		stopBrowsers(mgr, log)
