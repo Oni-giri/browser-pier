@@ -229,6 +229,51 @@ Blocking happens in the container's SOCKS forwarder, by host name, before anythi
 
 `TestVisualModeLooksLikeAPerson` and `TestPageToolsStayQuiet` pass with blocking on (2026-11-15, `localhost/bp-agweb-chromium:proj119`): every real-API Docker test's browser now blocks, with a small list of real ad domains, and both tests check their session does. The detector reports the same as before. **Decision: nothing to accept.**
 
+### Default list audit (#211)
+
+Audited on **2026-12-01** against the two default lists in `internal/blocklist.DefaultURLs`, parsed with `blocklist.Parse`'s exact rules (hosts lines, plain `||name^` rules and bare names kept; rules with paths, options such as `$third-party`, element hiding and `@@` exceptions skipped):
+
+| List | URL | Snapshot | Lines | Kept (distinct) | Skipped / Invalid / >1 KB |
+|---|---|---|---|---|---|
+| Peter Lowe's ad servers | `https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext` | `2026-12-01 20:12:13 GMT` | 3,588 | 3,573 (3,573) | 0 / 0 / 0 (15 comments) |
+| EasyPrivacy | `https://easylist.to/easylist/easyprivacy.txt` | v`202612012231` (`2026-12-01 22:31 UTC`, commit `abbf026a2fa4`) | 57,692 | 43,568 (43,567) | 13,299 / 36 / 8 (781 comments) |
+| **Combined compiled set** | — | — | 61,280 | **46,428** distinct (712 overlap) | — |
+
+Because `blocklist.Parse` skips `@@` exception rules, a plain `||name^` block rule in EasyPrivacy (or a hosts entry in Peter Lowe) applies unconditionally in BrowserPier even when EasyPrivacy's own `easyprivacy_allowlist.txt` exempts it to fix broken logins or checkouts.
+
+**What matched plain rules in the default lists:**
+
+- **Anti-bot & CAPTCHA:**
+  - `a.hcaptcha.com` (EasyPrivacy `||a.hcaptcha.com^`) — already covered by `hcaptcha.com` on the built-in allowlist.
+  - `client.perimeterx.net` and `fst-ec.perimeterx.net` (EasyPrivacy `||client.perimeterx.net^`, `||fst-ec.perimeterx.net^`) — PerimeterX / HUMAN Security's primary client sensor and edge collector. PerimeterX's `px-cdn.net`, `px-cloud.net`, `pxchk.net` and 143 first-party rules in `easyprivacy_specific_perimeterx.txt` all carry paths and are skipped by `blocklist.Parse`.
+  - `online-metrix.net` (Peter Lowe `127.0.0.1 online-metrix.net`) — LexisNexis ThreatMetrix login/checkout device profiler (`h.online-metrix.net`, `h-sdk.online-metrix.net`). EasyPrivacy's own block carries `$third-party` (skipped) plus `@@` breakage fixes for `donorschoose.org` and `eki-net.com`.
+  - `iesnare.com` (Peter Lowe `127.0.0.1 iesnare.com`) — TransUnion TruValidate / iovation device-reputation script (`mpsnare.iesnare.com`). EasyPrivacy carries a 15-site `@@||mpsnare.iesnare.com^` breakage fix (Citi, Citibank, US Bank, Western Union, ANA, Skype login, RingCentral, Screwfix, JB Hi-Fi, etc.).
+  - DataDome (`datadome.co`), Arkose Labs (`arkoselabs.com/metrics/`), AWS WAF (`awswaf.com^*/report`, `awswaf.com^*/telemetry`) and Imperva (`incapdns.net/monitor.js`) only appeared with `$third-party` or path rules (skipped today); DataDome's `||datadome.co^$third-party` has 19 `@@` breakage fixes in EasyPrivacy (PayPal, Venmo, Ubisoft, SoundCloud, Trainline, WizzAir, etc.).
+  - Not present in either list: Cloudflare Turnstile (`challenges.cloudflare.com`), reCAPTCHA (`recaptcha.net`, `www.gstatic.com`, `www.google.com`), DataDome's `captcha-delivery.com`, Arkose's `funcaptcha.com`, Kasada (`kasada.io`, `kpsdk.io`), F5 Shape (`shapesecurity.com`), GeeTest (`geetest.com`), Friendly Captcha (`friendlycaptcha.com`, `friendlycaptcha.eu`, `frcapi.com`), Forter (only `$third-party`, skipped), Sift (only `$third-party`, skipped), Kount.
+- **SSO / Identity / Auth:**
+  - `fpt.microsoft.com` (EasyPrivacy `||fpt.microsoft.com^`) — Microsoft Dynamics 365 Fraud Protection device check used on `account.microsoft.com`, `login.live.com`, Xbox and Microsoft Store logins; EasyPrivacy itself carries `@@||fpt.microsoft.com^$domain=account.microsoft.com|fpt.microsoft.com`.
+  - `telemetry.stytch.com` (EasyPrivacy `||telemetry.stytch.com^`) — Stytch Auth Device Fingerprinting SDK endpoint required when Stytch sites enforce `dfp_telemetry_id` on login/signup (EasyPrivacy carries `@@||telemetry.stytch.com/submit$domain=play.pixels.xyz`).
+  - Core auth endpoints for Auth0, Okta, Duo, Google (`accounts.google.com`, `oauth2.googleapis.com`, `identitytoolkit.googleapis.com`), Microsoft (`login.microsoftonline.com`, `login.live.com`, `msauth.net`, `msftauth.net`), Apple ID, Clerk, Magic, Firebase Auth, AWS Cognito, Ping, OneLogin and WorkOS did **not** match either list.
+- **Payment / Checkout / 3-D Secure:**
+  - Core payment, tokenization and 3DS endpoints for Stripe (`js.stripe.com`, `m.stripe.network`, `checkout.stripe.com`, `api.stripe.com`), PayPal (`paypal.com`, `paypalobjects.com`), Braintree (`api.braintreegateway.com`, `payments.braintree-api.com`), Adyen, Klarna, Square, Shop Pay / Shopify Checkout, Affirm, CardinalCommerce (`songbird.cardinalcommerce.com`), Visa/Mastercard/Amex ACS, Google Pay, Apple Pay, Amazon Pay, Checkout.com, Worldpay, Cybersource, Authorize.net, Paddle and Plaid did **not** match plain rules. (EasyPrivacy's rules for `m.stripe.com`, `r.stripe.com`, `c.paypal.com`, `t.paypal.com`, `adyen.com/checkoutanalytics/`, `cardinalcommerce.com/prod/log` and `verify.authorize.net` all carry options or paths and are skipped.)
+
+**Added to the built-in allowlist (`internal/domainset.Allowlist`, verified by `TestAllowlistHostsNeverBlocked` and `TestAllowlistNeverCompiledFromLists`):**
+
+- **Matched in the default lists:** `perimeterx.net`, `fpt.microsoft.com`, `telemetry.stytch.com`, `online-metrix.net`, `iesnare.com` (plus `hcaptcha.com`, already allowlisted, which covers `a.hcaptcha.com`).
+- **Essential challenge / anti-bot sister hosts** (matching the existing allowlist's convention so a list update or custom list cannot break challenges): `datadome.co` (pairs with `captcha-delivery.com`), `px-cdn.net`, `px-cloud.net`, `pxchk.net` (PerimeterX / HUMAN challenge & sensor endpoints), `awswaf.com` (AWS WAF CAPTCHA / JS challenge), `geetest.com` (GeeTest CAPTCHA), and `friendlycaptcha.com`, `friendlycaptcha.eu`, `frcapi.com` (Friendly Captcha v1/v2).
+- `internal/blocklist` now also drops names covered by `domainset.Allowed` when compiling `blocklist.txt`, in addition to the browser container's runtime `domainset.Allowed` check.
+
+**Deliberately left blocked (and why):**
+
+- **Akamai mPulse RUM (`akstat.io` in Peter Lowe; `go-mpulse.net` in both):** Real User Monitoring / Boomerang performance analytics, not Akamai Bot Manager. Akamai Bot Manager runs on first-party sensor paths on the protected site's own host; blocking mPulse drops RUM telemetry only (EasyPrivacy has only one site exception, `costcobusinessdelivery.com`).
+- **Web analytics, APM and RUM beacons:** `cloudflareinsights.com` (Cloudflare Web Analytics, not Turnstile), `js-agent.newrelic.com`, `nr-data.net`, `browser-http-intake.logs.datadoghq.com`, `rum-http-intake.logs.datadoghq.com`, `iam-rum-intake.datadoghq.com`, `fastly-insights.com`.
+- **Payment / auth analytics and marketing CNAMEs:** `client-analytics.braintreegateway.com`, `monorail-edge.shopifysvc.com`, `error-analytics-production.shopifysvc.com`, `stats.shopify.com`, `v.shopify.com`, `e.shop.app`, `go.shop.app`, `i.paypal.com` (Adobe Analytics CNAME), `analytics.paddle.com`, `tracker.affirm.com`, `images.identity.okta.com` / `eloqua.onelogin.com` / `forms.cybersource.com` / `info.authorize.net` (Oracle Eloqua marketing CNAMEs), `link*.afterpay.com` (Branch email links). None of these has an EasyPrivacy `@@` breakage exception.
+- **Affiliate and PPC click-fraud trackers:** `pxf.io` in Peter Lowe (impact.com affiliate tracking, unrelated to PerimeterX despite the `px` prefix), `clickcease.com` (Peter Lowe), `monitor.fraudblocker.com` (EasyPrivacy).
+- **Dual-use fingerprinting libraries and passive fraud beacons:** FingerprintJS / BotD (`fpjs.io` in Peter Lowe; `fpcdn.io`, `openfpcdn.io`, `fpjscdn.net`, `c.fingerprint.com`, `fpc.fingerprint.com` in EasyPrivacy — widely used for cross-site tracking/paywalls, with only two site exceptions in EasyPrivacy), and e-commerce fraud beacons with zero (or one) EasyPrivacy breakage exceptions: `beacon.riskified.com`, `imgs.signifyd.com`, `t.castle.io`, `d2t77mnxyo7adj.cloudfront.net`, `cdn.seonintelligence.com`, `deviceinf.com`, `getdeviceinf.com`.
+- **Per-merchant first-party fraud/anti-bot CNAMEs:** EasyPrivacy's `easyprivacy_specific.txt` contains site-specific subdomains such as `tmx.bestbuy.com`, `tmx.td.com`, `qfp.intuit.com`, `rsx.afterpay.com`, `drfdisvc.walmart.com` and `datadome.maisonsdumonde.com`. A built-in allowlist cannot track individual merchant subdomains; sessions on sites that fail without a custom first-party CNAME should be opened with `block_ads: false`.
+
+**Pending:** live sign-in and checkout smoke tests on 3–5 real sites with default blocking on remain to be verified during `#284` E2E.
+
 ## Input that moves like a hand (PROJ-113)
 
 Before PROJ-113, Visual mode's pointer jumped (`mousemove X Y click`), pressed and released at once, and typed every key 12 ms apart (about 83 characters a second); act moved once to the element's exact centre and pressed with no hold. Pages that score behaviour read exactly that. Now, at human pace (the default; `pace: "instant"` keeps the old input), both modes follow `internal/motion`, a Go port of agweb's Motion model (MIT, see NOTICE):

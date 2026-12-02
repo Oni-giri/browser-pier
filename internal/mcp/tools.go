@@ -95,6 +95,7 @@ type startArgs struct {
 	Mode    string `json:"mode,omitempty" jsonschema:"visual (screenshots and clicks) or api (CDP); default: the profile's own"`
 	// AllowAds is block_ads: false on the API.
 	AllowAds bool `json:"allow_ads,omitempty" jsonschema:"true turns the profile's ad and tracker blocking off for this session, a running one included, when a page needs what it blocks; it can't be turned back on until the browser restarts"`
+	Fresh    bool `json:"fresh,omitempty" jsonschema:"true starts with no restored tabs from the last run (one blank tab), keeping cookies and logins; if the browser is already running, it attaches as usual and leaves open tabs alone"`
 }
 
 type sessionOut struct {
@@ -117,6 +118,9 @@ func (s *Server) startBrowser(ctx context.Context, req *sdk.CallToolRequest, in 
 	if in.AllowAds {
 		body["block_ads"] = false
 	}
+	if in.Fresh {
+		body["fresh"] = true
+	}
 	if err := s.callJSON(ctx, req.Extra, "POST", "/api/sessions", body, &out); err != nil {
 		return nil, nil, err
 	}
@@ -126,6 +130,9 @@ func (s *Server) startBrowser(ctx context.Context, req *sdk.CallToolRequest, in 
 		verb = "Attached to"
 	}
 	fmt.Fprintf(&b, "%s %s's browser. session_id: %s (%s mode).\n", verb, out.Profile, out.ID, out.Mode)
+	if in.Fresh && out.Attached {
+		b.WriteString("The browser was already running, so its open tabs were kept; stop it first to start fresh.\n")
+	}
 	if out.Mode == "api" {
 		fmt.Fprintf(&b, "CDP: %s (send your token as an Authorization: Bearer header; a client that can't set headers connects to the cdp_url from POST /api/sessions/%s/cdp-ticket instead).\n", out.CDPURL, out.ID)
 	} else {

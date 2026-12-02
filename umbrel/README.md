@@ -13,14 +13,14 @@
 - **Stopping:** with `BROWSERPIER_STOP_BROWSERS_ON_EXIT`, BrowserPier stops its browsers gracefully whenever Umbrel stops, restarts, updates or uninstalls the app. **`hooks/post-stop`** then stops any it missed, if it was killed, say.
 - **AppArmor:** umbrelOS 2.0 runs AppArmor 4, where Docker's AppArmor profile refuses Chromium's sandbox with Docker 29.1 and earlier (umbrelOS 2.0 ships 28.5). **`hooks/pre-start`** loads BrowserPier's own profile with the host's `apparmor_parser` before every start of the app, after a reboot too, and says what it did in one line of umbreld's journal, starting `BrowserPier AppArmor:`. The hook carries the profile and its loader itself, as heredocs it writes to a temporary folder: Umbrel's app update copies only the files it knows (`docker-compose.yml`, `umbrel-app.yml`, `exports.sh`, `hooks/`, `icon.svg`), so an `apparmor/` folder next to it never arrives. They're copies of `images/chromium/apparmor/browserpier` and `load`: edit those, then run `go generate -run gen_umbrel_hook ./images/chromium` (a test fails until the copies match). If loading fails, browsers run under Docker's profile if Chromium's sandbox works there, otherwise without AppArmor, and BrowserPier's log says which and why. See "AppArmor" in `deploy/README.md`.
 - **`data/`:** the app's data folder: the database and one folder per profile.
-- **`icon.svg`:** the listing's icon, a copy of `internal/ui/static/icon.svg`. `umbrel-app.yml` loads it from the store repository, which is public; this one is private for now.
+- **`icon.svg`:** the listing's icon, a copy of `internal/ui/static/icon.svg`, loaded by `umbrel-app.yml` from the store repository.
 
 ## Publishing
 
 1. Pin the images to the release (see step 6 of `RELEASING.md`):
    - set `image:` to `ghcr.io/oni-giri/browser-pier:<version>@sha256:<digest>`, with the multi-arch index digest (`docker buildx imagetools inspect`)
    - set `BROWSERPIER_BROWSER_IMAGE` to `ghcr.io/oni-giri/browser-pier-chromium:<version>@sha256:<digest>`
-   - set `version:` in `umbrel-app.yml` to match, and write `releaseNotes` as text: a link into this repository doesn't open while it's private
+   - set `version:` in `umbrel-app.yml` to match, and fill in `releaseNotes`
 2. Copy `yakitori-browserpier/` into the root of the store repository and push.
 3. On the Umbrel: App Store → ⋯ → Community App Stores → add `https://github.com/Oni-giri/yakitoris-app-store`, then install BrowserPier.
 

@@ -65,7 +65,7 @@ func newFakeBrowser(t *testing.T) *fakeBrowser {
 
 func TestRelayStreamsVideoAndCarriesInput(t *testing.T) {
 	fb := newFakeBrowser(t)
-	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, func(string) string { return fb.sock }, slog.New(slog.DiscardHandler))
+	relay, err := New(Options{Port: 0, IPs: []string{"127.0.0.1"}}, socketStream(func(string) string { return fb.sock }), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

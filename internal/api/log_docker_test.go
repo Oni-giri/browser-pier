@@ -124,7 +124,7 @@ type viewer struct {
 
 func openViewer(t *testing.T, a agent, profile string) *viewer {
 	t.Helper()
-	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}}, a.m.Layout().ControlSocket, slog.New(slog.DiscardHandler))
+	relay, err := webrtc.New(webrtc.Options{Port: 0, IPs: []string{"127.0.0.1"}}, a.m.LiveStream, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

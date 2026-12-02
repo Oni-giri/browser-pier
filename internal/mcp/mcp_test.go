@@ -786,3 +786,37 @@ func TestToolCallAsItShutsDown(t *testing.T) {
 		t.Fatalf("wait_for_handoff's call as BrowserPier shuts down = %v", err)
 	}
 }
+
+func TestStartBrowserFresh(t *testing.T) {
+	f := newFixture(t)
+	chrome := filepath.Join(f.m.Layout().ProfileDir("google"), "chrome")
+	tabFile := filepath.Join(chrome, "Default", "Sessions", "Session_1")
+	cookieFile := filepath.Join(chrome, "Default", "Cookies")
+	if err := os.MkdirAll(filepath.Dir(tabFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tabFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cookieFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cs := f.connect(f.all, versions[0], nil)
+	_, out := call(t, cs, "start_browser", map[string]any{"profile": "google", "fresh": true})
+	if !strings.HasPrefix(out, "Started google's browser.") {
+		t.Fatalf("start_browser fresh: %s", out)
+	}
+	if _, err := os.Stat(tabFile); !os.IsNotExist(err) {
+		t.Fatalf("start_browser fresh kept saved tabs: %v", err)
+	}
+	if _, err := os.Stat(cookieFile); err != nil {
+		t.Fatalf("start_browser fresh removed cookies: %v", err)
+	}
+
+	// Calling fresh again while running attaches and explains open tabs were kept.
+	_, out = call(t, cs, "start_browser", map[string]any{"profile": "google", "fresh": true})
+	if !strings.HasPrefix(out, "Attached to google's browser.") || !strings.Contains(out, "already running") {
+		t.Fatalf("start_browser fresh while running: %s", out)
+	}
+}

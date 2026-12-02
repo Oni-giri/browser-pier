@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -912,6 +913,92 @@ func (m *Manager) firstViewerLocked(l *live) {
 			return
 		}
 	}
+}
+
+// LiveStream opens session id's live video stream (GET /stream on its
+// control socket), bound to that session alone: the request's context
+// ends as soon as the session begins to end (l.opCtx), and the
+// session's end waits for the open stream to close before the profile's
+// socket can be given to a new browser. Returns ErrStopping while id is
+// stopping, and ErrNotRunning once id is no longer live or has ended.
+func (m *Manager) LiveStream(ctx context.Context, id string) (io.ReadCloser, error) {
+	m.mu.Lock()
+	l := m.findLocked(id)
+	if l == nil {
+		m.mu.Unlock()
+		return nil, ErrNotRunning
+	}
+	opCtx, ok := m.sockOpLocked(l)
+	if !ok {
+		m.mu.Unlock()
+		return nil, ErrNotRunning
+	}
+	if l.sess.State == Stopping {
+		m.sockOpDoneLocked(l)
+		m.mu.Unlock()
+		return nil, ErrStopping
+	}
+	if !l.sess.State.Live() {
+		m.sockOpDoneLocked(l)
+		m.mu.Unlock()
+		return nil, ErrNotRunning
+	}
+	sock := m.layout.ControlSocket(l.sess.Profile)
+	m.mu.Unlock()
+
+	reqCtx, cancel := context.WithCancel(opCtx)
+	stop := context.AfterFunc(ctx, cancel)
+	c := controlClient(sock)
+	release := sync.OnceFunc(func() {
+		stop()
+		cancel()
+		c.CloseIdleConnections()
+		m.mu.Lock()
+		m.sockOpDoneLocked(l)
+		m.mu.Unlock()
+	})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://control/stream", nil)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	resp, err := c.Do(req) //nolint:gosec // Unix socket and fixed path
+	if err != nil {
+		release()
+		if opCtx.Err() != nil {
+			return nil, ErrNotRunning
+		}
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		release()
+		if opCtx.Err() != nil {
+			return nil, ErrNotRunning
+		}
+		return nil, fmt.Errorf("stream: %d", resp.StatusCode)
+	}
+	return &liveStreamBody{ReadCloser: resp.Body, opCtx: opCtx, release: release}, nil
+}
+
+type liveStreamBody struct {
+	io.ReadCloser
+	opCtx   context.Context
+	release func()
+}
+
+func (b *liveStreamBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.opCtx.Err() != nil {
+		return n, ErrNotRunning
+	}
+	return n, err
+}
+
+func (b *liveStreamBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.release()
+	return err
 }
 
 // ControlledBy reports whether holder holds control of the session (the

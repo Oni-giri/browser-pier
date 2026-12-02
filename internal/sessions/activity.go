@@ -73,6 +73,7 @@ const (
 	pageChanged          = "The page changed"
 	restartedNote        = "BrowserPier restarted: earlier entries of this run are gone"
 	startedFromApp       = "Started from the app"
+	startedCleanFromApp  = "Started clean from the app"
 	helpCancelledStopped = "Help request cancelled: the browser stopped"
 	tooLongEntry         = "An entry too long to keep (over 2 KiB)"
 )

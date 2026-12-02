@@ -295,9 +295,10 @@ func (u *UI) startProfile(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	fresh := r.PostFormValue("fresh") == "1"
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	_, _, err := u.m.StartWith(ctx, name, sessions.StartOptions{FromApp: true})
+	_, attached, err := u.m.StartWith(ctx, name, sessions.StartOptions{FromApp: true, Fresh: fresh})
 	u.forget()
 	var noRoom *sessions.NoRoomError
 	switch {
@@ -312,8 +313,13 @@ func (u *UI) startProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		done(w, r, back, msg, true)
 	case err != nil:
-		u.log.Warn("starting a browser from the UI", "profile", name, "err", err)
+		u.log.Warn("starting a browser from the UI", "profile", name, "fresh", fresh, "err", err)
 		done(w, r, back, "Couldn't start "+name+": "+err.Error(), true)
+	case fresh && attached:
+		done(w, r, back, name+" is already running; stop it first to start clean", false)
+	case fresh:
+		u.log.Info("browser started clean from the UI", "profile", name)
+		done(w, r, back, name+" started clean", false)
 	default:
 		u.log.Info("browser started from the UI", "profile", name)
 		done(w, r, back, name+" started", false)
