@@ -231,6 +231,9 @@ func (a *API) listProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []profileJSON{}
 	for _, p := range all {
+		if p.ImportState == profiles.ImportNew {
+			continue
+		}
 		if tok.Allows(p.Name) {
 			out = append(out, a.profileOut(p))
 		}

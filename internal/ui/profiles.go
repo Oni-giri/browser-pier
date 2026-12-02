@@ -119,6 +119,9 @@ func (u *UI) views(ctx context.Context, r *http.Request) ([]profileView, error) 
 	}
 	out := make([]profileView, 0, len(all))
 	for _, p := range all {
+		if p.ImportState == profiles.ImportNew {
+			continue
+		}
 		out = append(out, u.view(r, p, last[p.Name], asks, mem))
 	}
 	slices.SortStableFunc(out, func(a, b profileView) int {
@@ -288,10 +291,24 @@ type cachedPreview struct {
 	at  time.Time
 }
 
+// getProfile loads a committed profile by name, treating uncommitted
+// importing_new profiles as not found so concurrent UI requests cannot
+// inspect or modify them before import commits.
+func (u *UI) getProfile(ctx context.Context, name string) (profiles.Profile, error) {
+	p, err := u.m.Profiles().Get(ctx, name)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	if p.ImportState == profiles.ImportNew {
+		return profiles.Profile{}, profiles.ErrNotFound
+	}
+	return p, nil
+}
+
 func (u *UI) startProfile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	back := backTo(r, "/profiles")
-	if _, err := u.m.Profiles().Get(r.Context(), name); err != nil {
+	if _, err := u.getProfile(r.Context(), name); err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -353,7 +370,7 @@ func (u *UI) stopProfile(w http.ResponseWriter, r *http.Request) {
 func (u *UI) newExit(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	back := backTo(r, "/profiles")
-	p, err := u.m.Profiles().Get(r.Context(), name)
+	p, err := u.getProfile(r.Context(), name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -385,7 +402,7 @@ func (u *UI) newExit(w http.ResponseWriter, r *http.Request) {
 
 func (u *UI) deleteProfile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if _, err := u.m.Profiles().Get(r.Context(), name); err != nil {
+	if _, err := u.getProfile(r.Context(), name); err != nil {
 		http.NotFound(w, r)
 		return
 	}

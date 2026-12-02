@@ -916,3 +916,32 @@ func TestStartSessionFresh(t *testing.T) {
 		t.Fatalf("attaching with fresh removed running session files: %v", err)
 	}
 }
+
+func TestImportingNewProfileHiddenFromAPI(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	p := profiles.New("staged-import")
+	if _, err := f.m.Profiles().Create(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Profiles().SetImportState(ctx, "staged-import", profiles.ImportNew); err != nil {
+		t.Fatal(err)
+	}
+
+	var list struct {
+		Profiles []profileJSON `json:"profiles"`
+	}
+	if code := f.call(f.all, http.MethodGet, "/api/profiles", "", &list); code != http.StatusOK {
+		t.Fatalf("GET /api/profiles = %d", code)
+	}
+	for _, got := range list.Profiles {
+		if got.Name == "staged-import" {
+			t.Fatalf("uncommitted importing_new profile exposed in /api/profiles: %+v", got)
+		}
+	}
+
+	var e struct{ Error string }
+	if code := f.call(f.all, http.MethodGet, "/api/profiles/staged-import/files", "", &e); code != http.StatusNotFound {
+		t.Fatalf("GET /api/profiles/staged-import/files = %d %q, want 404", code, e.Error)
+	}
+}

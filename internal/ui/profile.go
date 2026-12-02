@@ -106,7 +106,7 @@ func (d profilePageData) UpFor() string {
 }
 
 func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (profilePageData, bool) {
-	p, err := u.m.Profiles().Get(ctx, name)
+	p, err := u.getProfile(ctx, name)
 	if err != nil {
 		return profilePageData{}, false
 	}

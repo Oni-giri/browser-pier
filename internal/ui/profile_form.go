@@ -113,7 +113,7 @@ func (u *UI) createProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *UI) editProfile(w http.ResponseWriter, r *http.Request) {
-	p, err := u.m.Profiles().Get(r.Context(), r.PathValue("name"))
+	p, err := u.getProfile(r.Context(), r.PathValue("name"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -124,7 +124,7 @@ func (u *UI) editProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
-	p, err := u.m.Profiles().Get(r.Context(), r.PathValue("name"))
+	p, err := u.getProfile(r.Context(), r.PathValue("name"))
 	if err != nil {
 		http.NotFound(w, r)
 		return

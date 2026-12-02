@@ -51,7 +51,7 @@ func (u *UI) exportProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	p, err := u.m.Profiles().Get(r.Context(), name)
+	p, err := u.getProfile(r.Context(), name)
 	if err != nil {
 		http.NotFound(w, r)
 		return

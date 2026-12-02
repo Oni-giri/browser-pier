@@ -78,7 +78,7 @@ func (u *UI) IconURL(name string) string {
 // sites a profile uses, so only the signed-in admin gets it.
 func (u *UI) icon(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if _, err := u.m.Profiles().Get(r.Context(), name); err != nil {
+	if _, err := u.getProfile(r.Context(), name); err != nil {
 		http.NotFound(w, r)
 		return
 	}

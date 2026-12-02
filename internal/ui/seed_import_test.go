@@ -368,3 +368,54 @@ func TestCookieImportAccessControlAndCrossOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestImportingNewProfileHiddenFromUI(t *testing.T) {
+	f := newFixture(t)
+	f.profile("committed")
+	ctx := context.Background()
+	staged := profiles.New("staged-import")
+	if _, err := f.m.Profiles().Create(ctx, staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Profiles().SetImportState(ctx, "staged-import", profiles.ImportNew); err != nil {
+		t.Fatal(err)
+	}
+
+	// List views (/profiles, /agents, layout nav) omit importing_new profiles.
+	for _, path := range []string{"/profiles", "/agents"} {
+		r := f.get(path)
+		if r.code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, r.code)
+		}
+		if strings.Contains(r.body, "staged-import") {
+			t.Errorf("GET %s leaked uncommitted importing_new profile", path)
+		}
+	}
+
+	// Lookup and edit endpoints return 404 for importing_new profiles.
+	for _, path := range []string{
+		"/profiles/staged-import",
+		"/profiles/staged-import/side",
+		"/profiles/staged-import/edit",
+		"/profiles/staged-import/icon",
+	} {
+		if r := f.get(path); r.code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, r.code)
+		}
+	}
+	for _, path := range []string{
+		"/profiles/staged-import/edit",
+		"/profiles/staged-import/start",
+		"/profiles/staged-import/delete",
+		"/profiles/staged-import/dismiss-import",
+	} {
+		if r := f.post(path, url.Values{}); r.code != http.StatusNotFound {
+			t.Errorf("POST %s = %d, want 404", path, r.code)
+		}
+	}
+
+	// Raw store still returns the uncommitted row for reconcileImports.
+	if got, err := f.m.Profiles().Get(ctx, "staged-import"); err != nil || got.ImportState != profiles.ImportNew {
+		t.Fatalf("raw Profiles().Get = (%+v, %v), want ImportNew", got, err)
+	}
+}
