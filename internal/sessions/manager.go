@@ -500,7 +500,7 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 				continue
 			}
 			s, attached, err := m.awaitStart(ctx, l, true)
-			if st != Starting && (s.State == Stopping || !s.State.Live()) {
+			if st != Starting && (err == nil || errors.Is(err, ErrStartFailed)) && (s.State == Stopping || !s.State.Live()) {
 				// The browser we tried to attach to had already started
 				// and ended (stopped or crashed) as we attached: wait
 				// for it to finish releasing the profile and start fresh.
