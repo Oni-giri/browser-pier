@@ -8,12 +8,15 @@ BrowserPier runs one real Chromium per profile (`github`, `google`, …) on your
 ## Where to start
 
 - **Ask a person to take over a browser:** [Hand a browser to a person](/docs/guides/handoff/).
-- **Start, list and stop browsers from code:** the [Sessions API](/docs/reference/sessions/).
+- **Start, list and stop browsers, and list profiles:** the [Sessions API](/docs/reference/sessions/).
+- **Read a page as an outline, Markdown, screenshot or PDF:** the [Page content API](/docs/reference/page-content/).
+- **Watch a browser for page or session events:** the [Watches API](/docs/reference/watches/).
 - **Wait for a person, or take a request back:** the [Handoffs API](/docs/reference/handoffs/).
 
 These docs are new, and the rest is still in the repository:
 
 - **Installing on a server:** [deploy/README.md](https://github.com/Oni-giri/browser-pier/blob/main/deploy/README.md) covers Docker Compose, Tailscale or HTTPS, the firewall, every setting, updates and backups.
+- **Seeding a profile with existing cookies:** [docs/import-cookies.md](https://github.com/Oni-giri/browser-pier/blob/main/docs/import-cookies.md) covers importing cookies and localStorage from your own Chrome in the web UI.
 - **Connecting an agent:** the [README](https://github.com/Oni-giri/browser-pier#connect-your-agent) has the MCP setup for Claude Code and Codex, and Playwright and REST examples.
 - **Every endpoint and how it's built:** [SPEC.md](https://github.com/Oni-giri/browser-pier/blob/main/SPEC.md), the design and the decisions behind it.
 
