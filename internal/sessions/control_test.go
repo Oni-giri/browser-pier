@@ -2254,3 +2254,71 @@ func TestTakeControlNotStarvedByRapidAgentInputs(t *testing.T) {
 		}
 	})
 }
+
+// TestHandoffPreservesAdminDirectControl checks that an agent opening or ending
+// a handoff never drops an admin's direct takeover (taken while Running), while
+// ending a handoff still releases a helper's control taken during NeedsHelp.
+func TestHandoffPreservesAdminDirectControl(t *testing.T) {
+	f := newFixture(t)
+	s := f.start(f.m)
+	ctx := context.Background()
+
+	// Admin takes control directly on the running browser.
+	if err := f.m.TakeControl(s.ID, AdminHolder); err != nil {
+		t.Fatal(err)
+	}
+	// OpenHelp refuses while a person already drives the browser.
+	if _, err := f.m.OpenHelp(s.ID); !errors.Is(err, ErrHumanDriving) {
+		t.Fatalf("OpenHelp while admin drives = %v, want ErrHumanDriving", err)
+	}
+	if cur, ok := f.m.Live("google"); !ok || cur.State != Running || !cur.HumanControl {
+		t.Fatalf("after refused OpenHelp: ok=%v state=%s human=%v", ok, cur.State, cur.HumanControl)
+	}
+	if !f.m.ControlledBy(s.ID, AdminHolder) {
+		t.Fatal("admin lost direct control after refused OpenHelp")
+	}
+
+	// Even if NeedsHelp is entered while direct control is held, EndHandoff
+	// returns the session to Running without ending the admin's direct control.
+	if _, err := f.m.SetNeedsHelp(s.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	epoch, ok := f.m.HelpEpoch(s.ID)
+	if !ok {
+		t.Fatal("expected active help epoch")
+	}
+	done, err := f.m.EndHandoff(s.ID, epoch)
+	if err != nil {
+		t.Fatalf("EndHandoff = %v", err)
+	}
+	if done != nil {
+		t.Fatal("EndHandoff started releasing an admin's direct control")
+	}
+	if cur, ok := f.m.Live("google"); !ok || cur.State != Running || !cur.HumanControl {
+		t.Fatalf("after EndHandoff: ok=%v state=%s human=%v", ok, cur.State, cur.HumanControl)
+	}
+	if !f.m.ControlledBy(s.ID, AdminHolder) {
+		t.Fatal("admin lost direct control after EndHandoff")
+	}
+	if _, _, err := f.m.AgentInput(ctx, s.ID, "tok"); !errors.Is(err, ErrHumanDriving) {
+		t.Fatalf("AgentInput while admin still drives = %v, want ErrHumanDriving", err)
+	}
+
+	// Once the admin hands back, a normal handoff still releases its link holder.
+	f.m.ReleaseControl(s.ID)
+	hEpoch, err := f.m.OpenHelp(s.ID)
+	if err != nil {
+		t.Fatalf("OpenHelp after admin hand-back = %v", err)
+	}
+	if _, err := f.m.TakeControlTurnByLink(s.ID, HandoffHolder("h1"), hEpoch); err != nil {
+		t.Fatalf("TakeControlTurnByLink = %v", err)
+	}
+	done, err = f.m.EndHandoff(s.ID, hEpoch)
+	if err != nil || done == nil {
+		t.Fatalf("EndHandoff for link holder = (%v, %v), want non-nil done", done, err)
+	}
+	<-done
+	if cur, ok := f.m.Live("google"); !ok || cur.State != Running || cur.HumanControl {
+		t.Fatalf("after link handoff end: ok=%v state=%s human=%v", ok, cur.State, cur.HumanControl)
+	}
+}

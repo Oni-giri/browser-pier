@@ -338,6 +338,11 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	}
 	l.generation++
 	l.human, l.holder = true, holder
+	if l.sess.State == NeedsHelp {
+		l.humanHelpEpoch = l.sess.helpEpoch
+	} else {
+		l.humanHelpEpoch = 0
+	}
 	l.wantControl, l.wantControlSeen = time.Time{}, time.Time{}
 	// Recording stops here, under m.mu and before anything else: no
 	// fragment the browser sends from now on is kept, and HumanInput,
@@ -415,7 +420,7 @@ func (m *Manager) untakeLocked(l *live, turn uint64) {
 	if !l.human || l.humanGen != turn || l.releasing {
 		return
 	}
-	l.human, l.holder = false, ""
+	l.human, l.holder, l.humanHelpEpoch = false, "", 0
 	l.takeCancel()
 	m.restartChoosers(l.sess.Profile)
 	if m.live[l.sess.Profile] == l {
@@ -680,7 +685,7 @@ func (m *Manager) runRelease(l *live, id string, gen uint64) {
 
 // endReleaseLocked lets agents back in as a hand-back ends.
 func (m *Manager) endReleaseLocked(l *live, id string) {
-	l.human, l.holder, l.releasing = false, "", false
+	l.human, l.holder, l.humanHelpEpoch, l.releasing = false, "", 0, false
 	l.lastActivity = m.now()
 	m.restartChoosers(l.sess.Profile)
 	// Only now, the clipboard emptied and agents let back in, may the

@@ -127,6 +127,9 @@ func (a *API) createHandoff(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, handoff.ErrNotRunning), errors.Is(err, sessions.ErrNotRunning):
 		writeError(w, http.StatusConflict, "the session isn't running")
 		return
+	case errors.Is(err, sessions.ErrHumanDriving):
+		writeError(w, http.StatusConflict, "a person has this browser; wait until they hand it back")
+		return
 	case errors.Is(err, handoff.ErrBadReason), errors.Is(err, handoff.ErrBadRequire), errors.Is(err, handoff.ErrBadUntilURL):
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

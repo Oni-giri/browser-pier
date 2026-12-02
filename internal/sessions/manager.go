@@ -274,6 +274,11 @@ type live struct {
 	human    bool
 	holder   string
 	humanGen uint64
+	// humanHelpEpoch is the helpEpoch under which this takeover began
+	// when taken during NeedsHelp, or 0 when taken directly while
+	// Running. EndHandoff only ends control taken for its own epoch, so
+	// an agent handoff never drops a person's direct takeover.
+	humanHelpEpoch uint64
 	// releasing is set while ReleaseControl empties the clipboard, before
 	// human is cleared; humanInputs counts the person's inputs under way
 	// (HumanInput), which it waits for first.
@@ -1653,6 +1658,7 @@ var ErrHelpOpen = errors.New("the browser already waits for help")
 // returns which time it went there (its help epoch), which the handoff
 // keeps to end only its own help (EndHandoff). A session that already
 // waits for help refuses, with ErrHelpOpen: two handoffs never share one.
+// A session a person already drives refuses with ErrHumanDriving.
 func (m *Manager) OpenHelp(id string) (epoch uint64, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1664,6 +1670,8 @@ func (m *Manager) OpenHelp(id string) (epoch uint64, err error) {
 		return 0, ErrHelpOpen
 	case l.sess.State != Running:
 		return 0, ErrNotRunning
+	case l.human:
+		return 0, ErrHumanDriving
 	}
 	if _, err := m.setNeedsHelpLocked(l, true); err != nil {
 		return 0, err
@@ -1719,8 +1727,10 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 		}
 		m.personTookLocked(l)
 		// A file chooser open passes back to the agent with its whole
-		// time limit (PROJ-181).
-		m.restartChoosers(l.sess.Profile)
+		// time limit (PROJ-181), unless a person keeps direct control.
+		if !l.human || l.humanHelpEpoch == epoch {
+			m.restartChoosers(l.sess.Profile)
+		}
 	case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
 		// Should the stop fail, it is put back Running.
 		l.stopPrev = Running
@@ -1728,7 +1738,7 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 		return nil, ErrHandoffEnded
 	}
 	l.lastActivity = m.now() // idle time starts at hand-back
-	if l.human {
+	if l.human && l.humanHelpEpoch == epoch {
 		done = m.beginReleaseLocked(l, id)
 	}
 	return done, nil

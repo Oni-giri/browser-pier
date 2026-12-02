@@ -2169,3 +2169,27 @@ func TestHandoffWebReturns503WhenHolderCheckHitsShutdown(t *testing.T) {
 		t.Errorf("POST /h/%s/pin (5th wrong PIN while closing) = %d %s, want 503", pinToken, wPIN.Code, wPIN.Body)
 	}
 }
+
+// TestOpenRefusedWhileAdminHasControl checks that opening a handoff while an
+// admin directly drives the browser fails with sessions.ErrHumanDriving, writes
+// no handoff row, and leaves the admin's control intact.
+func TestOpenRefusedWhileAdminHasControl(t *testing.T) {
+	f := newFixture(t, profiles.PolicyLink, auth.WebOptions{})
+	s := f.running()
+	if err := f.m.TakeControl(s.ID, sessions.AdminHolder); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.svc.Create(context.Background(), s.ID, "research-bot", Captcha, "solve it", ""); !errors.Is(err, sessions.ErrHumanDriving) {
+		t.Fatalf("Create while admin drives = %v, want sessions.ErrHumanDriving", err)
+	}
+	var count int
+	if err := f.svc.db.QueryRow(`SELECT COUNT(*) FROM handoffs WHERE session_id = ?`, s.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stored handoffs = %d, %v; want 0", count, err)
+	}
+	if cur, ok := f.m.Live("google"); !ok || cur.State != sessions.Running || !cur.HumanControl {
+		t.Fatalf("session after refused Create: ok=%v state=%s human=%v", ok, cur.State, cur.HumanControl)
+	}
+	if !f.m.ControlledBy(s.ID, sessions.AdminHolder) {
+		t.Fatal("admin lost direct control")
+	}
+}

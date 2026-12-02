@@ -285,6 +285,9 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 	if sess.State != sessions.Running {
 		return Handoff{}, "", ErrNotRunning
 	}
+	if sess.HumanControl {
+		return Handoff{}, "", sessions.ErrHumanDriving
+	}
 	p, err := s.m.Profiles().Get(ctx, sess.Profile)
 	if err != nil {
 		return Handoff{}, "", err
