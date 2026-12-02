@@ -195,17 +195,22 @@
         }
       }
     };
+    // Attach ICE listeners before setLocalDescription so a fast local/bridge
+    // relay candidate cannot fire before onicecandidate is wired up.
+    let gatherDone;
+    const gathered = new Promise((resolve) => { gatherDone = resolve; });
+    pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === "complete") gatherDone(); };
+    // Relayed candidates come last. Once one has, a TURN server the
+    // network blocks would only hold the offer up to the cap: BrowserPier
+    // learns any candidate that comes later from its connectivity checks.
+    // Not every browser has candidate.type: the SDP line says it too.
+    pc.onicecandidate = (e) => { if (e.candidate && (e.candidate.type === "relay" || / typ relay( |$)/.test(e.candidate.candidate))) gatherDone(); };
     await pc.setLocalDescription(await pc.createOffer());
-    await new Promise((done) => {
-      if (pc.iceGatheringState === "complete") return done();
-      pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
-      // Relayed candidates come last. Once one has, a TURN server the
-      // network blocks would only hold the offer up to the cap: BrowserPier
-      // learns any candidate that comes later from its connectivity checks.
-      // Not every browser has candidate.type: the SDP line says it too.
-      pc.onicecandidate = (e) => { if (e.candidate && (e.candidate.type === "relay" || / typ relay( |$)/.test(e.candidate.candidate))) done(); };
-      setTimeout(done, 3000);
-    });
+    if (pc.iceGatheringState !== "complete" && !/ typ relay( |$)/m.test(pc.localDescription.sdp)) {
+      const t = setTimeout(gatherDone, 3000);
+      await gathered;
+      clearTimeout(t);
+    }
     const r = await fetch(offerURL, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sdp: pc.localDescription.sdp }),
     });
