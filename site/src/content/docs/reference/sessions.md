@@ -20,6 +20,7 @@ Starts the profile's browser, or attaches to it if it's already running. A start
 | `profile` | string | yes | The profile's name, such as `github`. |
 | `mode` | `api` or `visual` | no | How the agent will drive the browser. Omit it to use the profile's default mode. |
 | `block_ads` | boolean | no | `false` turns ad and tracker blocking off for this session, a running one included. It can't turn blocking on. |
+| `fresh` | boolean | no | `true` starts with one blank tab instead of restoring tabs from the last run, while keeping cookies and logins. Ignored when attaching to a running browser. |
 
 ### Response
 

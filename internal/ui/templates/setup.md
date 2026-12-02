@@ -135,6 +135,7 @@ Once connected, the server tells you how to use its tools. Which ones depend on 
 - **API mode**: `snapshot` to read the page as text, with refs like `a7e12` for its controls, `find` to search it, `act` to click, fill, type, press, select, check, hover or upload by ref, or by a target like `role=button[name="Save"]` or `text=Save` with no snapshot first (put the file in first with `upload_file`), `wait_for`, `navigate` and `tabs` (sign-in popups open in a new tab), and `page_content` to read a whole page as Markdown, its main text only (`readability`, the fewest tokens) or a PDF. Or connect your own CDP client to the `cdp_url`.
 - **Both:** `request_handoff`, `wait_for_handoff`, `cancel_handoff`, `list_files`, `upload_file`, `choose_files`, `stop_browser`, and `page_content` with `screenshot`. A page's file chooser shows no dialog: when one is open, the action's answer ends with `a file chooser is open (c3)`, and `choose_files` answers it with files you put in with `upload_file`, or cancels it.
 - **Actions that must not happen twice** (a click on Pay, a form sent, a message): pass a new `call_id` of your own to `click`, `type_text`, `press_keys`, `open_url`, `scroll`, `drag`, `act`, `navigate` or `tabs`. If the answer is lost, send the same call again with the same `call_id`: it won't run twice, and the answer says how the first one went. Or ask `call_status`; `session_status` lists your recent calls.
+- **Any time:** `read_docs`, BrowserPier's docs for this server's version: what a tool or endpoint does, what an error means.
 - **Ads and trackers** are usually blocked. If a page misses something it needs (a video player, a sign-in widget), call `start_browser` again with `allow_ads`; that turns blocking off for this session only.
 
 ## 4. No MCP? Use the REST API
@@ -170,6 +171,8 @@ curl -s -X POST {{.Base}}/api/sessions/ID/act -H "$H" -H "Idempotency-Key: pay-o
 # done: stop the browser; its logins are kept
 curl -s -X DELETE {{.Base}}/api/sessions/ID -H "$H"
 ```
+
+This server's docs, for its version, are at {{.Base}}/docs/: {{.Base}}/docs/llms.txt lists the pages, and each one is Markdown at its address plus `.md`, such as {{.Base}}/docs/reference/handoffs.md.
 
 Handoff reasons: `sensitive_input`, `captcha`, `file_upload`, `review`, `manual_step`. If you know the address where the person's part ends (the account page after a sign-in), pass it as `until_url`, so you aren't left waiting when they stop there without tapping Done. If the handoff's answer says `notified: true`, the admin's webhook was told too: still pass the link on if you can, but if you can't reach anyone, wait for them rather than cancelling.
 
