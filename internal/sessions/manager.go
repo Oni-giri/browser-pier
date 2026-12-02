@@ -494,10 +494,10 @@ func (m *Manager) Start(ctx context.Context, profile string, mode profiles.Mode)
 
 // StartWith is Start with options.
 func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptions) (s Session, attached bool, err error) {
-	if m.ctx.Err() != nil {
-		return Session{}, false, ErrClosed
-	}
 	for {
+		if m.ctx.Err() != nil {
+			return Session{}, false, ErrClosed
+		}
 		m.mu.Lock()
 		l, ok := m.live[profile]
 		var st State
@@ -507,17 +507,17 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 		m.mu.Unlock()
 		if ok {
 			if st == Stopping || !st.Live() {
-				if err := m.wait(ctx, l.done); err != nil {
+				if err := m.waitEnding(ctx, l); err != nil {
 					return Session{}, false, err
 				}
 				continue
 			}
 			s, attached, err := m.awaitStart(ctx, l, true)
-			if st != Starting && (err == nil || errors.Is(err, ErrStartFailed)) && (s.State == Stopping || !s.State.Live()) {
+			if (err == nil || (st != Starting && errors.Is(err, ErrStartFailed))) && (s.State == Stopping || !s.State.Live()) {
 				// The browser we tried to attach to had already started
 				// and ended (stopped or crashed) as we attached: wait
 				// for it to finish releasing the profile and start fresh.
-				if err := m.wait(ctx, l.done); err != nil {
+				if err := m.waitEnding(ctx, l); err != nil {
 					return Session{}, false, err
 				}
 				continue
@@ -546,7 +546,17 @@ func (m *Manager) StartWith(ctx context.Context, profile string, opts StartOptio
 			})
 			return Session{}, false, ErrClosed
 		}
-		return m.awaitStart(ctx, l, false)
+		s, attached, err = m.awaitStart(ctx, l, false)
+		if err == nil && (s.State == Stopping || !s.State.Live()) {
+			m.mu.Lock()
+			draining := m.draining
+			m.mu.Unlock()
+			if draining {
+				return Session{}, false, ErrClosed
+			}
+			return s, attached, fmt.Errorf("%w: the browser was stopped as it started", ErrStartFailed)
+		}
+		return s, attached, err
 	}
 }
 
@@ -651,6 +661,32 @@ func (m *Manager) awaitStart(ctx context.Context, l *live, attached bool) (Sessi
 		return s, attached, fmt.Errorf("%w: %s", ErrStartFailed, s.Error)
 	}
 	return s, attached, nil
+}
+
+// waitEnding waits for a stopping or ended session to release the profile.
+// If a concurrent Stop fails and puts the browser back Running or NeedsHelp,
+// waitEnding returns nil once that stop attempt ends so StartWith can
+// re-check and attach to the live session instead of waiting on l.done.
+func (m *Manager) waitEnding(ctx context.Context, l *live) error {
+	m.mu.Lock()
+	attempt := l.stop
+	st := l.sess.State
+	m.mu.Unlock()
+	if st != Stopping && st.Live() {
+		return nil
+	}
+	if attempt != nil {
+		if err := m.wait(ctx, attempt.done); err != nil {
+			return err
+		}
+		if m.ctx.Err() != nil {
+			return ErrClosed
+		}
+		if attempt.err != nil {
+			return nil
+		}
+	}
+	return m.wait(ctx, l.done)
 }
 
 // launch creates and starts the container, then waits for it to be ready.
@@ -855,6 +891,12 @@ func (m *Manager) awaitReady(l *live, cid string) {
 	defer tick.Stop()
 	for {
 		if healthy(m.ctx, sock) {
+			m.recordLocation(sock, m.snapshot(l).Profile)
+			select {
+			case <-l.done:
+				return
+			default:
+			}
 			err := m.update(l, func(s *Session) {
 				if s.State == Starting {
 					s.State = Running
@@ -867,7 +909,6 @@ func (m *Manager) awaitReady(l *live, cid string) {
 				m.stopContainer(cid)
 				return
 			}
-			m.recordLocation(sock, m.snapshot(l).Profile)
 			l.markReady()
 			return
 		}
@@ -1729,7 +1770,7 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 		// A file chooser open passes back to the agent with its whole
 		// time limit (PROJ-181), unless a person keeps direct control.
 		if !l.human || l.humanHelpEpoch == epoch {
-			m.restartChoosers(l.sess.Profile)
+			m.restartChoosersLocked(l)
 		}
 	case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
 		// Should the stop fail, it is put back Running.
@@ -1822,7 +1863,7 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 		}
 		// A file chooser open at either end passes to the person, or back
 		// to the agent, with its whole time limit (PROJ-181).
-		m.restartChoosers(l.sess.Profile)
+		m.restartChoosersLocked(l)
 	default:
 		return l.sess, ErrNotRunning
 	}

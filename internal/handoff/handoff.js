@@ -33,6 +33,7 @@
   const showEnding = () => {
     if (ending) return;
     ending = true;
+    window.__bpLift?.();
     if (timer) timer.textContent = "Handing back…";
     body.dataset.handingBack = "";
     body.classList.remove("full-open");
@@ -91,7 +92,8 @@
       if (ending) { clearInterval(poll); return; }
       try {
         const r = await fetch(body.dataset.status, { cache: "no-store" });
-        if (!r.ok) { location.reload(); return; }
+        if (r.status === 403 || r.status === 404 || r.status === 410) { location.reload(); return; }
+        if (!r.ok) return;
         const s = await r.json();
         if (s.ending) { clearInterval(poll); showEnding(); return; }
         if (s.handoff && s.handoff !== "pending") location.reload();

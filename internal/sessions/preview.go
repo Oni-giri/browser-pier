@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -50,8 +49,7 @@ func (m *Manager) Screenshot(ctx context.Context, profile string, width int) ([]
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return nil, fmt.Errorf("screenshot: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("screenshot: %w", &controlError{status: resp.StatusCode})
 	}
 	png, err := io.ReadAll(io.LimitReader(resp.Body, maxPreview+1))
 	if err != nil {
