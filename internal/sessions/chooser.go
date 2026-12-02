@@ -93,16 +93,29 @@ func chooserError(err error) error {
 	return err
 }
 
-// restartChoosers gives the profile's open choosers their whole time
-// limit again: control changed hands, so whoever has it now gets the
-// time to answer. It is called with m.mu held, so the call to the
-// browser runs on its own; an older image, without the route, ignores it.
-func (m *Manager) restartChoosers(profile string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// restartChoosersLocked gives l's open choosers their whole time limit
+// again: control changed hands, so whoever has it now gets the time to
+// answer. It is called with m.mu held, so the call to the browser runs
+// in a tracked goroutine bound to l.opCtx; an older image, without the
+// route, ignores it.
+func (m *Manager) restartChoosersLocked(l *live) {
+	opCtx, ok := m.sockOpLocked(l)
+	if !ok {
+		return
+	}
+	profile := l.sess.Profile
+	if !m.spawn(func() {
+		defer func() {
+			m.mu.Lock()
+			m.sockOpDoneLocked(l)
+			m.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(opCtx, 5*time.Second)
 		defer cancel()
 		if err := m.control(ctx, profile, http.MethodPost, "/chooser/restart", nil, nil); err != nil {
 			m.log.Debug("restarting the file choosers' time limit", "profile", profile, "failure", controlFailure(err))
 		}
-	}()
+	}) {
+		m.sockOpDoneLocked(l)
+	}
 }

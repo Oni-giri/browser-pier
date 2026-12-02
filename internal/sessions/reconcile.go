@@ -218,7 +218,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 				}
 			}
 			if restart {
-				m.restartChoosers(p.profile)
+				m.restartChoosersLocked(p.l)
 			}
 		})
 	}

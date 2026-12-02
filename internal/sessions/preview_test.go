@@ -62,6 +62,30 @@ func TestScreenshotPreviewDoesNotCountAsUse(t *testing.T) {
 	}
 }
 
+func TestScreenshotErrorHidesContainerBody(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
+	mux.HandleFunc("GET /screenshot", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "container-secret-output", http.StatusInternalServerError)
+	})
+	f.rt.Control = mux
+
+	f.start(f.m)
+	_, err := f.m.Screenshot(ctx, "google", 320)
+	if err == nil {
+		t.Fatal("Screenshot succeeded on 500")
+	}
+	if strings.Contains(err.Error(), "container-secret-output") {
+		t.Fatalf("Screenshot leaked container error body: %v", err)
+	}
+	var ce *controlError
+	if !errors.As(err, &ce) || ce.status != http.StatusInternalServerError {
+		t.Fatalf("Screenshot err = %v, want controlError 500", err)
+	}
+}
+
 func TestMemoryReport(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

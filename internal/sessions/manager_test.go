@@ -1041,3 +1041,195 @@ func TestCrashReasonIsCleaned(t *testing.T) {
 		t.Fatalf("not capped: %d runes", len([]rune(got)))
 	}
 }
+
+func TestStartAttachesWhenConcurrentStopFails(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	s := f.start(f.m)
+
+	stopEntered := make(chan struct{})
+	releaseStop := make(chan struct{})
+	f.rt.StopErr = errors.New("daemon hiccup")
+	f.rt.BeforeStop = func(string) {
+		close(stopEntered)
+		<-releaseStop
+	}
+
+	stopErr := make(chan error, 1)
+	go func() {
+		_, err := f.m.Stop(ctx, s.ID)
+		stopErr <- err
+	}()
+	<-stopEntered
+
+	startCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	type startRes struct {
+		s        Session
+		attached bool
+		err      error
+	}
+	startCh := make(chan startRes, 1)
+	go func() {
+		got, attached, err := f.m.Start(startCtx, "google", "")
+		startCh <- startRes{got, attached, err}
+	}()
+
+	// Give Start time to enter waitEnding while the session is Stopping.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseStop)
+
+	if err := <-stopErr; err == nil || !strings.Contains(err.Error(), "daemon hiccup") {
+		t.Fatalf("Stop = %v, want daemon hiccup", err)
+	}
+	res := <-startCh
+	if res.err != nil || !res.attached || res.s.ID != s.ID || res.s.State != Running {
+		t.Fatalf("Start during failed Stop = (%+v, attached=%v, err=%v), want attached Running %s", res.s, res.attached, res.err, s.ID)
+	}
+}
+
+func TestStartDoesNotReturnStoppingWhenStoppedAtReadiness(t *testing.T) {
+	t.Run("recordLocation runs before Running is visible", func(t *testing.T) {
+		f := newFixture(t)
+		geoEntered := make(chan struct{})
+		releaseGeo := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
+			close(geoEntered)
+			<-releaseGeo
+			w.WriteHeader(http.StatusNoContent)
+		})
+		f.rt.Control = mux
+
+		startDone := make(chan Session, 1)
+		startErr := make(chan error, 1)
+		go func() {
+			s, _, err := f.m.Start(context.Background(), "google", "")
+			startDone <- s
+			startErr <- err
+		}()
+
+		select {
+		case <-geoEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("awaitReady never called /geo")
+		}
+		got, ok := f.m.Live("google")
+		if !ok || got.State != Starting {
+			close(releaseGeo)
+			t.Fatalf("Live during /geo = (%+v, %v), want Starting", got, ok)
+		}
+		close(releaseGeo)
+		if err := <-startErr; err != nil {
+			t.Fatalf("Start err = %v", err)
+		}
+		if s := <-startDone; s.State != Running {
+			t.Fatalf("Start state = %s, want Running", s.State)
+		}
+	})
+
+	t.Run("attacher retries if Starting session becomes Stopping before snapshot", func(t *testing.T) {
+		f := newFixture(t)
+		ctx := context.Background()
+		now := f.m.now()
+		l := newLive(f.m.ctx, Session{
+			ID: "s-racing", Profile: "google", Mode: profiles.ModeAPI,
+			State: Starting, CreatedAt: now, UpdatedAt: now,
+		})
+		f.m.mu.Lock()
+		f.m.live["google"] = l
+		f.m.mu.Unlock()
+
+		type startRes struct {
+			s        Session
+			attached bool
+			err      error
+		}
+		resCh := make(chan startRes, 1)
+		go func() {
+			s, attached, err := f.m.Start(ctx, "google", "")
+			resCh <- startRes{s, attached, err}
+		}()
+
+		// Give Start a moment to see State == Starting and block on l.ready.
+		time.Sleep(30 * time.Millisecond)
+
+		// Simulate Stop winning m.mu right as l.markReady() runs, then finishing.
+		attempt := &stopAttempt{done: make(chan struct{})}
+		f.m.mu.Lock()
+		l.sess.State = Stopping
+		l.stop = attempt
+		f.m.mu.Unlock()
+		l.markReady()
+
+		time.Sleep(20 * time.Millisecond)
+		f.m.mu.Lock()
+		l.sess.State = Stopped
+		delete(f.m.live, "google")
+		f.m.mu.Unlock()
+		close(attempt.done)
+		close(l.done)
+
+		select {
+		case res := <-resCh:
+			if res.err != nil || res.attached || res.s.State != Running || res.s.ID == "s-racing" {
+				t.Fatalf("attacher Start = (%+v, attached=%v, err=%v), want fresh Running session", res.s, res.attached, res.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("attacher Start hung")
+		}
+	})
+
+	t.Run("starter racing Stop never returns err nil with Stopping or Stopped", func(t *testing.T) {
+		f := newFixture(t)
+		ctx := context.Background()
+		for range 10 {
+			geoEntered := make(chan struct{})
+			releaseGeo := make(chan struct{})
+			var once sync.Once
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+			mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
+				once.Do(func() { close(geoEntered) })
+				<-releaseGeo
+				w.WriteHeader(http.StatusNoContent)
+			})
+			f.rt.Control = mux
+
+			type startRes struct {
+				s   Session
+				err error
+			}
+			startCh := make(chan startRes, 1)
+			go func() {
+				s, _, err := f.m.Start(ctx, "google", "")
+				startCh <- startRes{s, err}
+			}()
+			<-geoEntered
+			live, ok := f.m.Live("google")
+			if !ok {
+				close(releaseGeo)
+				t.Fatal("expected live Starting session")
+			}
+			stopDone := make(chan error, 1)
+			go func() {
+				_, err := f.m.Stop(ctx, live.ID)
+				stopDone <- err
+			}()
+			time.Sleep(10 * time.Millisecond)
+			close(releaseGeo)
+
+			res := <-startCh
+			if err := <-stopDone; err != nil {
+				t.Fatalf("Stop err = %v", err)
+			}
+			if res.err == nil && (res.s.State == Stopping || !res.s.State.Live()) {
+				t.Fatalf("Start returned err=nil with non-running state %s", res.s.State)
+			}
+			if res.err != nil && !errors.Is(res.err, ErrStartFailed) {
+				t.Fatalf("Start err = %v, want nil or ErrStartFailed", res.err)
+			}
+		}
+	})
+}

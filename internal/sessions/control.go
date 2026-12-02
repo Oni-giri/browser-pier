@@ -353,7 +353,7 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	turn := l.humanGen
 	l.takeCtx, l.takeCancel = context.WithCancel(l.opCtx)
 	l.lastActivity = now
-	m.restartChoosers(l.sess.Profile)
+	m.restartChoosersLocked(l)
 	l.noteLocked(now, KindControl, entry)
 	m.tellLocked(l, ControlTaken)
 	if breakOff || breakReads {
@@ -422,7 +422,7 @@ func (m *Manager) untakeLocked(l *live, turn uint64) {
 	}
 	l.human, l.holder, l.humanHelpEpoch = false, "", 0
 	l.takeCancel()
-	m.restartChoosers(l.sess.Profile)
+	m.restartChoosersLocked(l)
 	if m.live[l.sess.Profile] == l {
 		l.noteLocked(m.now(), KindControl, controlHandedBack)
 		if l.sess.State.Live() { // else its final event is next
@@ -687,7 +687,7 @@ func (m *Manager) runRelease(l *live, id string, gen uint64) {
 func (m *Manager) endReleaseLocked(l *live, id string) {
 	l.human, l.holder, l.humanHelpEpoch, l.releasing = false, "", 0, false
 	l.lastActivity = m.now()
-	m.restartChoosers(l.sess.Profile)
+	m.restartChoosersLocked(l)
 	// Only now, the clipboard emptied and agents let back in, may the
 	// gate record again (PROJ-23): never while the person's control is
 	// still ending. A session stopped meanwhile has nothing to record.
