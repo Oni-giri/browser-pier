@@ -75,6 +75,43 @@ type TextIn struct {
 	Offset   int
 }
 
+// ContentIn is the input of the content endpoint's text formats.
+type ContentIn struct {
+	// Format is "outline" (snapshot's, PROJ-167), "markdown" or
+	// "readability".
+	Format string
+	// MaxChars is a pointer: for outline, 0 is only the URL and title and
+	// nil the default; for the others, nil and 0 are the default.
+	MaxChars *int
+	// Offset is for markdown and readability, Diff for outline.
+	Offset int
+	Diff   bool
+}
+
+// Content reads the active tab in one of the text formats: outline is
+// snapshot, as it is (its budget, refs, diff baseline, allow-list and
+// Visual-mode refusal), so reading it counts as a snapshot; markdown and
+// readability are Text.
+func (t *Tools) Content(ctx context.Context, s sessions.Session, who Caller, in ContentIn) (string, error) {
+	switch in.Format {
+	case "outline":
+		if in.Offset != 0 {
+			return "", &Error{Status: 400, Msg: "offset: not with format outline"}
+		}
+		return t.Snapshot(ctx, s, who, SnapshotIn{MaxChars: in.MaxChars, Diff: in.Diff})
+	case "markdown", "readability":
+		if in.Diff {
+			return "", &Error{Status: 400, Msg: "diff: only with format outline"}
+		}
+		limit := 0
+		if in.MaxChars != nil {
+			limit = *in.MaxChars
+		}
+		return t.Text(ctx, s, who, TextIn{Format: in.Format, MaxChars: limit, Offset: in.Offset})
+	}
+	return "", &Error{Status: 400, Msg: "format: outline, markdown, readability, screenshot or pdf"}
+}
+
 // errContentVisual refuses what needs CDP in Visual mode.
 var errContentVisual = &Error{Status: http.StatusConflict, Msg: "Markdown, readability text and PDF read the page over CDP, which nothing may attach to in Visual mode. Use format screenshot, or restart the browser with mode api"}
 
@@ -88,7 +125,7 @@ func (t *Tools) Text(ctx context.Context, s sessions.Session, who Caller, in Tex
 	}
 	switch {
 	case in.Format != "markdown" && in.Format != "readability":
-		return "", &Error{Status: 400, Msg: "format: markdown, readability, screenshot or pdf"}
+		return "", &Error{Status: 400, Msg: "format: outline, markdown, readability, screenshot or pdf"}
 	case limit < 1 || limit > MaxContentChars:
 		return "", &Error{Status: 400, Msg: fmt.Sprintf("max_chars: want 1 to %d", MaxContentChars)}
 	case in.Offset < 0:
@@ -104,7 +141,7 @@ func (t *Tools) Text(ctx context.Context, s sessions.Session, who Caller, in Tex
 			return "", err
 		}
 		defer release()
-		root, cut, base, header, err := c.readTree(c.lease.Ctx, in.Format == "markdown")
+		root, cut, base, pageURL, title, err := c.readTree(c.lease.Ctx, in.Format == "markdown")
 		if err != nil {
 			return "", err
 		}
@@ -156,13 +193,10 @@ func (t *Tools) Text(ctx context.Context, s sessions.Session, who Caller, in Tex
 		if full && end >= total {
 			trailer = strings.TrimSpace(trailer + fmt.Sprintf(" The page has more than BrowserPier renders (%s characters); use find for the rest.", thousands(total)))
 		}
-		text := header
-		if in.Offset == 0 && part != "" {
-			text += "\n\n" + part
-		} else if part != "" {
-			text += "\n\n…\n" + part
+		if in.Offset > 0 && part != "" {
+			part = "…\n" + part
 		}
-		return c.result(source, text, trailer), nil
+		return c.pageResult(source, pageURL, title, in.Format, part, trailer, true), nil
 	})
 }
 
@@ -215,29 +249,30 @@ type contentFrame struct {
 }
 
 // readTree takes a DOM snapshot of the active tab and turns what it lays
-// out into a pagetext tree. The tab's document is checked before and
-// after: a snapshot that straddles a navigation is taken again, once.
-// When resolveFrames is true, out-of-process iframe origins are resolved
-// via DOM.describeNode and Target.getTargets.
-func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node, bool, *url.URL, string, error) {
+// out into a pagetext tree, with the page's URL and title. The tab's
+// document is checked before and after: a snapshot that straddles a
+// navigation is taken again, once. When resolveFrames is true,
+// out-of-process iframe origins are resolved via DOM.describeNode and
+// Target.getTargets.
+func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node, bool, *url.URL, string, string, error) {
 	for try := 0; ; try++ {
 		_, before, _, err := c.frameTree(ctx, c.tgt)
 		if err != nil {
-			return nil, false, nil, "", err
+			return nil, false, nil, "", "", err
 		}
 		d, err := c.readContentDOM(ctx)
 		if err != nil {
-			return nil, false, nil, "", err
+			return nil, false, nil, "", "", err
 		}
 		_, after, _, err := c.frameTree(ctx, c.tgt)
 		if err != nil {
-			return nil, false, nil, "", err
+			return nil, false, nil, "", "", err
 		}
 		if before != after {
 			if try == 0 {
 				continue
 			}
-			return nil, false, nil, "", &Error{Status: http.StatusConflict, Msg: "the page kept changing while it was read; try again"}
+			return nil, false, nil, "", "", &Error{Status: http.StatusConflict, Msg: "the page kept changing while it was read; try again"}
 		}
 		// A Cloudflare challenge (PROJ-120) and viewport bounds for
 		// prioritizing out-of-process iframe lookups are read in the
@@ -248,7 +283,7 @@ func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node
 			c.noteChallenge(pi.CF)
 			view = [4]float64{pi.X, pi.Y, pi.W, pi.H}
 		} else if ctx.Err() != nil {
-			return nil, false, nil, "", err
+			return nil, false, nil, "", "", err
 		}
 		doc := &d.s.Documents[0]
 		pageURL := d.str(doc.DocumentURL)
@@ -256,10 +291,9 @@ func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node
 		if err != nil || !base.IsAbs() {
 			base, _ = url.Parse(pageURL)
 		}
-		header := "URL: " + capText(pageURL, maxHeader) + "\nTitle: " + capText(strings.Join(strings.Fields(d.str(doc.Title)), " "), maxHeader)
 		tree, cut, unresolved, err := contentTree(ctx, d, view)
 		if err != nil {
-			return nil, false, nil, "", err
+			return nil, false, nil, "", "", err
 		}
 		if resolveFrames && len(unresolved) > 0 {
 			frames := make([]frameRef, len(unresolved))
@@ -268,7 +302,7 @@ func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node
 			}
 			c.resolveFrames(ctx, frames)
 			if err := ctx.Err(); err != nil {
-				return nil, false, nil, "", err
+				return nil, false, nil, "", "", err
 			}
 			for i, u := range unresolved {
 				if frames[i].origin != "" {
@@ -277,7 +311,7 @@ func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node
 			}
 		}
 		c.title = d.str(doc.Title)
-		return tree, cut, base, header, nil
+		return tree, cut, base, pageURL, c.title, nil
 	}
 }
 
