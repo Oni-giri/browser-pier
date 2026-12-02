@@ -125,6 +125,10 @@ func TestSessionsFrom060KeepAllButTheirUnknownScreen(t *testing.T) {
 		t.Fatalf("%d profiles", len(profiles))
 	}
 	for name, row := range rows(t, d, "profiles", "name") {
+		if row["import_state"] != "" {
+			t.Errorf("%s: import_state = %v, want empty", name, row["import_state"])
+		}
+		delete(row, "import_state")
 		if !maps.Equal(row, profiles[name]) {
 			t.Errorf("a profile changed:\n%v\n%v", profiles[name], row)
 		}
