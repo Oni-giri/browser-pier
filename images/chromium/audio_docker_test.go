@@ -101,13 +101,21 @@ window.stopTone = async () => {
 				t.Errorf("pulseaudio inherited %s:\n%s", forbidden, envOut)
 			}
 		}
-		// Runtime module loading must be blocked (--disallow-module-loading).
+		// Verify SO_PEERCRED auth works for the browser UID before checking
+		// that runtime module loading is blocked (--disallow-module-loading).
+		infoOut, err := exec.Command("docker", "exec",
+			"-e", "PULSE_SERVER=unix:"+pulseDir+"/native",
+			"-e", "PULSE_CLIENTCONFIG="+pulseDir+"/client.conf",
+			b.name, "pactl", "info").CombinedOutput()
+		if err != nil {
+			t.Fatalf("pactl info failed: %v\n%s", err, infoOut)
+		}
 		out, err := exec.Command("docker", "exec",
 			"-e", "PULSE_SERVER=unix:"+pulseDir+"/native",
 			"-e", "PULSE_CLIENTCONFIG="+pulseDir+"/client.conf",
 			b.name, "pactl", "load-module", "module-null-sink").CombinedOutput()
-		if err == nil {
-			t.Fatalf("pactl load-module succeeded despite --disallow-module-loading: %s", out)
+		if err == nil || !strings.Contains(string(out), "Module initialization failed") {
+			t.Fatalf("pactl load-module: err=%v out=%q; want Module initialization failed", err, out)
 		}
 	})
 
@@ -179,11 +187,11 @@ window.stopTone = async () => {
 			rm -f /tmp/cap.ogg /tmp/cap.pcm
 			timeout -s INT %d env PULSE_SERVER=unix:%s/native PULSE_CLIENTCONFIG=%s/client.conf \
 				gst-launch-1.0 -q -e pulsesrc device=browserpier_sink.monitor ! \
-				audio/x-raw,rate=48000,channels=2 ! opusenc ! oggmux ! fdsink fd=1 > /tmp/cap.ogg || true
+				audio/x-raw,rate=48000,channels=2 ! opusenc ! oggmux ! filesink location=/tmp/cap.ogg || true
 			sz=$(stat -c%%s /tmp/cap.ogg)
 			echo "OGG_SIZE=$sz"
 			gst-launch-1.0 -q filesrc location=/tmp/cap.ogg ! oggdemux ! opusdec ! \
-				audio/x-raw,format=S16LE,rate=48000,channels=2 ! fdsink fd=1 > /tmp/cap.pcm
+				audio/x-raw,format=S16LE,rate=48000,channels=2 ! filesink location=/tmp/cap.pcm
 		`, secs, pulseDir, pulseDir)
 		out := docker(t, "exec", b.name, "sh", "-c", script)
 		for _, line := range strings.Split(out, "\n") {
@@ -268,6 +276,31 @@ window.stopTone = async () => {
 	t.Run("pulseaudio crash recovery and login survival", func(t *testing.T) {
 		token := s.Login(t, p)
 
+		// Ensure AudioService is live before killing PulseAudio so watchAudio's
+		// pidfd signal + respawn path is exercised deterministically.
+		p.Navigate("file:///tmp/bp-audio-test.html")
+		evalGesture(t, `window.startTone(440)`)
+
+		audioPID := func() string {
+			out, err := exec.Command("docker", "exec", b.name, "sh", "-c", `
+				for p in /proc/[0-9]*/cmdline; do
+					if tr '\0 ' '\n\n' < "$p" 2>/dev/null | grep -qx -- '--utility-sub-type=audio.mojom.AudioService'; then
+						basename "$(dirname "$p")"
+						exit 0
+					fi
+				done
+				exit 1
+			`).Output()
+			if err != nil {
+				return ""
+			}
+			return strings.TrimSpace(string(out))
+		}
+		oldAudio := audioPID()
+		if oldAudio == "" {
+			t.Fatal("AudioService not running before PulseAudio crash test")
+		}
+
 		paPID := func() string {
 			out, err := exec.Command("docker", "exec", b.name, "sh", "-c", `
 				for p in /proc/[0-9]*/comm; do
@@ -289,18 +322,25 @@ window.stopTone = async () => {
 		}
 		docker(t, "exec", b.name, "kill", "-9", oldPA)
 
-		// watchAudio should restart PulseAudio with a new PID and recreate its socket.
+		// Wait until watchAudio has both restarted PulseAudio (accepting pactl
+		// info on the new socket) AND signalled/terminated the stale
+		// AudioService, avoiding any race with waitFor's 100ms poll window.
 		deadline := time.Now().Add(10 * time.Second)
 		var newPA string
 		for {
 			newPA = paPID()
-			if newPA != "" && newPA != oldPA {
-				if _, err := exec.Command("docker", "exec", b.name, "test", "-S", pulseDir+"/native").CombinedOutput(); err == nil {
+			if newPA != "" && newPA != oldPA && strings.Contains(b.logs(), "signalled Chromium AudioService") {
+				_, pactlErr := exec.Command("docker", "exec",
+					"-e", "PULSE_SERVER=unix:"+pulseDir+"/native",
+					"-e", "PULSE_CLIENTCONFIG="+pulseDir+"/client.conf",
+					b.name, "pactl", "info").CombinedOutput()
+				_, oldAlive := exec.Command("docker", "exec", b.name, "test", "-d", "/proc/"+oldAudio).CombinedOutput()
+				if pactlErr == nil && oldAlive != nil {
 					break
 				}
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("PulseAudio did not recover after SIGKILL (old=%s, new=%s)\n%s", oldPA, newPA, b.logs())
+				t.Fatalf("PulseAudio / AudioService did not recover after SIGKILL (oldPA=%s newPA=%s oldAudio=%s)\n%s", oldPA, newPA, oldAudio, b.logs())
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
