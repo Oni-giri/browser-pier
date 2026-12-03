@@ -20,13 +20,13 @@ import (
 func TestChromiumEnvPointsAccessibilityAtTheSessionBus(t *testing.T) {
 	bus := &sessionBus{dir: "/tmp/browserpier-bus-1000"}
 	addr := "unix:path=/tmp/browserpier-bus-1000/bus"
-	api := chromiumEnv(nil, nil, bus, false)
+	api := chromiumEnv(nil, nil, bus, nil, false)
 	if slices.ContainsFunc(api, func(e string) bool {
 		return strings.HasPrefix(e, "AT_SPI_") || strings.HasPrefix(e, "ACCESSIBILITY_")
 	}) {
 		t.Fatalf("API mode's environment has accessibility: %q", api)
 	}
-	vis := chromiumEnv(nil, nil, bus, true)
+	vis := chromiumEnv(nil, nil, bus, nil, true)
 	if !slices.Equal(vis, append(slices.Clone(api), "AT_SPI_BUS_ADDRESS="+addr, "ACCESSIBILITY_ENABLED=1")) {
 		t.Fatalf("Visual mode's environment: %q", vis)
 	}
@@ -34,7 +34,7 @@ func TestChromiumEnvPointsAccessibilityAtTheSessionBus(t *testing.T) {
 		t.Fatalf("the accessibility bus isn't the session bus: %q", vis)
 	}
 	// No bus, no address of one.
-	if slices.ContainsFunc(chromiumEnv(nil, nil, nil, true), func(e string) bool { return strings.HasPrefix(e, "AT_SPI_") }) {
+	if slices.ContainsFunc(chromiumEnv(nil, nil, nil, nil, true), func(e string) bool { return strings.HasPrefix(e, "AT_SPI_") }) {
 		t.Fatal("an accessibility bus address with no bus")
 	}
 }

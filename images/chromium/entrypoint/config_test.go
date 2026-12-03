@@ -77,7 +77,7 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 // TestChromiumEnv: Mesa starts no thread before Chromium's GPU sandbox
 // does, which it can only do in a single-threaded process (PROJ-165).
 func TestChromiumEnv(t *testing.T) {
-	env := chromiumEnv([]string{"PATH=/usr/bin"}, nil, nil, false)
+	env := chromiumEnv([]string{"PATH=/usr/bin"}, nil, nil, nil, false)
 	for _, want := range []string{"LP_NUM_THREADS=0", "MESA_SHADER_CACHE_DISABLE=true"} {
 		if !slices.Contains(env, want) {
 			t.Errorf("Chromium's environment lacks %s: %v", want, env)
@@ -134,16 +134,16 @@ func TestChromiumArgs(t *testing.T) {
 			t.Errorf("%s: the GPU sandbox failing must be fatal", a)
 		}
 	}
-	// One --disable-features, since Chromium reads only the last one, with
-	// every feature the image turns off (PROJ-160); none enabled. Memory
-	// isn't saved by weakening site isolation or the sandbox.
-	var disable []string
+	// One --disable-features and one --enable-features, since Chromium reads
+	// only the last of each (PROJ-160). Memory isn't saved by weakening site
+	// isolation or the sandbox; AudioServiceSandbox strengthens the sandbox.
+	var disable, enable []string
 	for _, a := range args {
 		if f, ok := strings.CutPrefix(a, "--disable-features="); ok {
 			disable = append(disable, f)
 		}
-		if strings.HasPrefix(a, "--enable-features") {
-			t.Errorf("must not pass %s", a)
+		if f, ok := strings.CutPrefix(a, "--enable-features="); ok {
+			enable = append(enable, f)
 		}
 		for _, banned := range []string{"--renderer-process-limit", "--single-process", "--js-flags",
 			"--disable-site-isolation-trials", "--process-per-site"} {
@@ -160,6 +160,12 @@ func TestChromiumArgs(t *testing.T) {
 	}
 	if got := strings.Split(disable[0], ","); !slices.Equal(got, []string{"BackForwardCache"}) {
 		t.Errorf("--disable-features=%s, want BackForwardCache", disable[0])
+	}
+	if len(enable) != 1 {
+		t.Fatalf("%d --enable-features switches, want exactly one: %q", len(enable), enable)
+	}
+	if got := strings.Split(enable[0], ","); !slices.Equal(got, []string{"AudioServiceSandbox"}) {
+		t.Errorf("--enable-features=%s, want AudioServiceSandbox", enable[0])
 	}
 	if slices.Contains(args, "--disable-dev-shm-usage") {
 		t.Error("--disable-dev-shm-usage without a small /dev/shm")
@@ -199,7 +205,7 @@ func TestChromiumArgsByMode(t *testing.T) {
 	bus := &sessionBus{dir: "/tmp/browserpier-bus-1000"}
 	envBefore := []string{"DISPLAY=:99", "TZ=Europe/Riga", "LANGUAGE=lv_LV:lv", "LANG=lv_LV.UTF-8",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/browserpier-bus-1000/bus", "LP_NUM_THREADS=0", "MESA_SHADER_CACHE_DISABLE=true"}
-	if got := chromiumEnv(nil, where.env(), bus, false); !slices.Equal(got, envBefore) {
+	if got := chromiumEnv(nil, where.env(), bus, nil, false); !slices.Equal(got, envBefore) {
 		t.Fatalf("API mode's environment: %q", got)
 	}
 
@@ -208,7 +214,7 @@ func TestChromiumArgsByMode(t *testing.T) {
 	if got := chromiumArgs(vis, false); !slices.Equal(got, append(slices.Clone(before), "--force-renderer-accessibility=basic")) {
 		t.Fatalf("Visual mode: %q", got)
 	}
-	got := chromiumEnv(nil, where.env(), bus, true)
+	got := chromiumEnv(nil, where.env(), bus, nil, true)
 	if want := append(slices.Clone(envBefore), "AT_SPI_BUS_ADDRESS=unix:path=/tmp/browserpier-bus-1000/bus", "ACCESSIBILITY_ENABLED=1"); !slices.Equal(got, want) {
 		t.Fatalf("Visual mode's environment: %q", got)
 	}

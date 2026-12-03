@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -164,8 +165,14 @@ func run(log *slog.Logger) error {
 	defer bus.stop()
 	defer portal.close()
 
+	audio, err := startAudio(ctx, os.Getuid())
+	if err != nil {
+		return err
+	}
+	defer audio.stop()
+
 	chromium := exec.Command(chromiumBinary, chromiumArgs(cfg, smallShm())...)
-	chromium.Env = chromiumEnv(os.Environ(), where.env(), bus, cfg.Visual)
+	chromium.Env = chromiumEnv(os.Environ(), where.env(), bus, audio, cfg.Visual)
 	fatal, err := watchFatal(chromium, func(msg string) { log.Warn(msg) })
 	if err != nil {
 		return fmt.Errorf("start Chromium: %w", err)
@@ -180,6 +187,15 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("start Chromium: %w", err)
 	}
 	portal.setBrowser(browser.pid)
+	_, browserStart, _ := procTree{root: "/proc"}.stat(browser.pid)
+	audioStopping := make(chan struct{})
+	audioWatchDone := watchAudio(ctx, log, audio, audioBrowser{pid: browser.pid, start: browserStart}, audioStopping)
+	stopAudioWatch := sync.OnceFunc(func() {
+		close(audioStopping)
+		<-audioWatchDone
+	})
+	defer stopAudioWatch()
+
 	cdp := &http.Client{Timeout: time.Second}
 	if err := waitFor(ctx, browser, 30*time.Second, func() bool {
 		resp, err := cdp.Get("http://" + cdpAddr + "/json/version")
@@ -195,12 +211,14 @@ func run(log *slog.Logger) error {
 			exited = true
 		default:
 		}
+		stopAudioWatch()
 		reason := giveUp(fatal, ended, exited, func() { _ = stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus) })
 		return fmt.Errorf("chromium: %w%s", err, reason)
 	}
 
 	ln, err := listenControl(cfg.ControlSocket)
 	if err != nil {
+		stopAudioWatch()
 		_ = stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus)
 		return err
 	}
@@ -222,6 +240,7 @@ func run(log *slog.Logger) error {
 
 	if !waitEnd(ctx, log, browser, bus) {
 		ended := time.Now()
+		stopAudioWatch()
 		_ = srv.Close()
 		portal.browserExited()
 		why := ""
@@ -232,6 +251,7 @@ func run(log *slog.Logger) error {
 	}
 
 	log.Info("stopping: closing Chromium", "timeout", cfg.StopTimeout)
+	stopAudioWatch()
 	_ = srv.Close()
 	if err := stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus); err != nil {
 		return err

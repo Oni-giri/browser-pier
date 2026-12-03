@@ -27,6 +27,20 @@ var disabledFeatures = []string{
 	"BackForwardCache",
 }
 
+// enabledFeatures are the Chromium features the image turns on, all in
+// chromiumArgs' one --enable-features: Chromium reads only the last
+// --enable-features it is given. Each must be in the Dockerfile's feature
+// check, which fails the build if the name is no longer a string in
+// Chromium's binary.
+var enabledFeatures = []string{
+	// On Linux Chromium launches audio.mojom.AudioService unsandboxed
+	// (--service-sandbox-type=none) by default. Enabling its sandbox puts
+	// it under Chromium's own audio seccomp-BPF filter with zero
+	// capabilities (CapEff: 0, Seccomp_filters: 2) while talking to the
+	// container's PulseAudio null sink.
+	"AudioServiceSandbox",
+}
+
 // chromiumArgs is Chromium's command line. It never includes
 // --enable-automation, --headless or --no-sandbox, and spoofs nothing.
 // smallShm is set when /dev/shm is too small for Chromium's shared memory.
@@ -39,6 +53,7 @@ func chromiumArgs(c config, smallShm bool) []string {
 		"--password-store=basic",
 		"--disable-blink-features=AutomationControlled",
 		"--disable-features=" + strings.Join(disabledFeatures, ","),
+		"--enable-features=" + strings.Join(enabledFeatures, ","),
 		// No GPU in the container: WebGL runs on Mesa's llvmpipe, through
 		// ANGLE's default OpenGL backend over GLX, as on a Linux desktop
 		// without a GPU driver. One renderer, no fallback: if llvmpipe can't
