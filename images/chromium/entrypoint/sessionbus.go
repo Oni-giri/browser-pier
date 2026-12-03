@@ -224,14 +224,14 @@ func busGone(b *sessionBus) bool {
 }
 
 // chromiumEnv is Chromium's environment: the entrypoint's own, the
-// display, the location's, the bus's address, Mesa's settings (mesaEnv),
-// and in Visual mode (visual) the accessibility's pointer to the same bus
-// (a11yEnv, PROJ-150). The addresses go to Chromium only, never into the
-// entrypoint's environment (base), which Xvfb, JWM, xdotool and GStreamer
-// get.
-func chromiumEnv(base, geo []string, bus *sessionBus, visual bool) []string {
+// display, the location's, the bus's address, the audio server's socket
+// (audio.env), Mesa's settings (mesaEnv), and in Visual mode (visual) the
+// accessibility's pointer to the same bus (a11yEnv, PROJ-150). The bus and
+// audio addresses go to Chromium only, never into the entrypoint's
+// environment (base), which Xvfb, JWM, xdotool and video GStreamer get.
+func chromiumEnv(base, geo []string, bus *sessionBus, audio *audioServer, visual bool) []string {
 	env := append(append([]string{}, base...), "DISPLAY="+display)
-	env = append(append(append(env, geo...), bus.env()...), mesaEnv()...)
+	env = append(append(append(append(env, geo...), bus.env()...), audio.env()...), mesaEnv()...)
 	if visual && bus != nil {
 		env = append(env, a11yEnv(bus.address())...)
 	}

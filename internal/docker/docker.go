@@ -81,8 +81,10 @@ const (
 // small grid (GET /grid) for an agent's screen watches, and has /tree say,
 // when asked, whether it read the whole of one document, for its text
 // watches (PROJ-214): an older one answers neither, so those watches would
-// never fire.
-const Spec = "15"
+// never fire; 16 adds a locked-down per-container PulseAudio null sink and
+// enables Chromium's AudioServiceSandbox so every browser has sound output
+// under Chromium's audio seccomp sandbox.
+const Spec = "16"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker

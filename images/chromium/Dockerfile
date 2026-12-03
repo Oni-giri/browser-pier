@@ -29,22 +29,42 @@ RUN mkdir -p /pkg/DEBIAN \
       > /pkg/DEBIAN/control \
  && dpkg-deb --root-owner-group --build /pkg /no-terminal.deb
 
+# pulseaudio depends on libasound2-plugins (for legacy ALSA clients), which
+# pulls in libavcodec61 and ~80 MiB of video codecs. Chromium's native
+# PulseAudio client and GStreamer's pulsesrc talk to PulseAudio directly, so
+# this empty stand-in satisfies dpkg without pulling in unused codecs.
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS no-alsa-plugins
+RUN mkdir -p /pkg/DEBIAN \
+ && printf '%s\n' \
+      'Package: browserpier-no-alsa-plugins' 'Version: 1' 'Architecture: all' \
+      'Maintainer: BrowserPier <https://github.com/Oni-giri/browser-pier>' \
+      'Provides: libasound2-plugins' \
+      'Description: stands in for libasound2-plugins for pulseaudio' \
+      ' Chromium and GStreamer speak PulseAudio directly, without ALSA plugins.' \
+      > /pkg/DEBIAN/control \
+ && dpkg-deb --root-owner-group --build /pkg /no-alsa-plugins.deb
+
 FROM debian:trixie-slim
 COPY --from=no-terminal /no-terminal.deb /tmp/
-# The stand-in goes first, so apt doesn't pick a terminal for jwm.
+COPY --from=no-alsa-plugins /no-alsa-plugins.deb /tmp/
+# The stand-ins go first, so apt doesn't pick a terminal for jwm or
+# libasound2-plugins for pulseaudio. pulseaudio also runs adduser in postinst,
+# so it must be installed here, before libnss-unknown below.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends /tmp/no-terminal.deb \
+ && apt-get install -y --no-install-recommends /tmp/no-terminal.deb /tmp/no-alsa-plugins.deb \
  && apt-get install -y --no-install-recommends \
-      chromium chromium-l10n xvfb xdotool xclip jwm dbus-daemon \
+      chromium chromium-l10n xvfb xdotool xclip jwm dbus-daemon pulseaudio \
       libgl1 libglx-mesa0 \
       gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
       fonts-liberation fonts-dejavu-core fonts-noto-color-emoji fonts-noto-cjk \
       ca-certificates tzdata \
       apparmor \
- && rm -rf /var/lib/apt/lists/* /tmp/no-terminal.deb \
+ && rm -rf /var/lib/apt/lists/* /tmp/no-terminal.deb /tmp/no-alsa-plugins.deb \
  && for t in x-terminal-emulator xterm urxvt rxvt gnome-terminal konsole; do \
       ! command -v "$t" >/dev/null || { echo "a terminal emulator was installed: $t"; exit 1; }; done
-RUN command -v dbus-daemon >/dev/null || { echo "dbus-daemon is missing"; exit 1; }
+RUN command -v dbus-daemon >/dev/null || { echo "dbus-daemon is missing"; exit 1; } \
+ && command -v pulseaudio >/dev/null || { echo "pulseaudio is missing"; exit 1; } \
+ && printf 'autospawn = no\nenable-shm = yes\nenable-memfd = yes\n' > /etc/pulse/client.conf
 # The session bus (entrypoint/sessionbus.go) is the entrypoint's own
 # dbus-daemon, and the file chooser portal on it is the entrypoint
 # (portal.go). Nothing else may answer for the portal: no
@@ -72,7 +92,7 @@ RUN for t in xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-gnome 
 # Visual mode's element tree (PROJ-150) needs Chromium's AT-SPI bridge
 # (libatk-bridge, a dependency of chromium); it talks over the session bus
 # above, which carries the accessibility tree in Visual mode.
-RUN for el in ximagesrc videoconvert videoscale x264enc mp4mux fdsink; do gst-inspect-1.0 "$el" >/dev/null || { echo "missing GStreamer element $el"; exit 1; }; done \
+RUN for el in ximagesrc videoconvert videoscale x264enc mp4mux fdsink pulsesrc opusenc oggmux audioconvert audioresample; do gst-inspect-1.0 "$el" >/dev/null || { echo "missing GStreamer element $el"; exit 1; }; done \
  && { command -v xclip >/dev/null || { echo "missing xclip, the live view's clipboard box"; exit 1; }; } \
  && { command -v xdotool >/dev/null || { echo "missing xdotool, Visual mode's input"; exit 1; }; } \
  && { ls /usr/lib/*/libatk-bridge-2.0.so.0 >/dev/null || { echo "missing libatk-bridge"; exit 1; }; } \
@@ -81,9 +101,9 @@ RUN for el in ximagesrc videoconvert videoscale x264enc mp4mux fdsink; do gst-in
  && for sw in user-data-dir remote-debugging-port password-store disable-blink-features ignore-gpu-blocklist disable-gpu-compositing gpu-sandbox-failures-fatal \
                proxy-bypass-list webrtc-ip-handling-policy disable-component-update disable-background-networking no-first-run \
                no-default-browser-check hide-crash-restore-bubble noerrdialogs window-position window-size disable-dev-shm-usage proxy-server host-resolver-rules \
-               disable-features force-renderer-accessibility; do \
+               disable-features enable-features force-renderer-accessibility; do \
       LC_ALL=C grep -qaxF -- "$sw" /tmp/strings || { echo "chromium binary lacks --$sw"; exit 1; }; done \
- && for feature in BackForwardCache; do \
+ && for feature in BackForwardCache kAudioServiceSandbox; do \
       LC_ALL=C grep -qaxF -- "$feature" /tmp/strings || { echo "chromium binary lacks the feature $feature"; exit 1; }; done \
  && rm /tmp/strings
 

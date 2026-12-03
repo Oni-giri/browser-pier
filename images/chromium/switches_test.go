@@ -55,9 +55,10 @@ func TestSwitchListMatchesFlags(t *testing.T) {
 		}
 	}
 
-	// The features chromiumArgs turns off (disabledFeatures) and the
-	// Dockerfile's `for feature in …; do` list are the same (PROJ-160). The
-	// list names each as the binary stores it, which for some is "kName".
+	// The features chromiumArgs turns off (disabledFeatures) and turns on
+	// (enabledFeatures) together match the Dockerfile's `for feature in …; do`
+	// list. The list names each as the binary stores it, which for some is
+	// "kName".
 	m = regexp.MustCompile(`(?s)for feature in (.*?); do`).FindSubmatch(dockerfile)
 	if m == nil {
 		t.Fatal("no `for feature in …; do` feature list in the Dockerfile")
@@ -69,18 +70,22 @@ func TestSwitchListMatchesFlags(t *testing.T) {
 		}
 		checked = append(checked, f)
 	}
-	list := regexp.MustCompile(`(?s)var disabledFeatures = \[\]string\{(.*?)\n}`).FindSubmatch(flags)
-	if list == nil {
-		t.Fatal("no disabledFeatures in flags.go")
+	parseFeatures := func(varName string) []string {
+		list := regexp.MustCompile(`(?s)var ` + varName + ` = \[\]string\{(.*?)\n}`).FindSubmatch(flags)
+		if list == nil {
+			t.Fatalf("no %s in flags.go", varName)
+		}
+		var out []string
+		for _, f := range regexp.MustCompile(`(?m)^\s*"([A-Za-z0-9]+)",`).FindAllSubmatch(list[1], -1) {
+			out = append(out, string(f[1]))
+		}
+		if len(out) == 0 {
+			t.Fatalf("found no feature in %s; is the pattern stale?", varName)
+		}
+		return out
 	}
-	var disabled []string
-	for _, f := range regexp.MustCompile(`(?m)^\s*"([A-Za-z0-9]+)",`).FindAllSubmatch(list[1], -1) {
-		disabled = append(disabled, string(f[1]))
-	}
-	if len(disabled) == 0 {
-		t.Fatal("found no feature in disabledFeatures; is the pattern stale?")
-	}
-	if !slices.Equal(checked, disabled) {
-		t.Errorf("the Dockerfile checks the features %v, chromiumArgs turns off %v", checked, disabled)
+	want := append(parseFeatures("disabledFeatures"), parseFeatures("enabledFeatures")...)
+	if !slices.Equal(checked, want) {
+		t.Errorf("the Dockerfile checks the features %v, chromiumArgs configures %v", checked, want)
 	}
 }
