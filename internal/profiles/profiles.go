@@ -96,6 +96,10 @@ type Profile struct {
 	// control. Off by default; only the admin sets it, never an agent
 	// (an agent that could turn it off would hide what it did).
 	Record bool
+	// AllowSoundCapture lets agents capture a profile's sound. Off by
+	// default; only the admin sets it in the web UI, never an agent or
+	// an archive import.
+	AllowSoundCapture bool
 	// Site is the profile's main site as set, a hostname such as
 	// mail.google.com: its favicon is the profile's icon. Optional.
 	Site string
@@ -236,7 +240,7 @@ func NewStore(db *sql.DB) *Store { return &Store{db: db, now: time.Now} }
 
 const columns = `name, default_mode, auto_stop_minutes, screen_width, screen_height, proxy, handoff_policy, created_at, updated_at,
 	tz_override, locale_override, geo_country, geo_time_zone, geo_ip, geo_checked_at, local_network,
-	site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state`
+	site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state, allow_sound_capture`
 
 // Create adds a new profile. SiteInferred and StickyToken are kept as
 // given, for an imported profile; a profile without a token gets one.
@@ -278,11 +282,11 @@ func (s *Store) create(ctx context.Context, p Profile, state ImportState) (Profi
 	p.ImportState = state
 	res, err := s.db.ExecContext(ctx, `INSERT INTO profiles (name, default_mode, auto_stop_minutes, screen_width, screen_height,
 		proxy, handoff_policy, created_at, updated_at, tz_override, locale_override, local_network,
-		site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state, allow_sound_capture) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (name) DO NOTHING`,
 		p.Name, p.DefaultMode, int(p.AutoStop/time.Minute), p.Width, p.Height, p.Proxy, p.HandoffPolicy,
 		now.UnixMilli(), now.UnixMilli(), p.TimeZone, p.Locale, p.LocalNetwork,
-		p.Site, p.SiteInferred, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.StickyToken, string(state))
+		p.Site, p.SiteInferred, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.StickyToken, string(state), p.AllowSoundCapture)
 	if err != nil {
 		return Profile{}, err
 	}
@@ -302,9 +306,9 @@ func (s *Store) Update(ctx context.Context, p Profile) (Profile, error) {
 	now := s.now().Truncate(time.Millisecond)
 	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET default_mode = ?, auto_stop_minutes = ?, screen_width = ?,
 		screen_height = ?, proxy = ?, handoff_policy = ?, tz_override = ?, locale_override = ?, local_network = ?,
-		site = ?, icon_glyph = ?, icon_color = ?, block_ads = ?, record_sessions = ?, updated_at = ? WHERE name = ?`,
+		site = ?, icon_glyph = ?, icon_color = ?, block_ads = ?, record_sessions = ?, allow_sound_capture = ?, updated_at = ? WHERE name = ?`,
 		p.DefaultMode, int(p.AutoStop/time.Minute), p.Width, p.Height, p.Proxy, p.HandoffPolicy, p.TimeZone, p.Locale, p.LocalNetwork,
-		p.Site, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, now.UnixMilli(), p.Name)
+		p.Site, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.AllowSoundCapture, now.UnixMilli(), p.Name)
 	if err != nil {
 		return Profile{}, err
 	}
@@ -391,7 +395,7 @@ func scan(row interface{ Scan(...any) error }) (Profile, error) {
 	var created, updated, checked int64
 	err := row.Scan(&p.Name, &p.DefaultMode, &autoStop, &p.Width, &p.Height, &p.Proxy, &p.HandoffPolicy, &created, &updated,
 		&p.TimeZone, &p.Locale, &p.Location.Country, &p.Location.TimeZone, &p.Location.IP, &checked, &p.LocalNetwork,
-		&p.Site, &p.SiteInferred, &p.IconGlyph, &p.IconColor, &p.BlockAds, &p.Record, &p.StickyToken, &p.ImportState)
+		&p.Site, &p.SiteInferred, &p.IconGlyph, &p.IconColor, &p.BlockAds, &p.Record, &p.StickyToken, &p.ImportState, &p.AllowSoundCapture)
 	p.AutoStop = time.Duration(autoStop) * time.Minute
 	p.CreatedAt, p.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
 	if checked != 0 {

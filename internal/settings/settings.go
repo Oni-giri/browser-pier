@@ -13,6 +13,22 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/recording"
 )
 
+// Defaults and bounds for agent sound capture storage ("Space for captures").
+const (
+	DefaultCaptureCapMiB    = 1024 // 1 GiB
+	MinCaptureCapMiB        = 64
+	MaxCaptureCapMiB        = 1 << 20 // 1 TiB
+	CaptureKeepFree         = 1 << 30 // 1 GiB left free on the disk
+	DefaultCaptureRetention = 24 * time.Hour
+)
+
+// CaptureLimits are the storage limits for agent sound captures.
+type CaptureLimits struct {
+	Cap       int64         // bytes, all profiles together
+	KeepFree  int64         // bytes left free on the disk
+	Retention time.Duration // finished captures older than this go
+}
+
 // Settings are the admin's defaults.
 type Settings struct {
 	// DefaultPolicy is the handoff policy new profiles get.
@@ -37,6 +53,10 @@ type Settings struct {
 	// RecordingCapMiB is what all recordings may hold together, in MiB,
 	// from recording.MinCapMiB to MaxCapMiB; 0 for the default.
 	RecordingCapMiB int
+	// CaptureCapMiB is what all agent sound captures may hold together,
+	// in MiB, from MinCaptureCapMiB to MaxCaptureCapMiB; 0 for the
+	// default (1024 MiB). Completely separate from RecordingCapMiB.
+	CaptureCapMiB int
 }
 
 // RecordingLimits are the recordings' limits these settings give.
@@ -55,11 +75,25 @@ func (s Settings) RecordingLimits() recording.Limits {
 	}
 }
 
+// CaptureLimits returns the sound capture storage limits these settings give.
+func (s Settings) CaptureLimits() CaptureLimits {
+	capMiB := s.CaptureCapMiB
+	if capMiB == 0 {
+		capMiB = DefaultCaptureCapMiB
+	}
+	return CaptureLimits{
+		Cap:       int64(capMiB) << 20,
+		KeepFree:  CaptureKeepFree,
+		Retention: DefaultCaptureRetention,
+	}
+}
+
 // defaults are the settings before the admin changes any.
 func defaults() Settings {
 	p := profiles.New("")
 	return Settings{DefaultPolicy: p.HandoffPolicy, DefaultAutoStop: p.AutoStop, DefaultBlockAds: p.BlockAds,
-		RecordingRetentionDays: recording.DefaultRetentionDays, RecordingCapMiB: recording.DefaultCapMiB}
+		RecordingRetentionDays: recording.DefaultRetentionDays, RecordingCapMiB: recording.DefaultCapMiB,
+		CaptureCapMiB: DefaultCaptureCapMiB}
 }
 
 // NewProfile is profiles.New with these defaults applied.
@@ -86,6 +120,9 @@ func (s Settings) Validate() error {
 	if c := s.RecordingCapMiB; c != 0 && (c < recording.MinCapMiB || c > recording.MaxCapMiB) {
 		return fmt.Errorf("recordings cap %d MiB: want %d MiB to %d MiB", s.RecordingCapMiB, recording.MinCapMiB, recording.MaxCapMiB)
 	}
+	if c := s.CaptureCapMiB; c != 0 && (c < MinCaptureCapMiB || c > MaxCaptureCapMiB) {
+		return fmt.Errorf("captures cap %d MiB: want %d MiB to %d MiB", s.CaptureCapMiB, MinCaptureCapMiB, MaxCaptureCapMiB)
+	}
 	return nil
 }
 
@@ -98,6 +135,7 @@ const (
 	keyBlockAds = "ui.default_block_ads"
 	keyRecDays  = "ui.recording_retention_days"
 	keyRecCap   = "ui.recording_cap_mib"
+	keyCapCap   = "ui.capture_cap_mib"
 )
 
 // Store keeps the settings in the database's settings table.
@@ -107,8 +145,8 @@ func New(db *sql.DB) *Store { return &Store{db: db} }
 
 // Get returns the settings, with the defaults for any never saved.
 func (s *Store) Get(ctx context.Context) (Settings, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)`,
-		keyPolicy, keyAutoStop, keyProxy, keyRAM, keyBlockAds, keyRecDays, keyRecCap)
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?)`,
+		keyPolicy, keyAutoStop, keyProxy, keyRAM, keyBlockAds, keyRecDays, keyRecCap, keyCapCap)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -146,6 +184,10 @@ func (s *Store) Get(ctx context.Context) (Settings, error) {
 			if out.RecordingCapMiB, err = strconv.Atoi(v); err != nil {
 				return Settings{}, fmt.Errorf("stored setting %s: %w", k, err)
 			}
+		case keyCapCap:
+			if out.CaptureCapMiB, err = strconv.Atoi(v); err != nil {
+				return Settings{}, fmt.Errorf("stored setting %s: %w", k, err)
+			}
 		}
 	}
 	return out, rows.Err()
@@ -169,6 +211,7 @@ func (s *Store) Save(ctx context.Context, set Settings) error {
 		{keyBlockAds, strconv.FormatBool(set.DefaultBlockAds)},
 		{keyRecDays, strconv.Itoa(set.RecordingRetentionDays)},
 		{keyRecCap, strconv.Itoa(set.RecordingCapMiB)},
+		{keyCapCap, strconv.Itoa(set.CaptureCapMiB)},
 	} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, kv[0], kv[1]); err != nil {
 			return err
