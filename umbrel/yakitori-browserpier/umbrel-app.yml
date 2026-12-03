@@ -6,7 +6,7 @@ storage:
   dataRoot: data
 category: developer
 name: BrowserPier
-version: "0.6.0"
+version: "0.7.0"
 tagline: Persistent browsers your AI agents can borrow
 icon: https://raw.githubusercontent.com/Oni-giri/yakitoris-app-store/master/yakitori-browserpier/icon.svg
 description: >-
@@ -41,14 +41,15 @@ description: >-
   and the docs are at /docs, without an Umbrel login. BrowserPier checks tokens,
   PIN and links itself.
 releaseNotes: >-
-  Optional two-step sign-in with an authenticator app, a webhook that tells
-  you when an agent needs a person, an activity log that outlives the
-  browser, and proxies that give each profile its own exit, with a Test
-  button. File choosers now open a box with the profile's uploads instead of
-  a dialog, and handing back takes effect before it says so. Agents get call
-  ids against double actions, a Visual-mode element tree with click by ref,
-  and exact typing of accents and emoji. Back up your data first: 0.5.x
-  can't open it afterwards. Browsers started by 0.5.x are closed gracefully
+  Import cookies and localStorage from an existing browser into a new or
+  stopped profile (admin-only, offline import), cap restored tabs to 5 on
+  graceful stop with a Start clean option, built-in docs at /docs/ and via
+  MCP read_docs, a new navy pier logo, and an expanded ad-block allowlist
+  for sign-in and checkout flows. Agents get event watches, unified
+  page_content with format: outline and a <page> envelope, faster
+  same-document back/forward, and bounded Take control fairness. Multi-arch
+  amd64 and arm64 images are back on latest. Back up your data first: 0.6.x
+  can't open it afterwards. Browsers started by 0.6.x are closed gracefully
   on the first start, logins kept.
 developer: Oni-giri
 website: https://github.com/Oni-giri/browser-pier
