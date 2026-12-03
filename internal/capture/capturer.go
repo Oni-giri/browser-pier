@@ -389,11 +389,19 @@ func (c *Capturer) SetGate(sessionID string, allow bool, reason Reason) {
 // so files and index.json are complete, keeps the captured files, and returns
 // the finalized CaptureInfo. Do not call while holding a lock that OnEnd acquires.
 func (c *Capturer) Stop(sessionID, reason string) (CaptureInfo, error) {
+	return c.StopCapture(sessionID, "", reason)
+}
+
+// StopCapture stops the active capture for sessionID (requiring its ID to match
+// captureID when captureID is non-empty), waits briefly for finalization so
+// files and index.json are complete, keeps the captured files, and returns the
+// finalized CaptureInfo. Do not call while holding a lock that OnEnd acquires.
+func (c *Capturer) StopCapture(sessionID, captureID, reason string) (CaptureInfo, error) {
 	c.mu.Lock()
 	ac := c.active[sessionID]
 	nowFn := c.nowFn
 	c.mu.Unlock()
-	if ac == nil {
+	if ac == nil || (captureID != "" && ac.id != captureID) {
 		return CaptureInfo{}, ErrNotFound
 	}
 	if reason == "" {
@@ -413,6 +421,75 @@ func (c *Capturer) Stop(sessionID, reason string) (CaptureInfo, error) {
 			return info, nil
 		}
 		return CaptureInfo{ID: ac.id, SessionID: ac.sessionID, Profile: ac.profile, State: StateEnded, StopReason: reason}, nil
+	}
+}
+
+// Cancel requests that the active capture for sessionID (matching captureID
+// when non-empty) stop immediately without blocking, and returns a channel
+// closed once finalization and OnEnd have completed (or nil if no matching
+// capture is active). Safe to call under sessions.Manager.mu.
+func (c *Capturer) Cancel(sessionID, captureID, reason string, gapWhy Reason) <-chan struct{} {
+	c.mu.Lock()
+	ac := c.active[sessionID]
+	nowFn := c.nowFn
+	c.mu.Unlock()
+	if ac == nil || (captureID != "" && ac.id != captureID) {
+		return nil
+	}
+	if reason == "" {
+		reason = "stopped"
+	}
+	ac.requestStop(reason, nowFn(), gapWhy)
+	return ac.done
+}
+
+// WaitSession waits briefly for any active capture on sessionID to finish
+// finalizing. Do not call while holding a lock that OnEnd acquires.
+func (c *Capturer) WaitSession(sessionID string) {
+	c.mu.Lock()
+	ac := c.active[sessionID]
+	c.mu.Unlock()
+	if ac == nil {
+		return
+	}
+	select {
+	case <-ac.done:
+	case <-time.After(stopWaitTimeout):
+	}
+}
+
+// HasProfile reports whether profile currently has any active capture.
+func (c *Capturer) HasProfile(profile string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ac := range c.active {
+		if ac.profile == profile {
+			return true
+		}
+	}
+	return false
+}
+
+// StopProfile stops any active captures for profile and waits briefly for them
+// to finalize. Do not call while holding a lock that OnEnd acquires.
+func (c *Capturer) StopProfile(profile string) {
+	c.mu.Lock()
+	now := c.nowFn()
+	var list []*activeCapture
+	for _, ac := range c.active {
+		if ac.profile == profile {
+			list = append(list, ac)
+		}
+	}
+	c.mu.Unlock()
+	for _, ac := range list {
+		ac.requestStop("profile_deleted", now, Off)
+	}
+	for _, ac := range list {
+		select {
+		case <-ac.done:
+		case <-time.After(stopWaitTimeout):
+		}
 	}
 }
 

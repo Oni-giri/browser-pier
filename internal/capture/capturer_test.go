@@ -763,3 +763,69 @@ func TestCapturerBadStreamNoRoomAndLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestCapturerCancelAndStopHelpers(t *testing.T) {
+	c, st, fb := newTestCapturer(t)
+
+	info, err := c.Start(StartRequest{
+		SessionID: testSess,
+		Profile:   testProf,
+		TokenID:   "tok-1",
+		TokenName: "agent",
+		GateAllow: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := fb.next(t)
+	defer func() { _ = d1.w.Close() }()
+
+	if !c.HasProfile(testProf) || c.HasProfile("other") {
+		t.Fatalf("HasProfile(%q)=%v, HasProfile(other)=%v", testProf, c.HasProfile(testProf), c.HasProfile("other"))
+	}
+	// Mismatched captureID must not stop the active capture.
+	if _, err := c.StopCapture(testSess, "000000000000000000000000", "stopped"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("StopCapture mismatch = %v, want ErrNotFound", err)
+	}
+	if done := c.Cancel(testSess, "000000000000000000000000", "revoked", ""); done != nil {
+		t.Fatal("Cancel with mismatched ID returned non-nil channel")
+	}
+
+	// Matching Cancel stops the capture and WaitSession returns once finalized.
+	done := c.Cancel(testSess, info.ID, "revoked", "")
+	if done == nil {
+		t.Fatal("Cancel returned nil for active capture")
+	}
+	c.WaitSession(testSess)
+	<-done
+	if c.HasProfile(testProf) {
+		t.Fatal("HasProfile still true after Cancel+WaitSession")
+	}
+	got, err := st.GetInSession(testProf, testSess, info.ID)
+	if err != nil || got.State != StateEnded || got.StopReason != "revoked" {
+		t.Fatalf("stored = %+v, err=%v; want ended/revoked", got, err)
+	}
+
+	// StopProfile stops active captures for that profile.
+	info2, err := c.Start(StartRequest{
+		SessionID: testSess,
+		Profile:   testProf,
+		TokenID:   "tok-1",
+		TokenName: "agent",
+		GateAllow: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := fb.next(t)
+	defer func() { _ = d2.w.Close() }()
+
+	c.StopProfile(testProf)
+	if c.HasProfile(testProf) {
+		t.Fatal("HasProfile still true after StopProfile")
+	}
+	got2, err := st.GetInSession(testProf, testSess, info2.ID)
+	if err != nil || got2.State != StateEnded || got2.StopReason != "profile_deleted" {
+		t.Fatalf("stored2 = %+v, err=%v; want ended/profile_deleted", got2, err)
+	}
+}

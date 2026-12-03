@@ -429,6 +429,7 @@ func (m *Manager) untakeLocked(l *live, turn uint64) {
 			m.tellLocked(l, ControlReturned)
 		}
 		m.regateLocked(l)
+		m.recapGateLocked(l)
 	}
 }
 
@@ -698,6 +699,7 @@ func (m *Manager) endReleaseLocked(l *live, id string) {
 			m.tellLocked(l, ControlReturned)
 		}
 		m.regateLocked(l)
+		m.recapGateLocked(l)
 	}
 	close(l.released)
 	m.inputsDone.Broadcast()

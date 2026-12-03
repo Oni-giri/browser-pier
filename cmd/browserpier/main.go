@@ -24,6 +24,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/api"
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/blocklist"
+	"github.com/Oni-giri/browser-pier/internal/capture"
 	"github.com/Oni-giri/browser-pier/internal/config"
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/docker"
@@ -184,6 +185,22 @@ func run(log *slog.Logger) error {
 	defer recorder.Close()
 	mgr.SetRecorder(recorder, recStore)
 	go recStore.Run(ctx, time.Hour)
+	// Agent sound captures: beside profiles/ and recordings/, never inside
+	// profiles/. The folder appears with the first capture.
+	capStore := capture.NewStore(filepath.Join(dataDir, "captures"), log)
+	capLimits := saved.CaptureLimits()
+	capStore.SetLimits(capture.Limits{
+		MaxBytes:  capLimits.Cap,
+		MinFree:   capLimits.KeepFree,
+		Retention: capLimits.Retention,
+	})
+	defer capStore.Close()
+	capturer := capture.NewCapturer(capStore, mgr.CaptureStream, log)
+	// Deferred after mgr.Close, so it runs first: segments under way are
+	// finalized before the manager lets go.
+	defer capturer.Close()
+	mgr.SetCapturer(capturer, capStore)
+	go capStore.Run(ctx, time.Hour)
 	go mgr.WatchIdle(ctx, 30*time.Second)
 	// The admin's webhook (Settings → Notifications). Its links are built
 	// on the public URL or the admin's address for links, never on the

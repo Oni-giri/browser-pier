@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Oni-giri/browser-pier/internal/capture"
 	"github.com/Oni-giri/browser-pier/internal/docker"
 	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
@@ -173,6 +174,12 @@ type Manager struct {
 	// (SetRecorder); nil for none.
 	rec      Recorder
 	recStore *recording.Store
+
+	// cap captures sound for agents and capStore keeps the captures
+	// (SetCapturer); nil for none. capGateHook is for tests.
+	cap         *capture.Capturer
+	capStore    *capture.Store
+	capGateHook func(sessionID string, allow bool, why capture.Reason)
 
 	// admit is held from checking there is room for a new browser to
 	// recording its session, so two starts can't both squeeze in.
@@ -331,6 +338,17 @@ type live struct {
 	recWhy   recording.Reason
 	recEver  bool // the recorder was told yes once
 	recTimer *time.Timer
+	// allowCapture is the profile's AllowSoundCapture setting, as of start,
+	// reconcile, or the admin's last change (RefreshCapture).
+	allowCapture bool
+	// Active or pending sound capture state for this session (capture.go).
+	capStarting  bool
+	capRevoked   bool
+	capID        string
+	capTokenID   string
+	capTokenName string
+	capAllow     bool
+	capWhy       capture.Reason
 	// calls are the receipts of calls with an id (PROJ-156), by token and
 	// id; endSeq counts the ones that ended. They go with the session.
 	calls  map[callKey]*receipt
@@ -660,6 +678,7 @@ func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) 
 	l := newLive(m.ctx, s)
 	l.lastActivity = now
 	l.record = p.Record
+	l.allowCapture = p.AllowSoundCapture
 	l.startedBy, l.fromApp, l.fresh = opts.By, opts.FromApp, opts.Fresh
 	if opts.FromApp {
 		what := startedFromApp
@@ -1314,12 +1333,16 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) 
 	l.sess.Error = sc.String(l.sess.Error)
 	l.sess.UpdatedAt = m.now()
 	m.regateLocked(l)
+	m.recapGateLocked(l)
 	// No more calls on the control socket for this session: those under
 	// way break off (and are waited for below), and HumanInput and a
 	// hand-back admit no more, the session being final.
 	l.opCancel()
 	s := l.sess
 	m.mu.Unlock()
+	if m.cap != nil {
+		m.cap.WaitSession(s.ID)
+	}
 	m.removeProxyFile(s.Profile)
 	for i, backoff := range []time.Duration{0, 200 * time.Millisecond, time.Second} {
 		time.Sleep(backoff)
@@ -1407,6 +1430,7 @@ func (m *Manager) updateLocked(l *live, change func(*Session)) error {
 		return err
 	}
 	m.regateLocked(l)
+	m.recapGateLocked(l)
 	return nil
 }
 
@@ -1433,6 +1457,11 @@ func (l *live) snapshotLocked(now time.Time) Session {
 		s.HeldByWatch = l.heldByLocked(now)
 	}
 	s.Record, s.Recording = l.record, l.recAllow
+	if l.capID != "" {
+		s.CapturingBy = l.capTokenName
+	} else {
+		s.CapturingBy = ""
+	}
 	return s
 }
 
@@ -1488,7 +1517,7 @@ func (l *live) disconnectLocked() {
 // wake with ErrRevoked.
 func (m *Manager) DisconnectToken(tokenID string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var capDone []<-chan struct{}
 	for _, l := range m.live {
 		for c := range l.conns {
 			if c.tokenID == tokenID {
@@ -1510,10 +1539,26 @@ func (m *Manager) DisconnectToken(tokenID string) {
 				in.cancel(ErrRevoked)
 			}
 		}
+		if l.capTokenID == tokenID {
+			l.capRevoked = true
+			if l.capID != "" && m.cap != nil {
+				if done := m.cap.Cancel(l.sess.ID, l.capID, "revoked", ""); done != nil {
+					capDone = append(capDone, done)
+				}
+			}
+		}
 		// Its watches, what they queued and its polls (PROJ-214).
 		m.dropQueueLocked(l, tokenID, ErrRevoked)
 	}
 	m.forgetKeptEndsLocked(func(k keptKey, _ *keptEnd) bool { return k.tokenID == tokenID })
+	m.mu.Unlock()
+
+	for _, done := range capDone {
+		select {
+		case <-done:
+		case <-time.After(captureStopWait):
+		}
+	}
 }
 
 // ConnectedTokens lists the tokens with an open connection to any
@@ -1548,6 +1593,9 @@ func (m *Manager) ConnectedTokens() []string {
 		}
 		for id := range l.queues {
 			add(id) // each watch's token has one
+		}
+		if l.capTokenID != "" {
+			add(l.capTokenID)
 		}
 	}
 	m.expireKeptEndsLocked(m.now())
@@ -1615,6 +1663,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, 
 		l.stops++
 		l.sess.UpdatedAt = m.now()
 		m.regateLocked(l)
+		m.recapGateLocked(l)
 		m.tellLocked(l, BrowserStopping)
 		if err := updateSession(context.Background(), m.db, l.sess); err != nil {
 			// Stopping anyway beats refusing; the final state is saved with retries.
@@ -1714,6 +1763,7 @@ func (m *Manager) runStop(l *live, attempt *stopAttempt, cid string) {
 				l.sess.State = l.stopPrev
 				l.sess.UpdatedAt = m.now()
 				m.regateLocked(l)
+				m.recapGateLocked(l)
 				// Session watches were told it was stopping. Help still
 				// opening is refused, and tells them it is running again
 				// (setNeedsHelpLocked).
@@ -1893,6 +1943,7 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 							m.log.Error("saving session state", "session", l.sess.ID, "err", err)
 						}
 						m.regateLocked(l)
+						m.recapGateLocked(l)
 						// The stop failed, and left this to say so (runStop).
 						m.tellLocked(l, BrowserRunning)
 					case l.sess.State == Stopping && l.stop != nil && l.stopPrev == NeedsHelp:
@@ -1955,6 +2006,17 @@ func (m *Manager) DeleteProfile(ctx context.Context, name string) error {
 	if m.held[name] || m.importing[name] != nil {
 		return ErrProfileHeld
 	}
+	if m.cap != nil && m.cap.HasProfile(name) {
+		m.mu.Unlock()
+		m.cap.StopProfile(name)
+		m.mu.Lock()
+		if _, ok := m.live[name]; ok {
+			return ErrProfileBusy
+		}
+		if m.held[name] || m.importing[name] != nil {
+			return ErrProfileHeld
+		}
+	}
 	// Move the folder aside first, so a failure leaves either everything
 	// (the record and the folder) or a tombstone that Reconcile removes,
 	// never logged-in browser data with no profile pointing at it. name was
@@ -1984,14 +2046,30 @@ func (m *Manager) DeleteProfile(ctx context.Context, name string) error {
 			return err
 		}
 	}
+	// Its captures go with it, moved aside the same way.
+	restoreCap, removeCap := func() error { return nil }, func() {}
+	if m.capStore != nil {
+		var err error
+		if restoreCap, removeCap, err = m.capStore.MoveAside(name, newID()); err != nil {
+			putBack()
+			if rerr := restoreRec(); rerr != nil {
+				m.log.Error("putting the profile's recordings back", "profile", name, "err", rerr)
+			}
+			return err
+		}
+	}
 	if err := m.profiles.Delete(ctx, name); err != nil {
 		putBack()
 		if rerr := restoreRec(); rerr != nil {
 			m.log.Error("putting the profile's recordings back", "profile", name, "err", rerr)
 		}
+		if rerr := restoreCap(); rerr != nil {
+			m.log.Error("putting the profile's captures back", "profile", name, "err", rerr)
+		}
 		return err
 	}
 	removeRec()
+	removeCap()
 	if moved {
 		if err := os.RemoveAll(tomb); err != nil {
 			m.log.Warn("removing a deleted profile's folder; will retry at the next start", "profile", name, "err", err)
