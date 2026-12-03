@@ -41,6 +41,9 @@ func (f profileForm) Summary() string {
 	if !f.Profile.BlockAds {
 		s += " · ads not blocked"
 	}
+	if f.Profile.AllowSoundCapture {
+		s += " · sound capture"
+	}
 	return s
 }
 
@@ -152,10 +155,13 @@ func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
 		u.formError(w, r, f, "Edit "+p.Name)
 		return
 	}
-	u.log.Info("profile settings changed from the UI", "profile", p.Name, "record_sessions", p.Record)
-	// Recording follows the setting at once, a running browser included.
+	u.log.Info("profile settings changed from the UI", "profile", p.Name, "record_sessions", p.Record, "allow_sound_capture", p.AllowSoundCapture)
+	// Recording and sound capture follow the settings at once, a running browser included.
 	if err := u.m.RefreshRecording(r.Context(), p.Name); err != nil {
 		u.log.Warn("applying the Record sessions setting", "profile", p.Name, "err", err)
+	}
+	if err := u.m.RefreshCapture(r.Context(), p.Name); err != nil {
+		u.log.Warn("applying the Agents may capture sound setting", "profile", p.Name, "err", err)
 	}
 	// Asked again now that the site is saved: a browser stopping meanwhile
 	// reads its icon for the site saved.
@@ -218,6 +224,9 @@ func readProfileForm(r *http.Request, p *profiles.Profile, keepProxy string) str
 	}
 	if r.PostFormValue("record_field") == "1" {
 		p.Record = r.PostFormValue("record") == "1"
+	}
+	if r.PostFormValue("allow_sound_capture_field") == "1" {
+		p.AllowSoundCapture = r.PostFormValue("allow_sound_capture") == "1"
 	}
 	// A form without the icon fields leaves them as they are.
 	if _, ok := r.PostForm["site"]; ok {

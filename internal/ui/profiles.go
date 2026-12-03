@@ -52,9 +52,27 @@ type profileView struct {
 	// IconURL is the site's favicon, versioned; "" for the fallback glyph
 	// (.Glyph and .Color, from the profile).
 	IconURL string
+	// CaptureActive, CapturePaused and CaptureToken report whether an agent
+	// sound capture is active on the profile's running session.
+	CaptureActive bool
+	CapturePaused bool
+	CaptureToken  string
 }
 
 func (p profileView) Live() bool { return p.Session.State.Live() }
+
+// CaptureLabel is "Capturing" or "Capture paused" while a sound capture is
+// active on the profile's running session, or "" otherwise.
+func (p profileView) CaptureLabel() string {
+	switch {
+	case !p.CaptureActive:
+		return ""
+	case p.CapturePaused:
+		return "Capture paused"
+	default:
+		return "Capturing"
+	}
+}
 
 // StickyProxy reports whether the profile's proxy holds {sticky}, which
 // is when "New exit IP" means something.
@@ -135,9 +153,14 @@ func (u *UI) views(ctx context.Context, r *http.Request) ([]profileView, error) 
 
 func (u *UI) view(r *http.Request, p profiles.Profile, s sessions.Session, asks map[string]*handoff.Handoff, mem map[string]int64) profileView {
 	v := profileView{Profile: p, Session: s, Agent: "No agent", Memory: mem[p.Name], CDPURL: u.cdpURL(r, p.Name), IconURL: u.IconURL(p.Name)}
+	if s.State.Live() {
+		v.CaptureActive, v.CapturePaused, v.CaptureToken = u.m.CaptureState(s.ID)
+	}
 	switch {
 	case len(s.InUseBy) > 0:
 		v.Agent = strings.Join(s.InUseBy, ", ")
+	case v.CaptureActive && v.CaptureToken != "":
+		v.Agent = v.CaptureToken
 	case len(s.HeldByWatch) > 0: // empty while a person has it (PROJ-214)
 		v.Agent, v.Held = strings.Join(s.HeldByWatch, ", "), true
 	}
@@ -158,6 +181,12 @@ func (u *UI) view(r *http.Request, p profiles.Profile, s sessions.Session, asks 
 			v.Activity = "You have control"
 		case len(s.InUseBy) > 0:
 			v.Activity = "In use"
+		case v.CaptureActive:
+			if v.CapturePaused {
+				v.Activity = "Capture paused"
+			} else {
+				v.Activity = "Capturing sound"
+			}
 		case len(s.HeldByWatch) > 0:
 			v.Activity = "Held by a watch"
 		default:
