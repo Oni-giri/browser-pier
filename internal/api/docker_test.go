@@ -29,6 +29,7 @@ import (
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
+	"github.com/Oni-giri/browser-pier/internal/capture"
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/docker"
 	"github.com/Oni-giri/browser-pier/internal/domainset"
@@ -194,6 +195,13 @@ func newRealAPIEnv(t *testing.T, env ...string) agent {
 		t.Cleanup(rec.Close)
 		m.SetRecorder(rec, store)
 	}
+	capStore := capture.NewStore(filepath.Join(dir, "captures"), log)
+	capturer := capture.NewCapturer(capStore, m.CaptureStream, log)
+	t.Cleanup(func() {
+		capturer.Close()
+		capStore.Close()
+	})
+	m.SetCapturer(capturer, capStore)
 	t.Cleanup(func() {
 		for _, s := range m.List() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
