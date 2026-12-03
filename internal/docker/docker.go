@@ -83,8 +83,9 @@ const (
 // watches (PROJ-214): an older one answers neither, so those watches would
 // never fire; 16 adds a locked-down per-container PulseAudio null sink and
 // enables Chromium's AudioServiceSandbox so every browser has sound output
-// under Chromium's audio seccomp sandbox.
-const Spec = "16"
+// under Chromium's audio seccomp sandbox; 17 adds the entrypoint's GET /audio
+// endpoint for streaming the null sink's monitor as Opus in Ogg.
+const Spec = "17"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
