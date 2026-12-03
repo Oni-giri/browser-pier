@@ -11,6 +11,7 @@ BrowserPier runs one real Chromium per profile (`github`, `google`, …) on your
 - **Start, list and stop browsers, and list profiles:** the [Sessions API](/docs/reference/sessions/).
 - **Read a page as an outline, Markdown, screenshot or PDF:** the [Page content API](/docs/reference/page-content/).
 - **Watch a browser for page or session events:** the [Watches API](/docs/reference/watches/).
+- **Capture a running browser's sound for transcription:** the [Sound capture API](/docs/reference/captures/).
 - **Wait for a person, or take a request back:** the [Handoffs API](/docs/reference/handoffs/).
 
 These docs are new, and the rest is still in the repository:

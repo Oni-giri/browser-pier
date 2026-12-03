@@ -235,6 +235,47 @@ func TestRecordSessionsIsOffUntilTheAdminSetsIt(t *testing.T) {
 	}
 }
 
+func TestAllowSoundCaptureIsOffUntilTheAdminSetsIt(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	if New("video").AllowSoundCapture {
+		t.Fatal("a new profile allows sound capture")
+	}
+	created, err := s.Create(ctx, New("video"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.AllowSoundCapture {
+		t.Fatal("Create returned AllowSoundCapture=true for default profile")
+	}
+	p, err := s.Get(ctx, "video")
+	if err != nil || p.AllowSoundCapture {
+		t.Fatalf("stored new profile: AllowSoundCapture=%v, err=%v", p.AllowSoundCapture, err)
+	}
+	p.AllowSoundCapture = true
+	got, err := s.Update(ctx, p)
+	if err != nil || !got.AllowSoundCapture || got.Record {
+		t.Fatalf("update on: %+v, %v", got, err)
+	}
+	if list, err := s.List(ctx); err != nil || len(list) != 1 || !list[0].AllowSoundCapture || list[0].Record {
+		t.Fatalf("list after enable: %+v, %v", list, err)
+	}
+	got.AllowSoundCapture = false
+	off, err := s.Update(ctx, got)
+	if err != nil || off.AllowSoundCapture {
+		t.Fatalf("update off: %+v, %v", off, err)
+	}
+	// Admin creating a profile with sound capture enabled persists it.
+	opt := New("podcasts")
+	opt.AllowSoundCapture = true
+	if _, err := s.Create(ctx, opt); err != nil {
+		t.Fatal(err)
+	}
+	if gotOpt, err := s.Get(ctx, "podcasts"); err != nil || !gotOpt.AllowSoundCapture || gotOpt.Record {
+		t.Fatalf("created with AllowSoundCapture: %+v, %v", gotOpt, err)
+	}
+}
+
 func TestImportState(t *testing.T) {
 	ctx := context.Background()
 	s := newStore(t)

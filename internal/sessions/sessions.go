@@ -94,6 +94,9 @@ type Session struct {
 	// InUseBy names the agents connected to the browser right now, by
 	// token name. Only live sessions have any; it isn't stored.
 	InUseBy []string
+	// CapturingBy names the agent token currently capturing this session's
+	// sound, if any. Only live sessions have it; it isn't stored.
+	CapturingBy string `json:"capturing_by,omitempty"`
 	// HeldByWatch names the tokens whose keep_alive watches keep the
 	// browser from idling (PROJ-214), while no agent is connected and no
 	// person has it. Not stored.

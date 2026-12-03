@@ -60,6 +60,9 @@ var toolArgs = map[string]map[string]any{
 	"cancel_watch":     {"session_id": "s1", "watch_id": "w1"},
 	"renew_watch":      {"session_id": "s1", "watch_id": "w1"},
 	"wait_for_event":   {"session_id": "s1", "after": 1, "wait_seconds": 1},
+	"start_capture":    {"session_id": "s1"},
+	"capture_status":   {"session_id": "s1"},
+	"stop_capture":     {"session_id": "s1"},
 }
 
 // ownText are the tools whose results come from the binary alone (the
@@ -102,6 +105,9 @@ func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		"files": []map[string]any{{"name": s, "size": 3}}, "kind": s,
 		"watches": []map[string]any{{"id": s, "kind": s, "text": s}},
 		"events":  []map[string]any{{"cursor": 2, "watch_id": s, "kind": s, "event": s, "what": s, "screenshot_missing": s}}, "cursor": 2,
+		"download_prefix": s, "stop_reason": s,
+		"segments": []map[string]any{{"file": s, "bytes": 12, "url": s}},
+		"gaps":     []map[string]any{{"reason": s}},
 	})
 }
 

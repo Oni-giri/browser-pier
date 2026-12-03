@@ -65,7 +65,7 @@ export default defineConfig({
 			sidebar: [
 				{ label: 'Overview', link: '/' },
 				{ label: 'Guides', items: ['guides/handoff'] },
-				{ label: 'Reference', items: ['reference/sessions', 'reference/page-content', 'reference/watches', 'reference/handoffs'] },
+				{ label: 'Reference', items: ['reference/sessions', 'reference/page-content', 'reference/watches', 'reference/captures', 'reference/handoffs'] },
 			],
 			plugins: [
 				starlightLlmsTxt({

@@ -39,6 +39,9 @@ func (l *live) idleLocked(now time.Time) time.Duration {
 	if len(l.conns) > 0 || len(l.leases) > 0 || len(l.inputs) > 0 || l.viewers > 0 || l.human || l.sess.State != Running {
 		return 0
 	}
+	if l.capID != "" || l.capStarting {
+		return 0
+	}
 	if len(l.heldByLocked(now)) > 0 {
 		return 0
 	}
@@ -260,13 +263,14 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		profile, cid string
 		state        State
 		agents, held []string
+		capturingBy  string
 		importing    bool
 	}
 	m.mu.Lock()
 	var entries []entry
 	for _, l := range m.live {
 		s := l.snapshotLocked(m.now())
-		entries = append(entries, entry{profile: s.Profile, cid: s.ContainerID, state: s.State, agents: s.InUseBy, held: s.HeldByWatch})
+		entries = append(entries, entry{profile: s.Profile, cid: s.ContainerID, state: s.State, agents: s.InUseBy, held: s.HeldByWatch, capturingBy: s.CapturingBy})
 	}
 	for _, imp := range m.importing {
 		st := Starting
@@ -311,6 +315,8 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 			why = "in use by " + strings.Join(e.agents, ", ")
 		} else if e.state == NeedsHelp {
 			why = "a person has it"
+		} else if e.capturingBy != "" {
+			why = "capturing (" + e.capturingBy + ")"
 		} else if len(e.held) > 0 {
 			why = "held by a watch (" + strings.Join(e.held, ", ") + ")"
 		}

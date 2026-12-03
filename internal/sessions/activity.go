@@ -60,6 +60,9 @@ const (
 	// KindTrigger: an agent's watch fired, or ended by itself (PROJ-214).
 	// Setting and cancelling one are the agent's calls (KindAction).
 	KindTrigger Kind = "trigger"
+	// KindCapture: a sound capture ended on its own or by the admin.
+	// Starting and stopping one by the agent are the agent's calls (KindAction).
+	KindCapture Kind = "capture"
 )
 
 // BrowserPier's own words for the entries it writes itself.

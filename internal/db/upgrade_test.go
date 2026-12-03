@@ -129,6 +129,10 @@ func TestSessionsFrom060KeepAllButTheirUnknownScreen(t *testing.T) {
 			t.Errorf("%s: import_state = %v, want empty", name, row["import_state"])
 		}
 		delete(row, "import_state")
+		if row["allow_sound_capture"] != int64(0) {
+			t.Errorf("%s: allow_sound_capture = %v, want 0", name, row["allow_sound_capture"])
+		}
+		delete(row, "allow_sound_capture")
 		if !maps.Equal(row, profiles[name]) {
 			t.Errorf("a profile changed:\n%v\n%v", profiles[name], row)
 		}

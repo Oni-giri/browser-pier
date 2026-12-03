@@ -189,6 +189,7 @@ curl -s https://pier.example.com/api/profiles \
 | `cdp_url` | The browser's CDP endpoint, through BrowserPier. Only in API mode, while the browser is up. Connect with the same `Authorization` header. |
 | `live_view_url` | The profile's page in the web UI, where a person can watch or take control. It needs the admin sign-in, not the token. |
 | `in_use_by` | The agents connected to the browser right now, by token name. Left out when none. |
+| `capturing_by` | The token name currently capturing sound on this session. Left out when none. |
 | `held_by_watch` | Token names whose `keep_alive` watches keep an idle browser open. Left out when none. |
 | `screen` | `width` and `height` the browser started with. Left out if unknown. |
 | `error` | Why the browser failed or didn't start. Left out otherwise. |

@@ -369,17 +369,22 @@ func (m *Manager) HoldSession(id string) (release func(), err error) {
 		return nil, ErrNotRunning
 	}
 	l.holds++
+	m.recapGateLocked(l)
 	l.cancelLeasesLocked(ErrSessionHeld)
 	for len(l.leases) > 0 || len(l.probes) > 0 {
 		m.inputsDone.Wait()
 	}
 	if m.findLocked(id) != l || !l.sess.State.Live() {
 		l.holds-- // it ended as the wait let go of the lock
+		m.recapGateLocked(l)
 		return nil, ErrNotRunning
 	}
 	return sync.OnceFunc(func() {
 		m.mu.Lock()
 		l.holds--
+		if m.live[l.sess.Profile] == l {
+			m.recapGateLocked(l)
+		}
 		m.mu.Unlock()
 	}), nil
 }

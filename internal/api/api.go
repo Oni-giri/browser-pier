@@ -145,6 +145,7 @@ func (a *API) Register(mux Router) {
 	a.registerPageTools(mux)
 	a.registerVisualTree(mux)
 	a.registerWatches(mux)
+	a.registerCaptures(mux)
 	if a.handoffs != nil {
 		a.registerHandoffs(mux)
 	}

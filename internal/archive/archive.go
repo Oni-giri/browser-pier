@@ -42,7 +42,9 @@ type Manifest struct {
 }
 
 // Profile is a profile's settings as an archive carries them. The proxy
-// keeps its password: the archive is a secret anyway.
+// keeps its password: the archive is a secret anyway. Admin-only
+// recording and sound-capture switches are omitted on purpose so an
+// archive never carries them and an import never turns them on.
 type Profile struct {
 	Name            string `json:"name"`
 	DefaultMode     string `json:"default_mode"`

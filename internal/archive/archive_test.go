@@ -4,9 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +18,8 @@ import (
 	"time"
 
 	"filippo.io/age"
+
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 )
 
 const pass = "correct horse battery"
@@ -43,6 +47,9 @@ func profileDir(t *testing.T) string {
 	// Recordings live in <data dir>/recordings, never here; even one put
 	// here by hand isn't exported (PROJ-23).
 	write("recordings/0123456789abcdef01234567/000001.mp4", "mp4")
+	// Sound captures live in <data dir>/captures, never here; even one
+	// put here by hand isn't exported.
+	write("captures/0123456789abcdef01234567/cap1/0001.ogg", "ogg")
 	if err := os.Symlink("/etc/passwd", filepath.Join(dir, "chrome/Default/link")); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +86,7 @@ func TestRoundTrip(t *testing.T) {
 			t.Errorf("%s: %q, %v", name, b, err)
 		}
 	}
-	for _, name := range []string{"run", "chrome/Default/Cache", "chrome/.browserpier-mount", "chrome/Default/link", "chrome/Default/fifo", "recordings"} {
+	for _, name := range []string{"run", "chrome/Default/Cache", "chrome/.browserpier-mount", "chrome/Default/link", "chrome/Default/fifo", "recordings", "captures"} {
 		if _, err := os.Lstat(filepath.Join(dest, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s was carried over", name)
 		}
@@ -225,6 +232,7 @@ func TestImportRefusesWhatAnExportNeverHolds(t *testing.T) {
 		"parent":      {Name: "chrome/../../evil", Typeflag: tar.TypeReg, Size: 1, Mode: 0o600},
 		"absolute":    {Name: "/tmp/evil", Typeflag: tar.TypeReg, Size: 1, Mode: 0o600},
 		"elsewhere":   {Name: "run/proxy.json", Typeflag: tar.TypeReg, Size: 1, Mode: 0o600},
+		"captures":    {Name: "captures/s1/c1/0001.ogg", Typeflag: tar.TypeReg, Size: 1, Mode: 0o600},
 		"symlink":     {Name: "chrome/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
 		"hardlink":    {Name: "chrome/hard", Typeflag: tar.TypeLink, Linkname: "chrome/x"},
 		"fifo":        {Name: "chrome/fifo", Typeflag: tar.TypeFifo},
@@ -345,5 +353,87 @@ func TestImportAnArchiveWithoutAStickyToken(t *testing.T) {
 	}
 	if got.Profile.Proxy != "http://u:p@proxy:1" || got.Profile.StickyToken != "" {
 		t.Fatalf("profile %+v", got.Profile)
+	}
+}
+
+// TestArchiveNeverExportsOrImportsAllowSoundCapture verifies that an
+// exported manifest never includes allow_sound_capture (or record), and
+// that a crafted archive setting allow_sound_capture: true cannot turn it
+// on when imported.
+func TestArchiveNeverExportsOrImportsAllowSoundCapture(t *testing.T) {
+	// Export never writes allow_sound_capture or record into manifest.json.
+	var exported bytes.Buffer
+	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{
+		Name: "video", DefaultMode: "visual", AutoStopMinutes: 15, Width: 1440, Height: 900, HandoffPolicy: "pin",
+	}}
+	if err := Export(&exported, profileDir(t), m, pass); err != nil {
+		t.Fatal(err)
+	}
+	id, err := age.NewScryptIdentity(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := age.Decrypt(bytes.NewReader(exported.Bytes()), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(dec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	h, err := tr.Next()
+	if err != nil || h.Name != "manifest.json" {
+		t.Fatalf("first entry = %v, %v", h, err)
+	}
+	rawManifest, err := io.ReadAll(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"allow_sound_capture", "AllowSoundCapture", `"record"`, "record_sessions"} {
+		if strings.Contains(string(rawManifest), forbidden) {
+			t.Errorf("exported manifest contains %s:\n%s", forbidden, rawManifest)
+		}
+	}
+
+	// Crafted manifest trying to enable allow_sound_capture and record.
+	craftedManifest := []byte(`{"format": 1, "browserpier_version": "1.0.0", "exported_at": "2026-01-02T03:04:05Z",
+		"profile": {"name": "video", "default_mode": "visual", "auto_stop_minutes": 15, "width": 1440, "height": 900,
+		"handoff_policy": "pin", "allow_sound_capture": true, "record": true, "record_sessions": true}}`)
+	var buf bytes.Buffer
+	r, _ := age.NewScryptRecipient(pass)
+	r.SetWorkFactor(10)
+	enc, _ := age.Encrypt(&buf, r)
+	gw := gzip.NewWriter(enc)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o600, Size: int64(len(craftedManifest)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = tw.Write(craftedManifest)
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = enc.Close()
+
+	got, err := Import(&buf, pass, filepath.Join(t.TempDir(), "x"), DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reencoded, err := json.Marshal(got.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(reencoded), "allow_sound_capture") {
+		t.Fatalf("imported manifest profile carried allow_sound_capture: %s", reencoded)
+	}
+	p := profiles.New(got.Profile.Name)
+	p.DefaultMode = profiles.Mode(got.Profile.DefaultMode)
+	p.AutoStop = time.Duration(got.Profile.AutoStopMinutes) * time.Minute
+	p.Width, p.Height = got.Profile.Width, got.Profile.Height
+	p.HandoffPolicy = profiles.HandoffPolicy(got.Profile.HandoffPolicy)
+	if p.AllowSoundCapture {
+		t.Fatal("imported profile has AllowSoundCapture=true")
+	}
+	if p.Record {
+		t.Fatal("imported profile has Record=true")
 	}
 }

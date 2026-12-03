@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/capture"
 	"github.com/Oni-giri/browser-pier/internal/notify"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/settings"
@@ -30,6 +31,8 @@ type settingsData struct {
 	Error        string
 	// RecordingsUsed is what session recordings hold now, in bytes.
 	RecordingsUsed int64
+	// CapturesUsed is what agent sound captures hold now, in bytes.
+	CapturesUsed int64
 	// Which form the error is for: pin, password, defaults or notify.
 	ErrorFor string
 	// Notify is the webhook as shown; nil when there is none to set.
@@ -111,8 +114,12 @@ func (u *UI) settingsData(r *http.Request) (settingsData, error) {
 	if u.o.Recordings != nil {
 		d.RecordingsUsed, _ = u.o.Recordings.Usage()
 	}
+	if cs := u.m.CaptureStore(); cs != nil {
+		d.CapturesUsed, _ = cs.Usage()
+	}
 	d.RecordingRetentionDays = int(st.RecordingLimits().Retention / (24 * time.Hour))
 	d.RecordingCapMiB = int(st.RecordingLimits().Cap >> 20)
+	d.CaptureCapMiB = int(st.CaptureLimits().Cap >> 20)
 	if d.Mem.Each == 0 {
 		d.Mem.Each = 1 << 30
 	}
@@ -194,6 +201,7 @@ func (u *UI) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}{
 		{"rec_days", &st.RecordingRetentionDays, "Keep recordings for 1 to 90 days."},
 		{"rec_cap_mb", &st.RecordingCapMiB, "Give recordings 64 MB or more."},
+		{"cap_cap_mb", &st.CaptureCapMiB, "Give captures 64 MB or more."},
 	} {
 		if v := strings.TrimSpace(r.PostFormValue(f.name)); v != "" {
 			n, err := strconv.Atoi(v)
@@ -221,6 +229,15 @@ func (u *UI) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if u.o.Recordings != nil {
 		u.o.Recordings.SetLimits(st.RecordingLimits())
 		u.o.Recordings.Sweep() // a shorter retention, or less space, applies now
+	}
+	if cs := u.m.CaptureStore(); cs != nil {
+		cl := st.CaptureLimits()
+		cs.SetLimits(capture.Limits{
+			MaxBytes:  cl.Cap,
+			MinFree:   cl.KeepFree,
+			Retention: cl.Retention,
+		})
+		cs.Sweep()
 	}
 	if ramChanged && u.o.SetRAMLimit != nil {
 		u.o.SetRAMLimit(st.RAMLimitPercent)

@@ -37,6 +37,8 @@ type profilePageData struct {
 	// RetentionDays how long they are kept.
 	Recordings    []recordingRow
 	RetentionDays int
+	// Captures are the profile's agent sound captures, newest first.
+	Captures []captureRow
 	// liveRec is the live session's recording so far, for LogLink.
 	liveRec *recording.Index
 	// Losing: the session may be recorded, but nothing is kept for now.
@@ -126,7 +128,7 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 			mem[b.Profile] = b.Bytes
 		}
 	}
-	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name)}
+	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name), Captures: u.captures(name)}
 	if u.o.Recordings != nil {
 		d.RetentionDays = int(u.o.Recordings.Limits().Retention / (24 * time.Hour))
 		if d.Live() {
@@ -165,6 +167,10 @@ func (u *UI) profileSide(w http.ResponseWriter, r *http.Request) {
 	d, ok := u.profileData(r.Context(), r, r.PathValue("name"))
 	if !ok {
 		http.NotFound(w, r)
+		return
+	}
+	if r.Header.Get("HX-Request") == "true" {
+		u.fragment(w, http.StatusOK, "profile", "side-poll", d)
 		return
 	}
 	u.fragment(w, http.StatusOK, "profile", "side", d)

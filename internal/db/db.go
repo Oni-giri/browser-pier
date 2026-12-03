@@ -174,6 +174,10 @@ var migrations = []string{
 	// one. 0 for sessions from before.
 	`ALTER TABLE sessions ADD COLUMN screen_width INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE sessions ADD COLUMN screen_height INTEGER NOT NULL DEFAULT 0;`,
+
+	// Whether agents may capture a profile's sound: off by default until
+	// the admin turns it on.
+	`ALTER TABLE profiles ADD COLUMN allow_sound_capture INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

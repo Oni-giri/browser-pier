@@ -110,6 +110,7 @@ func (m *Manager) agentActedLocked(l *live) {
 func (m *Manager) personTookLocked(l *live) {
 	l.agentAt = time.Time{}
 	m.regateLocked(l)
+	m.recapGateLocked(l)
 }
 
 // PauseRecording holds recording of a running session off until resume
@@ -130,10 +131,12 @@ func (m *Manager) PauseRecording(id string) (resume func(), err error) {
 	}
 	l.recPauses++
 	m.regateLocked(l)
+	m.recapGateLocked(l)
 	l.cancelProbesLocked(ErrProbePaused)
 	m.waitProbesLocked(context.Background(), l)
 	if m.findLocked(id) != l || !l.sess.State.Live() {
 		l.recPauses-- // it ended as the wait let go of the lock
+		m.recapGateLocked(l)
 		return nil, ErrNotRunning
 	}
 	done := false
@@ -145,6 +148,7 @@ func (m *Manager) PauseRecording(id string) (resume func(), err error) {
 			l.recPauses--
 			if m.live[l.sess.Profile] == l {
 				m.regateLocked(l)
+				m.recapGateLocked(l)
 			}
 		}
 	}, nil

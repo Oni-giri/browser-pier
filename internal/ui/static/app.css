@@ -504,6 +504,8 @@ body.full-open{overflow:hidden}
 .log li.session::before{background:var(--ink-3)}
 .log li.watch{color:var(--ink-2)}
 .log li.page{color:var(--ink-2)}
+.log li.capture{color:var(--ink-2)}
+.log li.capture::before{background:var(--blue)}
 .log-title{color:var(--ink);overflow-wrap:anywhere;quotes:"“" "”"}
 
 /* Activity log page (PROJ-158) */
@@ -649,6 +651,21 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical}
 .prefix.suffix>input{font-family:inherit}
 .recs>li{display:flex;align-items:center;gap:12px}
 .recs-foot{display:flex;align-items:center;gap:10px;margin:12px 0 0}
+/* Agent sound captures: blue for active, neutral well for paused, never orange. */
+.cap-head{display:inline-flex;align-items:center;gap:6px}
+.cap-head:empty{display:none}
+.inline-form{display:inline-flex;margin:0}
+.capture-line{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:7px 10px;border-radius:8px;background:var(--blue-tint);color:var(--blue-text);font-size:13px}
+.capture-line.paused{background:var(--fill);color:var(--ink-2)}
+.capture-line[hidden]{display:none}
+.cap-live{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+.caps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.cap-item{padding-top:10px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}
+.cap-item:first-child{padding-top:0;border-top:0}
+.cap-row{display:flex;align-items:center;gap:10px}
+.cap-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cap-segs{display:flex;flex-wrap:wrap;gap:6px}
+.cap-gaps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 .player-stage{position:relative;background:var(--stage-bg);border-radius:12px;overflow:hidden;display:flex;justify-content:center}
 .player-stage video{display:block;width:100%;max-height:72vh;object-fit:contain}
 .rec-note{position:absolute;left:16px;right:16px;bottom:16px;padding:10px 14px;border-radius:10px;background:var(--overlay-strong);color:var(--block-text);font-size:13px}

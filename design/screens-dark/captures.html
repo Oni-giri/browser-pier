@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BrowserPier · Sound captures (dark)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<!--
+  Agent sound captures. Four pieces on one sheet, each where it lives:
+  1. the Capturing / Capture paused pill and Stop button in the profile page header;
+  2. the live-view status line under the stream (kept in full screen);
+  3. the Sound captures cell in the profile page's side column (list, download, stop, delete);
+  4. the "Agents may capture sound" profile switch and "Space for captures" in Settings.
+  Static: no stand-in runtime. The tokens are DESIGN.md's; dark theme.
+-->
+<style>
+:root{
+  --page:#070C18;--surface:#111A2E;--well:#0A1222;--line-soft:#1C273B;--line:#283449;
+  --ink:#E8EDF5;--ink-body:#C5CEDB;--ink-2:#A7B3C6;--ink-3:#8A99B0;
+  --blue:#2F6BFF;--blue-text:#9EBDFD;--blue-tint:#262F47;--green-text:#77D68E;--green-tint:#1A3728;--red-text:#FFA195;
+  --ring1:rgba(148,163,184,.14);--ring2:rgba(0,0,0,.16);--ring3:rgba(0,0,0,.52);
+  --radius:16px;--card:0 0 0 1px var(--ring1),0 1px 2px var(--ring2),0 10px 28px -12px var(--ring3)}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 Geist,system-ui,sans-serif}
+.wrap{max-width:1320px;margin:0 auto;padding:22px 28px 60px;display:grid;gap:28px}
+h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.6px}
+h2.sheet{margin:0 0 10px;font-size:12px;font-weight:500;text-transform:uppercase;letter-spacing:.06em;color:var(--ink-3)}
+.cell{background:var(--surface);border-radius:var(--radius);box-shadow:var(--card);padding:18px 20px}
+.cell-title{margin:0 0 12px;font-size:14px;font-weight:500;color:var(--ink-2);display:flex;align-items:center;gap:8px}
+.cell-title .grow{flex:1}
+.caption{font-size:12px;color:var(--ink-3)}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.running{background:var(--green-tint);color:var(--green-text)}
+/* Sound capture is the agents' side: blue when active, neutral well when paused; never orange or red. */
+.pill.rec{background:var(--blue-tint);color:var(--blue-text)}
+.pill.rec::before{background:var(--blue)}
+.pill.rec.paused{background:var(--well);color:var(--ink-2)}
+.pill.rec.paused::before{background:transparent;box-shadow:inset 0 0 0 1.5px var(--ink-3)}
+.btn{min-height:30px;padding:0 10px;border:0;border-radius:8px;background:var(--surface);box-shadow:0 0 0 1px var(--line);color:var(--ink);font:500 13px Geist,system-ui,sans-serif;display:inline-flex;align-items:center;gap:6px;text-decoration:none;cursor:pointer}
+.btn.danger-text{color:var(--red-text)}
+.capture-line{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:7px 10px;border-radius:8px;background:var(--blue-tint);color:var(--blue-text);font-size:13px}
+.capture-line.paused{background:var(--well);color:var(--ink-2)}
+.caps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.caps>li{padding-top:12px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}
+.caps>li:first-child{padding-top:0;border-top:0}
+.caps b{font-weight:500}
+.gaps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.num{font-variant-numeric:tabular-nums}
+.grow{flex:1}
+.muted{color:var(--ink-3)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+.check{display:inline-flex;align-items:center;gap:8px;font-size:13px}
+.field{display:grid;gap:6px;max-width:460px}
+.input{min-height:36px;padding:0 10px;border-radius:8px;box-shadow:0 0 0 1px var(--line);background:var(--surface);color:var(--ink);font:14px Geist,system-ui,sans-serif;border:0;width:120px}
+@media (max-width:700px){.wrap{padding:16px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<section>
+  <h2 class="sheet">1 · Capture indicator, profile page header</h2>
+  <div class="cell">
+    <div class="row"><span class="muted">Profiles /</span><h1>lectures</h1><span class="pill running">Running</span><span class="pill rec">Capturing</span><button class="btn" type="button">Stop</button></div>
+    <p class="caption" style="margin:10px 0 0">Shown while an agent is capturing the browser's sound. Blue (the agents' side), never orange.</p>
+    <div class="row" style="margin-top:16px"><span class="muted">Profiles /</span><h1>lectures</h1><span class="pill running">Running</span><span class="pill rec paused">Capture paused</span><button class="btn" type="button">Stop</button></div>
+    <p class="caption" style="margin:10px 0 0">Active capture paused while a person has control, a handoff is open, or the browser is held. Neutral well with hollow dot, never orange.</p>
+  </div>
+</section>
+
+<section>
+  <h2 class="sheet">2 · Live-view status line (inside viewer, kept in full screen)</h2>
+  <div class="cell" style="display:grid;gap:12px">
+    <div class="capture-line"><span class="pill rec">Capturing</span><span class="grow"><b>transcriber</b> is capturing this browser’s sound. Never captures while a person has control.</span><button class="btn" type="button">Stop</button></div>
+    <div class="capture-line paused"><span class="pill rec paused">Capture paused</span><span class="grow">Sound capture by <b>transcriber</b> is paused. Nothing is captured while a person has control or a handoff is open.</span><button class="btn" type="button">Stop</button></div>
+  </div>
+</section>
+
+<section class="two">
+  <div>
+    <h2 class="sheet">3 · Sound captures cell, profile page side column</h2>
+    <div class="cell">
+      <h3 class="cell-title">Sound captures <span class="grow"></span><span class="caption">kept 24 h</span></h3>
+      <ul class="caps">
+        <li>
+          <div class="row"><div class="grow"><div class="row"><b>Today, 14:10</b><span class="pill rec">Capturing</span></div><div class="caption num">transcriber · 12 min 4 s · 2.8 MB · 1 segment</div></div><button class="btn" type="button">Stop</button></div>
+          <div class="row"><a class="btn" href="#download">0001.ogg</a></div>
+        </li>
+        <li>
+          <div class="row"><div class="grow"><b>Today, 11:20</b><div class="caption num">transcriber · 18 min 30 s · 4.4 MB · 2 segments · 1 gap</div></div><button class="btn danger-text" type="button">Delete</button></div>
+          <div class="row"><a class="btn" href="#download">0001.ogg</a><a class="btn" href="#download">0002.ogg</a></div>
+          <ul class="gaps"><li class="caption">A person had control (11:29:12–11:30:05)</li></ul>
+        </li>
+      </ul>
+    </div>
+  </div>
+  <div>
+    <h2 class="sheet">4 · Profile switch &amp; Settings</h2>
+    <div class="cell" style="margin-bottom:14px">
+      <label class="check"><input type="checkbox"> Agents may capture sound</label>
+      <p class="caption" style="margin:6px 0 0 24px">Let agents capture audio played by pages in this profile, for example to transcribe a video without captions. On a logged-in account, an agent could capture calls, voicemails, or meetings. Never runs while a person has control or a handoff is open. Off by default; agents can't change this.</p>
+    </div>
+    <div class="cell">
+      <h3 class="cell-title">Sound captures</h3>
+      <div class="row"><label class="field">Space for captures <span class="row"><input class="input num" value="1024"> MB</span></label></div>
+      <p class="caption" style="margin:8px 0 0">Using 7 MB now. Finished captures are kept for 24 hours, and 1 GB is always left free on the disk. When space runs out, the oldest finished capture goes first; a running capture is never evicted. Separate from recordings.</p>
+    </div>
+  </div>
+</section>
+
+</div>
+</body>
+</html>

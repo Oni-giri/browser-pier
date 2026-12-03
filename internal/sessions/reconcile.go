@@ -22,19 +22,28 @@ import (
 // containers with no live session are stopped.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	m.removeTombstones()
-	if m.recStore != nil {
-		// Recordings of profiles that are gone go, with half-written
-		// segments and those past the retention.
+	if m.recStore != nil || m.capStore != nil {
+		// Recordings and captures of profiles that are gone go, with
+		// half-written segments and those past retention.
 		ps, err := m.profiles.List(ctx)
 		if err != nil {
 			return err
 		}
 		names := make([]string, len(ps))
+		liveProfiles := make(map[string]bool, len(ps))
 		for i, p := range ps {
 			names[i] = p.Name
+			liveProfiles[p.Name] = true
 		}
-		if err := m.recStore.Reconcile(names); err != nil {
-			m.log.Warn("checking the recordings folder", "err", err)
+		if m.recStore != nil {
+			if err := m.recStore.Reconcile(names); err != nil {
+				m.log.Warn("checking the recordings folder", "err", err)
+			}
+		}
+		if m.capStore != nil {
+			if err := m.capStore.Reconcile(liveProfiles); err != nil {
+				m.log.Warn("checking the captures folder", "err", err)
+			}
 		}
 	}
 	m.removeProxyTestDir()
@@ -103,6 +112,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			// Recorded again by the same rules: a Needs help session
 			// isn't, and a running one only from the agent's next action.
 			l.record = p.Record
+			l.allowCapture = p.AllowSoundCapture
 			// Its last log line and error hide its proxy, as a start
 			// of this BrowserPier's would (PROJ-205): an older image's
 			// can quote it.
