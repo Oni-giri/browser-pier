@@ -39,7 +39,7 @@ func (l *live) idleLocked(now time.Time) time.Duration {
 	if len(l.conns) > 0 || len(l.leases) > 0 || len(l.inputs) > 0 || l.viewers > 0 || l.human || l.sess.State != Running {
 		return 0
 	}
-	if l.capID != "" {
+	if l.capID != "" || l.capStarting {
 		return 0
 	}
 	if len(l.heldByLocked(now)) > 0 {

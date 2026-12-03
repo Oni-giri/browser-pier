@@ -328,13 +328,14 @@ func TestCapturePillLiveViewLineAndAdminStop(t *testing.T) {
 		t.Fatal("timed out waiting for capture stream dial")
 	}
 
-	// Profile page shows Capturing pill (non-orange), Stop button, and visible live-view line.
+	// Profile page shows Capturing pill (non-orange), Stop button, stop-dialog data-agent fallback, and visible live-view line.
 	activePage := f.get("/profiles/google")
 	want(t, activePage, http.StatusOK,
 		`<span class="pill rec"`,
 		`>Capturing</span>`,
 		`action="/profiles/google/capture/stop"`,
 		`id="capture-line" class="capture-line"`,
+		`data-dialog="stop-dialog" data-name="google" data-agent="transcriber"`,
 		`transcriber`,
 	)
 	if strings.Contains(activePage.body, "pill help") {
@@ -343,6 +344,10 @@ func TestCapturePillLiveViewLineAndAdminStop(t *testing.T) {
 	if strings.Contains(activePage.body, `id="capture-line" class="capture-line" role="status" hidden`) {
 		t.Fatal("live-view capture line is hidden while capture is active")
 	}
+
+	// Profiles page menu also sets stop-dialog data-agent from CapturingBy when InUseBy is empty.
+	profilesPage := f.get("/profiles")
+	want(t, profilesPage, http.StatusOK, `data-dialog="stop-dialog" data-name="google" data-agent="transcriber"`)
 
 	// Overview shows Capturing pill (non-orange).
 	ov := f.get("/")

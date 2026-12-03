@@ -38,14 +38,14 @@ Starts a sound capture on a running session and returns at once. At most one cap
 
 ```json
 {
-  "id": "cap_0123456789abcdef01234567",
+  "id": "0123456789abcdef01234567",
   "session_id": "3f9c2a7d1e4b6c8a0d2f4e61",
-  "profile": "github",
   "state": "running",
   "started_at": "2026-12-03T10:00:00Z",
   "max_minutes": 45,
-  "total_bytes": 0,
   "duration_seconds": 0,
+  "total_bytes": 0,
+  "download_prefix": "/api/sessions/3f9c2a7d1e4b6c8a0d2f4e61/captures/0123456789abcdef01234567",
   "segments": []
 }
 ```
@@ -60,20 +60,25 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/capture" \
 
 ### Errors
 
-| Status | Cause | What to do |
+| Status | `error` | What to do |
 |---|---|---|
-| 400 | `max_minutes` outside `1` to `120`, or `Idempotency-Key` sent | Pass a valid `max_minutes` and omit `Idempotency-Key`. |
-| 403 | **Agents may capture sound** is off for this profile | Ask the admin to turn the switch on in the web UI. |
-| 404 | Session not found or outside this token's profiles | Start the browser first, or check the token's scope. |
-| 409 | Session is not running, or another capture is active | Wait for the active capture to end, or start the browser. |
+| 400 | `max_minutes: want a number between 1 and 120` | Pass an integer from `1` to `120`, or omit `max_minutes` for the `45`-minute default. |
+| 400 | `no call id is taken here: …` | Omit the `Idempotency-Key` header on capture routes. |
+| 403 | `sound capture is off for this profile; turn on "Agents may capture sound" in the web UI` | Ask the admin to turn on **Agents may capture sound** in the profile's **Edit settings** page. |
+| 404 | `no such session` | Start the browser first, or check that this token has access to the profile. |
+| 409 | `a capture is already running on this session` | Wait for the active capture to end, or stop your own capture first. |
+| 409 | `a person has control of this browser; wait for them to hand it back` | Retry after the person hands back control in the live view. |
+| 409 | `a person has control of this browser; wait for the handoff to finish` | Wait for the open handoff to finish, then start the capture. |
+| 409 | `BrowserPier is busy with this browser; try again shortly` | Retry once the internal hold ends. |
+| 409 | `the session isn't running` | Start the browser before starting a capture. |
+| 503 | `BrowserPier is shutting down` | Retry once BrowserPier is back. |
+| 507 | `no room left for captures within their limits` | Delete finished captures, or ask the admin to raise **Space for captures** in **Settings**. |
 
 ## Check capture status
 
 `GET /api/sessions/{id}/capture`
 
-Returns the state, length, size, finished segments, and gaps of your token's capture on the session. This route still works after the browser stops.
-
-### Example
+Returns the state, length, size, finished segments, and gaps of your token's capture on the session (`200 OK`). This route still works after the browser stops. Returns `404` (`no capture on this session`) if your token has no capture on the session, or `404` (`no such session`).
 
 ```sh
 curl -s "https://pier.example.com/api/sessions/$SESSION/capture" \
@@ -82,21 +87,21 @@ curl -s "https://pier.example.com/api/sessions/$SESSION/capture" \
 
 ```json
 {
-  "id": "cap_0123456789abcdef01234567",
+  "id": "0123456789abcdef01234567",
   "session_id": "3f9c2a7d1e4b6c8a0d2f4e61",
-  "profile": "github",
   "state": "running",
   "started_at": "2026-12-03T10:00:00Z",
   "max_minutes": 45,
-  "total_bytes": 2418900,
   "duration_seconds": 612.4,
+  "total_bytes": 2418900,
+  "download_prefix": "/api/sessions/3f9c2a7d1e4b6c8a0d2f4e61/captures/0123456789abcdef01234567",
   "segments": [
     {
       "file": "0001.ogg",
       "start": "2026-12-03T10:00:00Z",
       "end": "2026-12-03T10:10:00Z",
       "bytes": 2418900,
-      "download_url": "/api/sessions/3f9c2a7d1e4b6c8a0d2f4e61/captures/cap_0123456789abcdef01234567/0001.ogg"
+      "url": "/api/sessions/3f9c2a7d1e4b6c8a0d2f4e61/captures/0123456789abcdef01234567/0001.ogg"
     }
   ],
   "gaps": [
@@ -111,16 +116,24 @@ curl -s "https://pier.example.com/api/sessions/$SESSION/capture" \
 
 | Field | Description |
 |---|---|
+| `id` | Capture ID. |
+| `session_id` | Session ID the capture belongs to. |
 | `state` | `running`, `paused` (gate closed during takeover, handoff, or hold), or `ended`. |
-| `segments` | Finalized standalone mono Ogg/Opus files (up to 10 minutes each, ~32 kbit/s, ~15 MB per hour). Each includes its wall-clock `start`, `end`, `bytes`, and download path. |
-| `gaps` | Stretches with no audio and why: `person`, `handoff`, `paused`, `held`, `off`, or `lost`. |
+| `started_at` | UTC start time in RFC 3339 format. |
+| `ended_at` | UTC end time. Present once `state` is `ended`. |
+| `max_minutes` | Configured maximum length in minutes (`1` to `120`). |
 | `stop_reason` | Present once `ended`: `stopped`, `admin`, `max_minutes`, `revoked`, `off`, `no_room`, `limit`, `stream_error`, `session_ended`, or `restart`. |
+| `duration_seconds` | Captured length in seconds. |
+| `total_bytes` | Total size of finalized segments in bytes. |
+| `download_prefix` | Base path for this capture's files: `/api/sessions/{id}/captures/{cid}`. |
+| `segments` | Finalized standalone mono Ogg/Opus files (up to 10 minutes each, ~32 kbit/s, ~15 MB per hour). Each entry holds `file`, wall-clock `start` and `end`, `bytes`, and `url`. |
+| `gaps` | Present when any stretch had no audio. Each entry holds `start`, `end`, and `reason` (`person`, `handoff`, `paused`, `held`, `off`, or `lost`). |
 
 ## Stop a capture
 
 `DELETE /api/sessions/{id}/capture`
 
-Stops your token's active capture and keeps its finished files. Returns the final capture status.
+Stops your token's active capture and keeps its finished files. Returns `200 OK` with the final capture object, or `404` (`no active capture on this session`) if your token has no active capture on the session.
 
 ```sh
 curl -s -X DELETE "https://pier.example.com/api/sessions/$SESSION/capture" \
@@ -135,18 +148,46 @@ All three routes work while a capture is running and after the session has ended
 
 `GET /api/sessions/{id}/captures`
 
-Lists all captures your token started on this session, newest first, with each finished segment's download route.
+Lists all captures your token started on this session, newest first, wrapped in `{"captures": […]}` (`200 OK`). Returns `404` (`no such session`) if the session does not exist or is outside this token's profiles.
 
 ```sh
 curl -s "https://pier.example.com/api/sessions/$SESSION/captures" \
   -H "Authorization: Bearer $PIER_TOKEN"
 ```
 
+```json
+{
+  "captures": [
+    {
+      "id": "0123456789abcdef01234567",
+      "session_id": "3f9c2a7d1e4b6c8a0d2f4e61",
+      "state": "ended",
+      "started_at": "2026-12-03T10:00:00Z",
+      "ended_at": "2026-12-03T10:12:00Z",
+      "max_minutes": 45,
+      "stop_reason": "stopped",
+      "duration_seconds": 720,
+      "total_bytes": 2902680,
+      "download_prefix": "/api/sessions/3f9c2a7d1e4b6c8a0d2f4e61/captures/0123456789abcdef01234567",
+      "segments": [
+        {
+          "file": "0001.ogg",
+          "start": "2026-12-03T10:00:00Z",
+          "end": "2026-12-03T10:10:00Z",
+          "bytes": 2418900,
+          "url": "/api/sessions/3f9c2a7d1e4b6c8a0d2f4e61/captures/0123456789abcdef01234567/0001.ogg"
+        }
+      ]
+    }
+  ]
+}
+```
+
 ### Download a segment
 
 `GET /api/sessions/{id}/captures/{cid}/{file}`
 
-Downloads one finalized Ogg/Opus segment (`0001.ogg`, `0002.ogg`, …). Finished segments are available while the capture is still running so you can transcribe as it goes.
+Downloads one finalized Ogg/Opus segment (`0001.ogg`, `0002.ogg`, …). Finished segments are available while the capture is still running so you can transcribe as it goes. Returns `404` (`no such capture` or `no such segment`) when the capture belongs to another token, was deleted, or the file is not finalized.
 
 ```sh
 curl -s "https://pier.example.com/api/sessions/$SESSION/captures/$CAPTURE/0001.ogg" \
@@ -160,7 +201,7 @@ BrowserPier serves segments as `application/octet-stream` with `X-Content-Type-O
 
 `DELETE /api/sessions/{id}/captures/{cid}`
 
-Deletes a finished capture and its segment files. Stop an active capture first before deleting it.
+Deletes a finished capture and its segment files (`204 No Content`). Stop an active capture first; deleting a running capture returns `409` (`stop the capture before deleting it`). Missing captures or captures belonging to another token return `404` (`no such capture`).
 
 ```sh
 curl -s -X DELETE "https://pier.example.com/api/sessions/$SESSION/captures/$CAPTURE" \

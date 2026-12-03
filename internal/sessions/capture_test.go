@@ -1038,3 +1038,186 @@ func TestCaptureStreamAndDeleteProfileAndReconcile(t *testing.T) {
 		t.Fatalf("leftover entries in captures/: %v", entries)
 	}
 }
+
+func TestCaptureStartRefusedDuringHumanControlAndHold(t *testing.T) {
+	f, _, _, _, clk := captureFixture(t, true)
+	ctx := context.Background()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
+		sessionstest.AnswerLift(w, r)
+	})
+	mux.HandleFunc("DELETE /input/clipboard", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	f.rt.Control = mux
+
+	s := f.start(f.m)
+
+	// 1. Direct refusal while a person has control in live view (l.human == true).
+	if err := f.m.TakeControl(s.ID, AdminHolder); err != nil {
+		t.Fatalf("TakeControl: %v", err)
+	}
+	f.m.mu.Lock()
+	beforeAct := f.m.findLocked(s.ID).lastActivity
+	f.m.mu.Unlock()
+	clk.Advance(30 * time.Second)
+	actsBefore := len(f.m.Activity(s.ID))
+
+	if _, err := f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, nil); !errors.Is(err, ErrHumanDriving) {
+		t.Fatalf("StartCapture during TakeControl = %v, want ErrHumanDriving", err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture started while human had control")
+	}
+	f.m.mu.Lock()
+	afterAct := f.m.findLocked(s.ID).lastActivity
+	f.m.mu.Unlock()
+	if !afterAct.Equal(beforeAct) {
+		t.Fatalf("lastActivity changed during refused StartCapture: %v -> %v", beforeAct, afterAct)
+	}
+	if got := len(f.m.Activity(s.ID)); got != actsBefore {
+		t.Fatalf("activity count changed during refused StartCapture: %d -> %d", actsBefore, got)
+	}
+	f.m.ReleaseControl(s.ID)
+
+	// 2. Direct refusal while session is held (l.holds > 0).
+	relHold, err := f.m.HoldSession(s.ID)
+	if err != nil {
+		t.Fatalf("HoldSession: %v", err)
+	}
+	if _, err := f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, nil); !errors.Is(err, ErrSessionHeld) {
+		t.Fatalf("StartCapture during HoldSession = %v, want ErrSessionHeld", err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture started while session held")
+	}
+	relHold()
+
+	// 3. Recheck after re-locking m.mu: TakeControl races inside checkToken.
+	_, err = f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, func() bool {
+		if err := f.m.TakeControl(s.ID, AdminHolder); err != nil {
+			t.Errorf("TakeControl in checkToken: %v", err)
+		}
+		return true
+	})
+	if !errors.Is(err, ErrHumanDriving) {
+		t.Fatalf("StartCapture raced with TakeControl = %v, want ErrHumanDriving", err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture started despite TakeControl racing during checkToken")
+	}
+	f.m.ReleaseControl(s.ID)
+
+	// 4. Recheck after re-locking m.mu: HoldSession races inside checkToken.
+	var relRaceHold func()
+	_, err = f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, func() bool {
+		var herr error
+		relRaceHold, herr = f.m.HoldSession(s.ID)
+		if herr != nil {
+			t.Errorf("HoldSession in checkToken: %v", herr)
+		}
+		return true
+	})
+	if !errors.Is(err, ErrSessionHeld) {
+		t.Fatalf("StartCapture raced with HoldSession = %v, want ErrSessionHeld", err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture started despite HoldSession racing during checkToken")
+	}
+	if relRaceHold != nil {
+		relRaceHold()
+	}
+
+	// 5. Recheck after re-locking m.mu: OpenHelp races inside checkToken.
+	var epoch uint64
+	_, err = f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, func() bool {
+		var herr error
+		epoch, herr = f.m.OpenHelp(s.ID)
+		if herr != nil {
+			t.Errorf("OpenHelp in checkToken: %v", herr)
+		}
+		return true
+	})
+	if !errors.Is(err, ErrHandedOver) {
+		t.Fatalf("StartCapture raced with OpenHelp = %v, want ErrHandedOver", err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture started despite OpenHelp racing during checkToken")
+	}
+	if done, err := f.m.EndHandoff(s.ID, epoch); err != nil {
+		t.Fatalf("EndHandoff: %v", err)
+	} else if done != nil {
+		<-done
+	}
+
+	// 6. After hand-back and hold release, StartCapture succeeds cleanly.
+	if _, err := f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, nil); err != nil {
+		t.Fatalf("StartCapture after release: %v", err)
+	}
+}
+
+func TestCaptureStartingProtectsIdleAndRecapEndsUnconditionally(t *testing.T) {
+	f, _, st, _, clk := captureFixture(t, true)
+	ctx := context.Background()
+	s := f.start(f.m)
+
+	// Advance past AutoStop (15m) so the browser would be evicted if idleLocked > 0.
+	clk.Advance(20 * time.Minute)
+
+	// While StartCapture is in its unlocked checkToken window (l.capStarting == true),
+	// idleLocked must be 0 and stopIdle must NOT stop the browser.
+	inCheck := make(chan struct{})
+	proceed := make(chan struct{})
+	startDone := make(chan error, 1)
+	var capID string
+	go func() {
+		info, err := f.m.StartCapture(ctx, s.ID, "tok-a", "agent-a", 45, func() bool {
+			close(inCheck)
+			<-proceed
+			return true
+		})
+		capID = info.ID
+		startDone <- err
+	}()
+
+	<-inCheck
+	f.m.mu.Lock()
+	l := f.m.findLocked(s.ID)
+	idle := l.idleLocked(clk.Now())
+	starting := l.capStarting
+	f.m.mu.Unlock()
+	if !starting || idle != 0 {
+		close(proceed)
+		t.Fatalf("during checkToken: capStarting=%v idle=%v, want true and 0", starting, idle)
+	}
+	f.m.stopIdle(ctx)
+	if _, ok := f.m.Live("google"); !ok {
+		close(proceed)
+		t.Fatal("stopIdle evicted browser while StartCapture was in checkToken (capStarting)")
+	}
+	close(proceed)
+	if err := <-startDone; err != nil {
+		t.Fatalf("StartCapture: %v", err)
+	}
+
+	// Verify recapGateLocked calls EndSession unconditionally on Stopping/non-live
+	// even if l.capAllow is already false and l.capWhy is already capture.Off.
+	f.m.mu.Lock()
+	l = f.m.findLocked(s.ID)
+	l.capAllow = false
+	l.capWhy = capture.Off
+	f.m.mu.Unlock()
+
+	if _, err := f.m.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture stayed active after Stop despite recapGateLocked")
+	}
+	got, err := st.GetInSession("google", s.ID, capID)
+	if err != nil || got.State != capture.StateEnded || got.StopReason != "session_ended" {
+		t.Fatalf("stored capture after Stop = %+v, err=%v; want ended/session_ended", got, err)
+	}
+}

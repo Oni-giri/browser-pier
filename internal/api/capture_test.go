@@ -539,3 +539,81 @@ func TestCaptureStartDuringHandoffReturnsConflict(t *testing.T) {
 		t.Fatalf("start during handoff: %d %s, want 409", code, body)
 	}
 }
+
+func TestCaptureStartDuringHumanControlAndHold(t *testing.T) {
+	f := newFixture(t)
+	cap, _ := wireTestCapturer(t, f, syntheticOggDialer(nil))
+	cap.SetSegmentTiming(60*time.Millisecond, 15*time.Millisecond)
+	enableSoundCapture(t, f, "google", true)
+
+	s := f.start(f.all, "google", "visual")
+
+	// Start a capture and wait for a finished segment before a person takes control.
+	var started captureJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture", "", &started); code != http.StatusCreated {
+		t.Fatalf("start capture: %d", code)
+	}
+	var st captureJSON
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if code := f.call(f.all, http.MethodGet, "/api/sessions/"+s.ID+"/capture", "", &st); code == http.StatusOK && len(st.Segments) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for segment")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Person takes direct control in live view (State stays Running, l.human == true).
+	if err := f.m.TakeControl(s.ID, sessions.AdminHolder); err != nil {
+		t.Fatalf("TakeControl: %v", err)
+	}
+
+	// GET status, GET list, GET segment, DELETE stop, and DELETE capture still work while human drives.
+	if code, _, b := f.request(f.all, http.MethodGet, "/api/sessions/"+s.ID+"/capture", ""); code != http.StatusOK {
+		t.Fatalf("GET /capture during human control: %d %s, want 200", code, b)
+	}
+	if code, _, b := f.request(f.all, http.MethodGet, "/api/sessions/"+s.ID+"/captures", ""); code != http.StatusOK {
+		t.Fatalf("GET /captures during human control: %d %s, want 200", code, b)
+	}
+	if code, _, b := f.request(f.all, http.MethodGet, st.Segments[0].URL, ""); code != http.StatusOK {
+		t.Fatalf("GET segment during human control: %d %s, want 200", code, b)
+	}
+	if code, _, b := f.request(f.all, http.MethodDelete, "/api/sessions/"+s.ID+"/capture", ""); code != http.StatusOK {
+		t.Fatalf("DELETE /capture (stop) during human control: %d %s, want 200", code, b)
+	}
+	if code, _, b := f.request(f.all, http.MethodDelete, started.DownloadPrefix, ""); code != http.StatusNoContent {
+		t.Fatalf("DELETE /captures/{cid} during human control: %d %s, want 204", code, b)
+	}
+
+	// POST /capture must be refused with 409 while person has control.
+	code, _, body := f.request(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture", "")
+	if code != http.StatusConflict {
+		t.Fatalf("POST /capture during human control: %d %s, want 409", code, body)
+	}
+	if !strings.Contains(body, "a person has control of this browser; wait for them to hand it back") {
+		t.Fatalf("unexpected 409 body during human control: %s", body)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("capture became active despite human control")
+	}
+
+	f.m.ReleaseControl(s.ID)
+
+	// HoldSession also refuses POST /capture with 409.
+	relHold, err := f.m.HoldSession(s.ID)
+	if err != nil {
+		t.Fatalf("HoldSession: %v", err)
+	}
+	code, _, body = f.request(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture", "")
+	if code != http.StatusConflict || !strings.Contains(body, sessions.ErrSessionHeld.Error()) {
+		t.Fatalf("POST /capture during HoldSession: %d %s, want 409 with %q", code, body, sessions.ErrSessionHeld.Error())
+	}
+	relHold()
+
+	// Once human control and hold end, POST /capture succeeds again.
+	if code, _, b := f.request(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture", ""); code != http.StatusCreated {
+		t.Fatalf("POST /capture after release: %d %s, want 201", code, b)
+	}
+}

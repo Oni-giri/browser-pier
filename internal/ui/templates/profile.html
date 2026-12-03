@@ -9,7 +9,7 @@
     </div>
     <div class="actions">
       {{if .Live}}
-        <button class="btn" type="button" data-dialog="stop-dialog" data-name="{{.Name}}" data-agent="{{if .Session.InUseBy}}{{join .Session.InUseBy ", "}}{{end}}">Stop browser</button>
+        <button class="btn" type="button" data-dialog="stop-dialog" data-name="{{.Name}}" data-agent="{{if .Session.InUseBy}}{{join .Session.InUseBy ", "}}{{else if .Session.CapturingBy}}{{.Session.CapturingBy}}{{end}}">Stop browser</button>
         {{if .Preview}}<button id="take" class="btn blue" type="button" data-take disabled>Take control</button>{{end}}
       {{else}}
         <a class="btn" href="/profiles/{{.Name}}/edit">Edit settings</a>

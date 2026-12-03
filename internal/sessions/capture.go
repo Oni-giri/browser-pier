@@ -92,8 +92,8 @@ func (m *Manager) recapGateLocked(l *live) {
 			if m.capGateHook != nil {
 				m.capGateHook(l.sess.ID, false, capture.Off)
 			}
-			m.cap.EndSession(l.sess.ID)
 		}
+		m.cap.EndSession(l.sess.ID)
 		return
 	}
 	allow, why := l.captureGateLocked().Decide()
@@ -156,9 +156,9 @@ func (m *Manager) StartCapture(ctx context.Context, sessionID, tokenID, tokenNam
 		return capture.CaptureInfo{}, ErrCaptureDisabled
 	}
 	l := m.findLocked(sessionID)
-	if l == nil || l.sess.State != Running {
+	if err := leaseRefusal(l); err != nil {
 		m.mu.Unlock()
-		return capture.CaptureInfo{}, ErrNotRunning
+		return capture.CaptureInfo{}, err
 	}
 	if !l.allowCapture {
 		m.mu.Unlock()
@@ -206,8 +206,11 @@ func (m *Manager) StartCapture(ctx context.Context, sessionID, tokenID, tokenNam
 	if l.capRevoked {
 		return capture.CaptureInfo{}, ErrRevoked
 	}
-	if m.findLocked(sessionID) != l || l.sess.State != Running {
+	if m.findLocked(sessionID) != l {
 		return capture.CaptureInfo{}, ErrNotRunning
+	}
+	if err := leaseRefusal(l); err != nil {
+		return capture.CaptureInfo{}, err
 	}
 	if !l.allowCapture {
 		return capture.CaptureInfo{}, ErrCaptureDisabled

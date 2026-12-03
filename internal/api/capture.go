@@ -161,6 +161,12 @@ func (a *API) startCapture(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, capture.ErrCaptureActive):
 		// Never reveal which token owns the running capture.
 		writeError(w, http.StatusConflict, "a capture is already running on this session")
+	case errors.Is(err, sessions.ErrHandedOver):
+		writeError(w, http.StatusConflict, "a person has control of this browser; wait for the handoff to finish")
+	case errors.Is(err, sessions.ErrHumanDriving):
+		writeError(w, http.StatusConflict, "a person has control of this browser; wait for them to hand it back")
+	case errors.Is(err, sessions.ErrSessionHeld):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, sessions.ErrNotRunning):
 		if s.State == sessions.NeedsHelp {
 			writeError(w, http.StatusConflict, "a person has control of this browser; wait for the handoff to finish")
