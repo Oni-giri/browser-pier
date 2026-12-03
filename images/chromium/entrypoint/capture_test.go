@@ -22,7 +22,7 @@ func TestAudioStreamArgsAreFixedSpeechOpusInOgg(t *testing.T) {
 		"audio/x-raw,rate=48000,channels=1",
 		"audioconvert",
 		"audioresample",
-		"opusenc bitrate=32000 audio-type=voip",
+		"opusenc bitrate=32000 audio-type=voice",
 		"oggmux max-delay=200000000 max-page-delay=200000000",
 		"fdsink fd=3",
 	} {
