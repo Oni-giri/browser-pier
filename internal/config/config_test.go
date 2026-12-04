@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -194,6 +197,38 @@ func TestUsernsMode(t *testing.T) {
 		_, err := load(env(map[string]string{"BROWSERPIER_USERNS_MODE": v}))
 		if err == nil || !strings.HasPrefix(err.Error(), "BROWSERPIER_USERNS_MODE: ") {
 			t.Errorf("%q: %v", v, err)
+		}
+	}
+}
+
+func TestConfigRedactsSecrets(t *testing.T) {
+	c := Config{
+		Listen:        ":7437",
+		DataDir:       "/var/lib/bp",
+		PublicURL:     "https://pier.example.com",
+		AdminPassword: "super-secret-admin-pw",
+		TURNSecret:    "super-secret-turn-key",
+		TURNPassword:  "super-secret-turn-pw",
+	}
+	secrets := []string{c.AdminPassword, c.TURNSecret, c.TURNPassword}
+	var textBuf, jsonBuf bytes.Buffer
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("cfg", "config", c)
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("cfg", "config", c)
+	outputs := []string{
+		textBuf.String(),
+		jsonBuf.String(),
+		c.String(),
+		fmt.Sprintf("%v", c),
+		fmt.Sprintf("%#v", c),
+	}
+	for _, out := range outputs {
+		for _, sec := range secrets {
+			if strings.Contains(out, sec) {
+				t.Errorf("secret %q leaked in output: %s", sec, out)
+			}
+		}
+		if !strings.Contains(out, "[redacted]") {
+			t.Errorf("expected [redacted] marker in output: %s", out)
 		}
 	}
 }

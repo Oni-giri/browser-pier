@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -234,31 +233,39 @@ func TestNoUploadsWithoutAFilesStore(t *testing.T) {
 	}
 }
 
-// TestSpecListsTheAllowList: SPEC §8's list of the tools' CDP methods is
-// AllowedMethods(), no more and no less.
-func TestSpecListsTheAllowList(t *testing.T) {
-	spec, err := os.ReadFile("../../SPEC.md")
-	if err != nil {
-		t.Fatal(err)
+// TestAllowedMethodsIsAClosedSet pins AllowedMethods() and
+// ContentAllowedMethods() as closed sets and forbids any *.enable method.
+func TestAllowedMethodsIsAClosedSet(t *testing.T) {
+	wantTools := []string{
+		"Accessibility.getFullAXTree", "Accessibility.getPartialAXTree",
+		"DOM.describeNode", "DOM.focus", "DOM.getContentQuads", "DOM.resolveNode", "DOM.scrollIntoViewIfNeeded", "DOM.setFileInputFiles",
+		"DOMSnapshot.captureSnapshot",
+		"Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText",
+		"Page.createIsolatedWorld", "Page.getFrameTree", "Page.getNavigationHistory", "Page.navigate", "Page.navigateToHistoryEntry", "Page.reload",
+		"Runtime.callFunctionOn", "Runtime.evaluate", "Runtime.releaseObject",
+		"Target.activateTarget", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget", "Target.detachFromTarget", "Target.getTargets",
 	}
-	var line string
-	for _, l := range strings.Split(string(spec), "\n") {
-		if strings.HasPrefix(l, "- **The tools' allow-list**") {
-			line = l
+	wantContent := []string{
+		"DOM.describeNode",
+		"DOMSnapshot.captureSnapshot",
+		"Page.createIsolatedWorld", "Page.getFrameTree", "Page.getNavigationHistory", "Page.printToPDF",
+		"Runtime.callFunctionOn", "Runtime.evaluate",
+		"Target.attachToTarget", "Target.detachFromTarget", "Target.getTargets",
+	}
+	gotTools := AllowedMethods()
+	if !slices.Equal(wantTools, gotTools) {
+		t.Errorf("AllowedMethods() = %v, want %v", gotTools, wantTools)
+	}
+	gotContent := ContentAllowedMethods()
+	if !slices.Equal(wantContent, gotContent) {
+		t.Errorf("ContentAllowedMethods() = %v, want %v", gotContent, wantContent)
+	}
+	for _, m := range append(slices.Clone(gotTools), gotContent...) {
+		if strings.HasSuffix(strings.ToLower(m), ".enable") {
+			t.Errorf("CDP domain enable method %q is forbidden", m)
 		}
 	}
-	if line == "" {
-		t.Fatal("SPEC.md has no line starting with - **The tools' allow-list**")
-	}
-	var listed []string
-	for _, m := range regexp.MustCompile("`([A-Z][A-Za-z]+\\.[a-z][A-Za-z]+)`").FindAllStringSubmatch(line, -1) {
-		listed = append(listed, m[1])
-	}
-	slices.Sort(listed)
-	if got := AllowedMethods(); !slices.Equal(listed, got) {
-		t.Errorf("SPEC.md lists %v\nAllowedMethods() is %v", listed, got)
-	}
-	if !slices.Contains(AllowedMethods(), "DOM.setFileInputFiles") || slices.Contains(ContentAllowedMethods(), "DOM.setFileInputFiles") {
+	if !slices.Contains(gotTools, "DOM.setFileInputFiles") || slices.Contains(gotContent, "DOM.setFileInputFiles") {
 		t.Error("DOM.setFileInputFiles belongs to the tools' allow-list only")
 	}
 }

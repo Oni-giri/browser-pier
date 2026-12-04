@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -146,6 +147,43 @@ func New(name string) Profile {
 
 // Screen is the size in the WIDTHxHEIGHT form the browser image takes.
 func (p Profile) Screen() string { return fmt.Sprintf("%dx%d", p.Width, p.Height) }
+
+func redactProxy(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[redacted]"
+	}
+	return u.Redacted()
+}
+
+// LogValue redacts Proxy credentials and StickyToken for slog.
+func (p Profile) LogValue() slog.Value {
+	sticky := ""
+	if p.StickyToken != "" {
+		sticky = "[redacted]"
+	}
+	return slog.GroupValue(
+		slog.String("name", p.Name),
+		slog.String("default_mode", string(p.DefaultMode)),
+		slog.String("proxy", redactProxy(p.Proxy)),
+		slog.String("sticky_token", sticky),
+	)
+}
+
+// String redacts Proxy credentials and StickyToken in fmt formatting.
+func (p Profile) String() string {
+	sticky := ""
+	if p.StickyToken != "" {
+		sticky = "[redacted]"
+	}
+	return fmt.Sprintf("Profile{Name:%q DefaultMode:%q Proxy:%q StickyToken:%q}", p.Name, p.DefaultMode, redactProxy(p.Proxy), sticky)
+}
+
+// GoString redacts Proxy credentials and StickyToken in %#v formatting.
+func (p Profile) GoString() string { return p.String() }
 
 // Validate reports the first setting that isn't allowed.
 func (p Profile) Validate() error {

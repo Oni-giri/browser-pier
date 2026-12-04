@@ -1,8 +1,11 @@
 package profiles
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -351,5 +354,30 @@ func TestCreateWithImportState(t *testing.T) {
 	gotNorm, err := s.Get(ctx, "normal")
 	if err != nil || gotNorm.ImportState != ImportNone {
 		t.Fatalf("Get normal = (%+v, %v), want empty ImportState", gotNorm, err)
+	}
+}
+
+func TestProfileRedactsProxyCredentials(t *testing.T) {
+	p := New("work")
+	p.Proxy = "socks5://proxyuser:proxypassword123@proxy.example.com:1080"
+	p.StickyToken = "abc12345"
+	var textBuf, jsonBuf bytes.Buffer
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("profile", "profile", p)
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("profile", "profile", p)
+	for _, out := range []string{
+		textBuf.String(),
+		jsonBuf.String(),
+		p.String(),
+		fmt.Sprintf("%v", p),
+		fmt.Sprintf("%#v", p),
+	} {
+		for _, sec := range []string{"proxypassword123", "abc12345"} {
+			if strings.Contains(out, sec) {
+				t.Errorf("secret %q leaked in output: %s", sec, out)
+			}
+		}
+		if !strings.Contains(out, "proxy.example.com:1080") {
+			t.Errorf("expected redacted proxy host in output: %s", out)
+		}
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -21,6 +23,30 @@ type config struct {
 	// BROWSERPIER_PUBLIC_URL isn't set.
 	LinkBase string
 }
+
+func redactSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+// LogValue masks the webhook URL and redacts the HMAC secret for slog.
+func (c config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("url", Mask(c.URL)),
+		slog.String("secret", redactSecret(c.Secret)),
+		slog.String("link_base", c.LinkBase),
+	)
+}
+
+// String redacts credentials in fmt formatting.
+func (c config) String() string {
+	return fmt.Sprintf("notify.config{URL:%q Secret:%q LinkBase:%q}", Mask(c.URL), redactSecret(c.Secret), c.LinkBase)
+}
+
+// GoString redacts credentials in %#v formatting.
+func (c config) GoString() string { return c.String() }
 
 // Keys in the settings table.
 const (

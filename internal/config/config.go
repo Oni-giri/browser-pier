@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -301,3 +302,31 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	return c, nil
 }
+
+func redactSet(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+// LogValue masks secret fields so Config can be logged safely with slog.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("listen", c.Listen),
+		slog.String("data_dir", c.DataDir),
+		slog.String("public_url", c.PublicURL),
+		slog.String("admin_password", redactSet(c.AdminPassword)),
+		slog.String("turn_secret", redactSet(c.TURNSecret)),
+		slog.String("turn_password", redactSet(c.TURNPassword)),
+	)
+}
+
+// String redacts secret fields in fmt formatting.
+func (c Config) String() string {
+	return fmt.Sprintf("Config{Listen:%q DataDir:%q PublicURL:%q AdminPassword:%q TURNSecret:%q TURNPassword:%q}",
+		c.Listen, c.DataDir, c.PublicURL, redactSet(c.AdminPassword), redactSet(c.TURNSecret), redactSet(c.TURNPassword))
+}
+
+// GoString redacts secret fields in %#v formatting.
+func (c Config) GoString() string { return c.String() }
