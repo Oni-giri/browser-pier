@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/capture"
+	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
 const (
@@ -182,6 +183,8 @@ func TestSoundCaptureProfileSwitchAndToggleOffStopsCapture(t *testing.T) {
 			`name="allow_sound_capture"`,
 			"Agents may capture sound",
 			"calls, voicemails, or meetings",
+			"optional video",
+			"what plays on screen",
 		)
 	}
 
@@ -538,5 +541,199 @@ func TestAdminCaptureListDownloadDeleteAndAuth(t *testing.T) {
 	}
 	if r := f.get(seg1URL); r.code != http.StatusNotFound {
 		t.Fatalf("segment after delete: %d, want 404", r.code)
+	}
+}
+
+func (f *fixture) seedFinishedVideoCapture(store *capture.Store, profile, sessionID, captureID, tokenName string, region *capture.Region) capture.CaptureInfo {
+	f.t.Helper()
+	dir := filepath.Join(f.m.Layout().DataDir, "captures", profile, sessionID, captureID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	at := time.Now().Add(-15 * time.Minute).UTC().Truncate(time.Second)
+	ended := at.Add(90 * time.Second)
+	audioBytes := buildTestOpusStream(11, []byte("video-capture-audio-one"))
+	videoBytes := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2fake-mp4-video-one")
+	info := capture.CaptureInfo{
+		ID:              captureID,
+		SessionID:       sessionID,
+		Profile:         profile,
+		TokenID:         "tok_vid",
+		TokenName:       tokenName,
+		State:           capture.StateEnded,
+		StartedAt:       at,
+		EndedAt:         &ended,
+		MaxMinutes:      45,
+		Video:           true,
+		Region:          region,
+		StopReason:      "stopped",
+		TotalBytes:      int64(len(audioBytes) + len(videoBytes)),
+		DurationSeconds: 90,
+		Segments: []capture.Segment{
+			{
+				File:       "0001.ogg",
+				Start:      at,
+				End:        ended,
+				Bytes:      int64(len(audioBytes)),
+				VideoFile:  "0001.mp4",
+				VideoBytes: int64(len(videoBytes)),
+			},
+		},
+	}
+	b, err := json.Marshal(info)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{
+		"index.json": b,
+		"0001.ogg":   audioBytes,
+		"0001.mp4":   videoBytes,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if err := store.Reconcile(map[string]bool{profile: true}); err != nil {
+		f.t.Fatal(err)
+	}
+	got, err := store.GetInSession(profile, sessionID, captureID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return got
+}
+
+func TestAdminVideoCaptureRenderingAndMP4Downloads(t *testing.T) {
+	f := newFixture(t)
+	store, _, _ := f.withCapture()
+	f.profile("google")
+
+	const (
+		vidRegionID = "cap_111111111111111111111111"
+		vidFullID   = "cap_222222222222222222222222"
+	)
+	f.seedFinishedCapture(store, "google", capTestSession, capTestID, "audio-agent")
+	f.seedFinishedVideoCapture(store, "google", capTestSession, vidRegionID, "region-agent", &capture.Region{X: 120, Y: 80, W: 320, H: 240})
+	f.seedFinishedVideoCapture(store, "google", capTestSession, vidFullID, "full-agent", nil)
+
+	page := f.get("/profiles/google")
+	regionMP4URL := "/profiles/google/captures/" + capTestSession + "/" + vidRegionID + "/0001.mp4"
+	regionOGGURL := "/profiles/google/captures/" + capTestSession + "/" + vidRegionID + "/0001.ogg"
+	fullMP4URL := "/profiles/google/captures/" + capTestSession + "/" + vidFullID + "/0001.mp4"
+	fullOGGURL := "/profiles/google/captures/" + capTestSession + "/" + vidFullID + "/0001.ogg"
+
+	want(t, page, http.StatusOK,
+		`<span class="cap-tag">Video + sound</span>`,
+		"region-agent",
+		"320×240",
+		"Region 320×240 at (120, 80)",
+		"full-agent",
+		"Full screen",
+		"audio-agent",
+		regionMP4URL,
+		regionOGGURL,
+		fullMP4URL,
+		fullOGGURL,
+	)
+	if strings.Contains(page.body, "pill help") {
+		t.Fatal("video capture rendered an orange pill")
+	}
+
+	// Admin download of .mp4 serves exact bytes, security headers, and .mp4 Content-Disposition.
+	mp4Resp := f.get(regionMP4URL)
+	want(t, mp4Resp, http.StatusOK, "ftypisom", "fake-mp4-video-one")
+	for k, v := range map[string]string{
+		"Content-Type":            "application/octet-stream",
+		"X-Content-Type-Options":  "nosniff",
+		"Content-Security-Policy": "sandbox",
+		"Cache-Control":           "no-store",
+		"Content-Disposition":     `attachment; filename="0001.mp4"`,
+	} {
+		if got := mp4Resp.header.Get(k); got != v {
+			t.Errorf("mp4 header %s = %q, want %q", k, got, v)
+		}
+	}
+
+	// Companion .ogg download keeps .ogg Content-Disposition and security headers.
+	oggResp := f.get(regionOGGURL)
+	want(t, oggResp, http.StatusOK, "OggS", "video-capture-audio-one")
+	if got := oggResp.header.Get("Content-Disposition"); got != `attachment; filename="0001.ogg"` {
+		t.Errorf("ogg Content-Disposition = %q, want attachment filename 0001.ogg", got)
+	}
+
+	// Unlisted .mp4, .part, and traversal paths return 404.
+	for _, bad := range []string{"0002.mp4", "0001.mp4.part", "index.json", "..%2Findex.json"} {
+		if r := f.get("/profiles/google/captures/" + capTestSession + "/" + vidRegionID + "/" + bad); r.code != http.StatusNotFound {
+			t.Errorf("bad video segment %s: %d, want 404", bad, r.code)
+		}
+	}
+
+	// Agent token and signed-out requests cannot download .mp4 from the admin route.
+	_, token, err := f.tokens.Create(context.Background(), "other-agent", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for who, hdr := range map[string][]string{"agent token": {"Authorization", "Bearer " + token}, "signed out": nil} {
+		req, _ := http.NewRequest(http.MethodGet, f.srv.URL+regionMP4URL, nil)
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		signIn := who == "signed out" && resp.StatusCode == http.StatusSeeOther && strings.HasPrefix(resp.Header.Get("Location"), "/login")
+		if (resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusNotFound && !signIn) || strings.Contains(string(body), "ftypisom") {
+			t.Errorf("GET %s with %s: %d %.200s", regionMP4URL, who, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestActiveVideoCaptureLiveLineAndSideCard(t *testing.T) {
+	f := newFixture(t)
+	_, capr, audioDialer := f.withCapture()
+	videoDialer := newFakeCapDialer()
+	capr.SetVideoDialer(func(ctx context.Context, profile string, _ *capture.Region, handover bool) (io.ReadCloser, error) {
+		return videoDialer.dial(ctx, profile, handover)
+	})
+	f.profile("google")
+	p, _ := f.m.Profiles().Get(context.Background(), "google")
+	p.AllowSoundCapture = true
+	if _, err := f.m.Profiles().Update(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := f.m.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.StartCaptureWithOptions(context.Background(), sess.ID, "tok1", "watcher", sessions.StartCaptureOptions{
+		MaxMinutes: 45,
+		Video:      true,
+		Region:     &capture.Region{X: 100, Y: 60, W: 321, H: 241},
+	}, func() bool { return true }); err != nil {
+		t.Fatalf("StartCaptureWithOptions: %v", err)
+	}
+	select {
+	case pw := <-audioDialer.ch:
+		_, _ = pw.Write(buildTestOpusStream(1, []byte("hello")))
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for audio dial")
+	}
+
+	page := f.get("/profiles/google")
+	want(t, page, http.StatusOK,
+		`<span class="pill rec"`,
+		`>Capturing</span>`,
+		`<span class="cap-tag">Video + sound</span>`,
+		"video and sound (320×240)",
+		"Capturing video + sound (320×240) for watcher.",
+	)
+	if strings.Contains(page.body, "pill help") {
+		t.Fatal("active video capture rendered an orange pill")
+	}
+	if r := f.post("/profiles/google/capture/stop", url.Values{}); r.code != http.StatusSeeOther {
+		t.Fatalf("stop video capture: %d", r.code)
 	}
 }

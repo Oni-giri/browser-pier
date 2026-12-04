@@ -37,8 +37,10 @@ type profilePageData struct {
 	// RetentionDays how long they are kept.
 	Recordings    []recordingRow
 	RetentionDays int
-	// Captures are the profile's agent sound captures, newest first.
-	Captures []captureRow
+	// Captures are the profile's agent sound and video+sound captures, newest first.
+	Captures      []captureRow
+	CaptureVideo  bool
+	CaptureRegion string
 	// liveRec is the live session's recording so far, for LogLink.
 	liveRec *recording.Index
 	// Losing: the session may be recorded, but nothing is kept for now.
@@ -142,6 +144,14 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 		d.Log, d.LogMore = u.m.RecentActivity(d.Session.ID, sideLog)
 		if d.Session.BlockAds {
 			d.Blocked, d.BlockedRead = u.m.Blocked(ctx, name)
+		}
+		if info, ok := u.m.CaptureStatus(d.Session.ID); ok && info.Video {
+			d.CaptureVideo = true
+			if info.Region != nil {
+				d.CaptureRegion = fmt.Sprintf("%d×%d", info.Region.W, info.Region.H)
+			} else {
+				d.CaptureRegion = "Full screen"
+			}
 		}
 	}
 	if !d.Live() {

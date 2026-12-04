@@ -664,6 +664,7 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical}
 .cap-item:first-child{padding-top:0;border-top:0}
 .cap-row{display:flex;align-items:center;gap:10px}
 .cap-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cap-tag{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;background:var(--fill);color:var(--ink-2);font-size:12px;font-weight:500}
 .cap-segs{display:flex;flex-wrap:wrap;gap:6px}
 .cap-gaps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 .player-stage{position:relative;background:var(--stage-bg);border-radius:12px;overflow:hidden;display:flex;justify-content:center}
