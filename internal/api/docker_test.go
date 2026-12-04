@@ -197,6 +197,7 @@ func newRealAPIEnv(t *testing.T, env ...string) agent {
 	}
 	capStore := capture.NewStore(filepath.Join(dir, "captures"), log)
 	capturer := capture.NewCapturer(capStore, m.CaptureStream, log)
+	capturer.SetVideoDialer(m.CaptureVideoStream)
 	t.Cleanup(func() {
 		capturer.Close()
 		capStore.Close()

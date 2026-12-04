@@ -617,3 +617,231 @@ func TestCaptureStartDuringHumanControlAndHold(t *testing.T) {
 		t.Fatalf("POST /capture after release: %d %s, want 201", code, b)
 	}
 }
+
+func makeTestMP4Box(typ string, payload []byte) []byte {
+	out := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+	copy(out[4:8], typ)
+	copy(out[8:], payload)
+	return out
+}
+
+func makeTestMP4Init() []byte {
+	ftyp := makeTestMP4Box("ftyp", []byte("iso5\x00\x00\x02\x00iso5mp41"))
+	var moovPayload []byte
+	moovPayload = append(moovPayload, makeTestMP4Box("mvhd", make([]byte, 16))...)
+	moovPayload = append(moovPayload, makeTestMP4Box("trak", make([]byte, 16))...)
+	moovPayload = append(moovPayload, makeTestMP4Box("trak", make([]byte, 16))...)
+	moovPayload = append(moovPayload, makeTestMP4Box("mvex", make([]byte, 16))...)
+	moov := makeTestMP4Box("moov", moovPayload)
+	return append(ftyp, moov...)
+}
+
+func makeTestMP4Fragment(seq uint32, payload []byte) []byte {
+	mfhdBody := make([]byte, 8)
+	binary.BigEndian.PutUint32(mfhdBody[4:8], seq)
+	var moofPayload []byte
+	moofPayload = append(moofPayload, makeTestMP4Box("mfhd", mfhdBody)...)
+	moofPayload = append(moofPayload, makeTestMP4Box("traf", make([]byte, 12))...)
+	moof := makeTestMP4Box("moof", moofPayload)
+	mdat := makeTestMP4Box("mdat", payload)
+	return append(moof, mdat...)
+}
+
+// syntheticMP4Dialer streams valid two-track fragmented MP4 boxes (optionally
+// embedding payloadMarker in mdat) until ctx is cancelled, recording dialed regions.
+func syntheticMP4Dialer(payloadMarker []byte, onDial func(region *capture.Region)) capture.VideoDialer {
+	return func(ctx context.Context, _ string, region *capture.Region, _ bool) (io.ReadCloser, error) {
+		if onDial != nil {
+			var copyR *capture.Region
+			if region != nil {
+				r := *region
+				copyR = &r
+			}
+			onDial(copyR)
+		}
+		pr, pw := io.Pipe()
+		go func() {
+			defer func() { _ = pw.Close() }()
+			if _, err := pw.Write(makeTestMP4Init()); err != nil {
+				return
+			}
+			payload := payloadMarker
+			if len(payload) == 0 {
+				payload = bytes.Repeat([]byte{0x42}, 64)
+			}
+			seq := uint32(1)
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if _, err := pw.Write(makeTestMP4Fragment(seq, payload)); err != nil {
+						return
+					}
+					seq++
+				}
+			}
+		}()
+		return pr, nil
+	}
+}
+
+func TestCaptureVideoValidationRegionAndDownload(t *testing.T) {
+	f := newFixture(t)
+	marker := append([]byte{0x00, 0x00, 0x01, 0x65}, []byte(filledSecret)...)
+	marker = append(marker, 0xfe, 0x00)
+
+	var dialedRegions []*capture.Region
+	var dialMu = make(chan struct{}, 1)
+	dialMu <- struct{}{}
+	recordRegion := func(r *capture.Region) {
+		<-dialMu
+		dialedRegions = append(dialedRegions, r)
+		dialMu <- struct{}{}
+	}
+
+	cap, _ := wireTestCapturer(t, f, syntheticOggDialer(nil))
+	cap.SetVideoDialer(syntheticMP4Dialer(marker, recordRegion))
+	cap.SetSegmentTiming(80*time.Millisecond, 20*time.Millisecond)
+	enableSoundCapture(t, f, "google", true)
+
+	_, otherTok, err := f.tokens.Create(context.Background(), "video-other", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := f.start(f.all, "google", "visual")
+	if err := f.m.RegisterSecret(s.ID, filledSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	// region with video: false -> 400 Bad Request.
+	code, _, body := f.request(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture",
+		`{"video": false, "region": {"x": 10, "y": 20, "w": 200, "h": 100}}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "region requires video: true") {
+		t.Fatalf("region with video=false: %d %s, want 400 'region requires video: true'", code, body)
+	}
+
+	// Degenerate and out-of-bounds regions -> 400 Bad Request with ErrInvalidRegion.
+	for _, bad := range []string{
+		`{"video": true, "region": {"x": 10, "y": 10, "w": 0, "h": 100}}`,
+		`{"video": true, "region": {"x": 10, "y": 10, "w": 1, "h": 100}}`,
+		`{"video": true, "region": {"x": 9999, "y": 10, "w": 100, "h": 100}}`,
+		`{"region": {"x": -100, "y": -100, "w": 50, "h": 50}}`,
+	} {
+		code, _, body = f.request(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture", bad)
+		if code != http.StatusBadRequest || !strings.Contains(body, capture.ErrInvalidRegion.Error()) {
+			t.Errorf("bad region %s: got %d %s, want 400 %q", bad, code, body, capture.ErrInvalidRegion.Error())
+		}
+	}
+
+	// Whole-screen video capture (video: true, no region).
+	var whole captureJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture", `{"video": true}`, &whole); code != http.StatusCreated {
+		t.Fatalf("start whole-screen video: %d", code)
+	}
+	if !whole.Video || whole.Region != nil {
+		t.Fatalf("whole-screen start response: video=%v region=%+v, want true/nil", whole.Video, whole.Region)
+	}
+	if code, _, b := f.request(f.all, http.MethodDelete, "/api/sessions/"+s.ID+"/capture", ""); code != http.StatusOK {
+		t.Fatalf("stop whole-screen capture: %d %s", code, b)
+	}
+
+	// Region without explicit video field -> implicitly enables video=true,
+	// clamps to screen, and rounds width/height down to even >= 2.
+	// Default profile screen is 1280x800; x=-10, y=50, w=321, h=241 -> x=0, y=50, w=310, h=240.
+	var started captureJSON
+	if code := f.call(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/capture",
+		`{"region": {"x": -10, "y": 50, "w": 321, "h": 241}}`, &started); code != http.StatusCreated {
+		t.Fatalf("start region video: %d", code)
+	}
+	wantRegion := capture.Region{X: 0, Y: 50, W: 310, H: 240}
+	if !started.Video || started.Region == nil || *started.Region != wantRegion {
+		t.Fatalf("region start response: video=%v region=%+v, want true / %+v", started.Video, started.Region, wantRegion)
+	}
+
+	// Wait for at least one finalized segment containing BOTH .ogg and .mp4.
+	var st captureJSON
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if code := f.call(f.all, http.MethodGet, "/api/sessions/"+s.ID+"/capture", "", &st); code == http.StatusOK && len(st.Segments) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for video segment: %+v", st)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	seg := st.Segments[0]
+	wantPrefix := "/api/sessions/" + s.ID + "/captures/" + started.ID
+	if seg.File != "0001.ogg" || seg.URL != wantPrefix+"/0001.ogg" || seg.Bytes <= 0 {
+		t.Fatalf("unexpected audio segment metadata: %+v", seg)
+	}
+	if seg.VideoFile != "0001.mp4" || seg.VideoURL != wantPrefix+"/0001.mp4" || seg.VideoBytes <= 0 {
+		t.Fatalf("unexpected video segment metadata: %+v", seg)
+	}
+
+	// Verify dialed region matches clamped/even screen-pixel region.
+	<-dialMu
+	gotDialed := append([]*capture.Region(nil), dialedRegions...)
+	dialMu <- struct{}{}
+	foundRegion := false
+	for _, r := range gotDialed {
+		if r != nil && *r == wantRegion {
+			foundRegion = true
+		}
+	}
+	if !foundRegion {
+		t.Errorf("video dialer never received clamped region %+v (saw %+v)", wantRegion, gotDialed)
+	}
+
+	// Download .mp4 while running: verify exact binary passthrough (unscrubbed),
+	// security headers, and filename in Content-Disposition.
+	code, hdr, rawMP4 := f.request(f.all, http.MethodGet, seg.VideoURL, "")
+	if code != http.StatusOK {
+		t.Fatalf("download 0001.mp4 while running: %d %s", code, rawMP4)
+	}
+	if hdr.Get("Content-Type") != "application/octet-stream" ||
+		hdr.Get("X-Content-Type-Options") != "nosniff" ||
+		hdr.Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("mp4 security headers: ct=%q nosniff=%q csp=%q",
+			hdr.Get("Content-Type"), hdr.Get("X-Content-Type-Options"), hdr.Get("Content-Security-Policy"))
+	}
+	if !strings.Contains(hdr.Get("Content-Disposition"), "0001.mp4") {
+		t.Errorf("Content-Disposition = %q, want filename 0001.mp4", hdr.Get("Content-Disposition"))
+	}
+	if !bytes.Contains([]byte(rawMP4), []byte("ftyp")) || !bytes.Contains([]byte(rawMP4), marker) {
+		t.Fatal("downloaded .mp4 missing ftyp or had binary secret marker altered by scrubber")
+	}
+	if strings.Contains(rawMP4, "<hidden>") {
+		t.Fatal("downloaded .mp4 contains <hidden> scrubber substitution")
+	}
+
+	// Token isolation on .mp4 while running -> 404.
+	if code, _, _ := f.request(otherTok, http.MethodGet, seg.VideoURL, ""); code != http.StatusNotFound {
+		t.Fatalf("other token GET .mp4 while running: %d, want 404", code)
+	}
+
+	// Stop capture, then stop session; verify .mp4 remains downloadable and isolated.
+	var stopped captureJSON
+	if code := f.call(f.all, http.MethodDelete, "/api/sessions/"+s.ID+"/capture", "", &stopped); code != http.StatusOK {
+		t.Fatalf("stop video capture: %d", code)
+	}
+	if !stopped.Video || stopped.Region == nil || *stopped.Region != wantRegion {
+		t.Fatalf("stopped video metadata: video=%v region=%+v", stopped.Video, stopped.Region)
+	}
+	if code := f.call(f.all, http.MethodDelete, "/api/sessions/"+s.ID, "", nil); code != http.StatusOK {
+		t.Fatalf("stop session: %d", code)
+	}
+
+	code, hdr, rawAfter := f.request(f.all, http.MethodGet, seg.VideoURL, "")
+	if code != http.StatusOK || rawAfter != rawMP4 || hdr.Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("download .mp4 after session end: code=%d len=%d want=%d ct=%q", code, len(rawAfter), len(rawMP4), hdr.Get("Content-Type"))
+	}
+	if code, _, _ := f.request(otherTok, http.MethodGet, seg.VideoURL, ""); code != http.StatusNotFound {
+		t.Fatalf("other token GET .mp4 after session end: %d, want 404", code)
+	}
+}
