@@ -92,7 +92,7 @@ RUN for t in xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-gnome 
 # Visual mode's element tree (PROJ-150) needs Chromium's AT-SPI bridge
 # (libatk-bridge, a dependency of chromium); it talks over the session bus
 # above, which carries the accessibility tree in Visual mode.
-RUN for el in ximagesrc videoconvert videoscale x264enc mp4mux fdsink pulsesrc opusenc oggmux audioconvert audioresample; do gst-inspect-1.0 "$el" >/dev/null || { echo "missing GStreamer element $el"; exit 1; }; done \
+RUN for el in ximagesrc videoconvert videoscale x264enc mp4mux fdsink pulsesrc opusenc oggmux audioconvert audioresample queue; do gst-inspect-1.0 "$el" >/dev/null || { echo "missing GStreamer element $el"; exit 1; }; done \
  && { command -v xclip >/dev/null || { echo "missing xclip, the live view's clipboard box"; exit 1; }; } \
  && { command -v xdotool >/dev/null || { echo "missing xdotool, Visual mode's input"; exit 1; }; } \
  && { ls /usr/lib/*/libatk-bridge-2.0.so.0 >/dev/null || { echo "missing libatk-bridge"; exit 1; }; } \

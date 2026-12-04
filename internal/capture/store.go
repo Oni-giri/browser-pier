@@ -54,12 +54,15 @@ const (
 	StateEnded   State = "ended"
 )
 
-// Segment is one finalized standalone Ogg/Opus file of a capture.
+// Segment is one finalized standalone segment of a capture (audio .ogg, and
+// for video captures, the paired .mp4 file beside it).
 type Segment struct {
-	File  string    `json:"file"`
-	Start time.Time `json:"start"`
-	End   time.Time `json:"end"`
-	Bytes int64     `json:"bytes"`
+	File       string    `json:"file"`
+	Start      time.Time `json:"start"`
+	End        time.Time `json:"end"`
+	Bytes      int64     `json:"bytes"`
+	VideoFile  string    `json:"video_file,omitempty"`
+	VideoBytes int64     `json:"video_bytes,omitempty"`
 }
 
 // Length is how long the segment lasts.
@@ -81,6 +84,8 @@ type CaptureInfo struct {
 	TokenID         string     `json:"token_id"`
 	TokenName       string     `json:"token_name,omitempty"`
 	State           State      `json:"state"`
+	Video           bool       `json:"video,omitempty"`
+	Region          *Region    `json:"region,omitempty"`
 	StartedAt       time.Time  `json:"started_at"`
 	EndedAt         *time.Time `json:"ended_at,omitempty"`
 	MaxMinutes      int        `json:"max_minutes"`
@@ -94,11 +99,13 @@ type CaptureInfo struct {
 }
 
 var (
-	profileRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
-	sessionRE = regexp.MustCompile(`^[0-9a-f]{24}$`)
-	captureRE = regexp.MustCompile(`^(?:cap_)?[0-9a-f]{24}$`)
-	segmentRE = regexp.MustCompile(`^[0-9]{4,6}\.ogg$`)
-	stagingRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	profileRE      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
+	sessionRE      = regexp.MustCompile(`^[0-9a-f]{24}$`)
+	captureRE      = regexp.MustCompile(`^(?:cap_)?[0-9a-f]{24}$`)
+	segmentRE      = regexp.MustCompile(`^[0-9]{4,6}\.(?:ogg|mp4)$`)
+	audioSegmentRE = regexp.MustCompile(`^[0-9]{4,6}\.ogg$`)
+	videoSegmentRE = regexp.MustCompile(`^[0-9]{4,6}\.mp4$`)
+	stagingRE      = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 	// ErrNotFound: no such capture or segment.
 	ErrNotFound = errors.New("capture not found")
@@ -362,25 +369,56 @@ func (s *Store) loadIndexLocked(root *os.Root, profile, sessionID, captureID str
 	var totalBytes int64
 	rewrite := false
 	for _, seg := range ix.Segments {
-		if !segmentRE.MatchString(seg.File) {
+		if seg.File != "" {
+			if !audioSegmentRE.MatchString(seg.File) {
+				seg.File, seg.Bytes = "", 0
+				rewrite = true
+			} else if fi, err := root.Stat(dir + "/" + seg.File); err != nil || !fi.Mode().IsRegular() {
+				seg.File, seg.Bytes = "", 0
+				rewrite = true
+			} else {
+				if seg.Bytes != fi.Size() {
+					seg.Bytes = fi.Size()
+					rewrite = true
+				}
+				listed[seg.File] = true
+				if n, _ := strconv.Atoi(strings.TrimSuffix(seg.File, ".ogg")); n > s.seq[captureID] {
+					s.seq[captureID] = n
+				}
+			}
+		} else if seg.Bytes != 0 {
+			seg.Bytes = 0
+			rewrite = true
+		}
+
+		if seg.VideoFile != "" {
+			if !videoSegmentRE.MatchString(seg.VideoFile) {
+				seg.VideoFile, seg.VideoBytes = "", 0
+				rewrite = true
+			} else if fi, err := root.Stat(dir + "/" + seg.VideoFile); err != nil || !fi.Mode().IsRegular() {
+				seg.VideoFile, seg.VideoBytes = "", 0
+				rewrite = true
+			} else {
+				if seg.VideoBytes != fi.Size() {
+					seg.VideoBytes = fi.Size()
+					rewrite = true
+				}
+				listed[seg.VideoFile] = true
+				if n, _ := strconv.Atoi(strings.TrimSuffix(seg.VideoFile, ".mp4")); n > s.seq[captureID] {
+					s.seq[captureID] = n
+				}
+			}
+		} else if seg.VideoBytes != 0 {
+			seg.VideoBytes = 0
+			rewrite = true
+		}
+
+		if seg.File == "" && seg.VideoFile == "" {
 			rewrite = true
 			continue
 		}
-		fi, err := root.Stat(dir + "/" + seg.File)
-		if err != nil || !fi.Mode().IsRegular() {
-			rewrite = true
-			continue
-		}
-		if seg.Bytes != fi.Size() {
-			seg.Bytes = fi.Size()
-			rewrite = true
-		}
-		listed[seg.File] = true
 		kept = append(kept, seg)
-		totalBytes += seg.Bytes
-		if n, _ := strconv.Atoi(strings.TrimSuffix(seg.File, ".ogg")); n > s.seq[captureID] {
-			s.seq[captureID] = n
-		}
+		totalBytes += seg.Bytes + seg.VideoBytes
 	}
 	ix.Segments = kept
 	if ix.TotalBytes != totalBytes {
@@ -683,8 +721,15 @@ func (s *Store) unreserveLocked(profile, captureID string, n int64) {
 	}
 }
 
+func segSortKey(seg Segment) string {
+	if seg.File != "" {
+		return seg.File
+	}
+	return seg.VideoFile
+}
+
 func (s *Store) writeIndexLocked(ix *CaptureInfo) error {
-	sort.Slice(ix.Segments, func(i, j int) bool { return ix.Segments[i].File < ix.Segments[j].File })
+	sort.Slice(ix.Segments, func(i, j int) bool { return segSortKey(ix.Segments[i]) < segSortKey(ix.Segments[j]) })
 	sort.Slice(ix.Gaps, func(i, j int) bool { return ix.Gaps[i].Start.Before(ix.Gaps[j].Start) })
 	if ix.Segments == nil {
 		ix.Segments = []Segment{}
@@ -898,6 +943,306 @@ func (d *segmentDraft) commit(start, end time.Time, gaps []Gap, durationSec floa
 	return seg, nil
 }
 
+// pairedSegmentDraft manages one logical segment NNNN with paired audio
+// (NNNN.ogg.part) and video (NNNN.mp4.part) files written concurrently under
+// the same sequence number and finalized atomically together.
+type pairedSegmentDraft struct {
+	s         *Store
+	profile   string
+	sessionID string
+	captureID string
+
+	mu         sync.Mutex
+	seq        int
+	audioName  string
+	audioFile  *os.File
+	audioBytes int64
+	videoName  string
+	videoFile  *os.File
+	videoBytes int64
+	closed     bool
+}
+
+func (s *Store) newPairedSegment(profile, sessionID, captureID string) (*pairedSegmentDraft, error) {
+	if err := checkAllIDs(profile, sessionID, captureID); err != nil {
+		return nil, err
+	}
+	return &pairedSegmentDraft{
+		s:         s,
+		profile:   profile,
+		sessionID: sessionID,
+		captureID: captureID,
+	}, nil
+}
+
+func (d *pairedSegmentDraft) openTrack(ext string, first []byte) error {
+	n := int64(len(first))
+	if !d.s.reserve(d.profile, d.captureID, n) {
+		return ErrNoRoom
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		d.s.mu.Lock()
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return errors.New("segment draft is closed")
+	}
+
+	d.s.mu.Lock()
+	root, err := d.s.openRootLocked(true)
+	if err != nil {
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return err
+	}
+	dir := captureDir(d.profile, d.sessionID, d.captureID)
+	if err := root.MkdirAll(dir, 0o700); err != nil {
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return err
+	}
+	allocated := false
+	seq := d.seq
+	if seq == 0 {
+		d.s.seq[d.captureID]++
+		seq = d.s.seq[d.captureID]
+		d.s.writing[d.captureID]++
+		allocated = true
+	}
+	name := fmt.Sprintf("%04d.%s", seq, ext)
+	f, err := root.OpenFile(dir+"/"+name+partSuffix, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if allocated {
+			if d.s.writing[d.captureID]--; d.s.writing[d.captureID] <= 0 {
+				delete(d.s.writing, d.captureID)
+			}
+		}
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return err
+	}
+	d.s.mu.Unlock()
+
+	written, werr := f.Write(first)
+	if werr == nil && written < len(first) {
+		werr = errors.New("short write")
+	}
+	if werr != nil {
+		_ = f.Close()
+		d.s.mu.Lock()
+		if d.s.root != nil {
+			_ = d.s.root.Remove(dir + "/" + name + partSuffix)
+		}
+		if allocated {
+			if d.s.writing[d.captureID]--; d.s.writing[d.captureID] <= 0 {
+				delete(d.s.writing, d.captureID)
+			}
+		}
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return werr
+	}
+
+	d.seq = seq
+	if ext == "ogg" {
+		d.audioName = name
+		d.audioFile = f
+		d.audioBytes += n
+	} else {
+		d.videoName = name
+		d.videoFile = f
+		d.videoBytes += n
+	}
+	return nil
+}
+
+func (d *pairedSegmentDraft) openAudio(first []byte) error { return d.openTrack("ogg", first) }
+func (d *pairedSegmentDraft) openVideo(first []byte) error { return d.openTrack("mp4", first) }
+
+func (d *pairedSegmentDraft) writeAudio(b []byte) error {
+	n := int64(len(b))
+	if !d.s.reserve(d.profile, d.captureID, n) {
+		return ErrNoRoom
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.audioFile == nil {
+		d.s.mu.Lock()
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return errors.New("audio track is not open")
+	}
+	written, err := d.audioFile.Write(b)
+	d.audioBytes += n
+	if err == nil && written < len(b) {
+		err = errors.New("short write")
+	}
+	return err
+}
+
+func (d *pairedSegmentDraft) writeVideo(b []byte) error {
+	n := int64(len(b))
+	if !d.s.reserve(d.profile, d.captureID, n) {
+		return ErrNoRoom
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.videoFile == nil {
+		d.s.mu.Lock()
+		d.s.unreserveLocked(d.profile, d.captureID, n)
+		d.s.mu.Unlock()
+		return errors.New("video track is not open")
+	}
+	written, err := d.videoFile.Write(b)
+	d.videoBytes += n
+	if err == nil && written < len(b) {
+		err = errors.New("short write")
+	}
+	return err
+}
+
+func (d *pairedSegmentDraft) stats() (hasAny bool, audioBytes, videoBytes int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.audioFile != nil || d.videoFile != nil, d.audioBytes, d.videoBytes
+}
+
+func (d *pairedSegmentDraft) abort() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	d.closed = true
+	if d.audioFile != nil {
+		_ = d.audioFile.Close()
+	}
+	if d.videoFile != nil {
+		_ = d.videoFile.Close()
+	}
+	s := d.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir := captureDir(d.profile, d.sessionID, d.captureID)
+	if s.root != nil {
+		if d.audioName != "" {
+			_ = s.root.Remove(dir + "/" + d.audioName + partSuffix)
+		}
+		if d.videoName != "" {
+			_ = s.root.Remove(dir + "/" + d.videoName + partSuffix)
+		}
+	}
+	if total := d.audioBytes + d.videoBytes; total > 0 {
+		s.unreserveLocked(d.profile, d.captureID, total)
+	}
+	if d.seq != 0 {
+		if s.writing[d.captureID]--; s.writing[d.captureID] <= 0 {
+			delete(s.writing, d.captureID)
+		}
+	}
+}
+
+func (d *pairedSegmentDraft) commit(start, end time.Time, gaps []Gap, durationSec float64) (Segment, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return Segment{}, errors.New("segment draft already closed")
+	}
+	d.closed = true
+	if d.seq == 0 {
+		return Segment{}, nil
+	}
+	var ioErr error
+	if d.audioFile != nil {
+		ioErr = errors.Join(ioErr, d.audioFile.Sync(), d.audioFile.Close())
+	}
+	if d.videoFile != nil {
+		ioErr = errors.Join(ioErr, d.videoFile.Sync(), d.videoFile.Close())
+	}
+
+	s := d.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() {
+		if s.writing[d.captureID]--; s.writing[d.captureID] <= 0 {
+			delete(s.writing, d.captureID)
+		}
+	}()
+	if total := d.audioBytes + d.videoBytes; total > 0 {
+		s.unreserveLocked(d.profile, d.captureID, total)
+	}
+
+	dir := captureDir(d.profile, d.sessionID, d.captureID)
+	cleanupParts := func() {
+		if s.root == nil {
+			return
+		}
+		if d.audioName != "" {
+			_ = s.root.Remove(dir + "/" + d.audioName + partSuffix)
+		}
+		if d.videoName != "" {
+			_ = s.root.Remove(dir + "/" + d.videoName + partSuffix)
+		}
+	}
+	if ioErr != nil {
+		cleanupParts()
+		return Segment{}, ioErr
+	}
+	if s.root == nil {
+		return Segment{}, ErrNotFound
+	}
+
+	audioRenamed := false
+	if d.audioName != "" {
+		if err := s.root.Rename(dir+"/"+d.audioName+partSuffix, dir+"/"+d.audioName); err != nil {
+			cleanupParts()
+			return Segment{}, err
+		}
+		audioRenamed = true
+	}
+	videoRenamed := false
+	if d.videoName != "" {
+		if err := s.root.Rename(dir+"/"+d.videoName+partSuffix, dir+"/"+d.videoName); err != nil {
+			if audioRenamed {
+				_ = s.root.Remove(dir + "/" + d.audioName)
+			}
+			cleanupParts()
+			return Segment{}, err
+		}
+		videoRenamed = true
+	}
+
+	ix := s.lookupLocked(d.profile, d.sessionID, d.captureID)
+	if ix == nil {
+		if audioRenamed {
+			_ = s.root.Remove(dir + "/" + d.audioName)
+		}
+		if videoRenamed {
+			_ = s.root.Remove(dir + "/" + d.videoName)
+		}
+		return Segment{}, ErrNotFound
+	}
+	seg := Segment{
+		File:       d.audioName,
+		Start:      start,
+		End:        end,
+		Bytes:      d.audioBytes,
+		VideoFile:  d.videoName,
+		VideoBytes: d.videoBytes,
+	}
+	ix.Segments = append(ix.Segments, seg)
+	ix.TotalBytes += seg.Bytes + seg.VideoBytes
+	ix.DurationSeconds = durationSec
+	if len(gaps) > 0 {
+		ix.Gaps = append(ix.Gaps, gaps...)
+	}
+	if err := s.writeIndexLocked(ix); err != nil {
+		return Segment{}, err
+	}
+	return seg, nil
+}
+
 func (s *Store) lookupLocked(profile, sessionID, captureID string) *CaptureInfo {
 	if sessions := s.cat[profile]; sessions != nil {
 		if captures := sessions[sessionID]; captures != nil {
@@ -909,6 +1254,10 @@ func (s *Store) lookupLocked(profile, sessionID, captureID string) *CaptureInfo 
 
 func copyInfo(ix *CaptureInfo) CaptureInfo {
 	c := *ix
+	if ix.Region != nil {
+		r := *ix.Region
+		c.Region = &r
+	}
 	if ix.EndedAt != nil {
 		t := *ix.EndedAt
 		c.EndedAt = &t
@@ -1018,7 +1367,7 @@ func (s *Store) OpenSegment(profile, sessionID, captureID, filename string) (*os
 		return nil, Segment{}, ErrNotFound
 	}
 	for _, seg := range ix.Segments {
-		if seg.File == filename {
+		if seg.File == filename || (seg.VideoFile != "" && seg.VideoFile == filename) {
 			f, err := s.root.Open(captureDir(profile, sessionID, captureID) + "/" + filename)
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, Segment{}, ErrNotFound

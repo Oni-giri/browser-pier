@@ -196,6 +196,7 @@ func run(log *slog.Logger) error {
 	})
 	defer capStore.Close()
 	capturer := capture.NewCapturer(capStore, mgr.CaptureStream, log)
+	capturer.SetVideoDialer(mgr.CaptureVideoStream)
 	// Deferred after mgr.Close, so it runs first: segments under way are
 	// finalized before the manager lets go.
 	defer capturer.Close()

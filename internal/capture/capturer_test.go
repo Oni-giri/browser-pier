@@ -829,3 +829,411 @@ func TestCapturerCancelAndStopHelpers(t *testing.T) {
 		t.Fatalf("stored2 = %+v, err=%v; want ended/profile_deleted", got2, err)
 	}
 }
+
+type videoDialCall struct {
+	profile  string
+	region   *Region
+	handover bool
+	w        *io.PipeWriter
+	ctx      context.Context
+}
+
+type fakeVideoBrowser struct {
+	ch chan videoDialCall
+}
+
+func newFakeVideoBrowser() *fakeVideoBrowser {
+	return &fakeVideoBrowser{ch: make(chan videoDialCall, 16)}
+}
+
+func (fv *fakeVideoBrowser) dial(ctx context.Context, profile string, region *Region, handover bool) (io.ReadCloser, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	pr, pw := io.Pipe()
+	var regCopy *Region
+	if region != nil {
+		r := *region
+		regCopy = &r
+	}
+	fv.ch <- videoDialCall{profile: profile, region: regCopy, handover: handover, w: pw, ctx: ctx}
+	return pr, nil
+}
+
+func (fv *fakeVideoBrowser) next(t *testing.T) videoDialCall {
+	t.Helper()
+	select {
+	case c := <-fv.ch:
+		return c
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for video dial")
+		return videoDialCall{}
+	}
+}
+
+func newTestVideoCapturer(t *testing.T) (*Capturer, *Store, *fakeAudioBrowser, *fakeVideoBrowser) {
+	t.Helper()
+	c, st, fa := newTestCapturer(t)
+	fv := newFakeVideoBrowser()
+	c.SetVideoDialer(fv.dial)
+	return c, st, fa, fv
+}
+
+func TestCapturerVideoDualStreamAndRegion(t *testing.T) {
+	// Without SetVideoDialer, Video: true must fail with ErrDisabled.
+	cNoVid, _, _ := newTestCapturer(t)
+	if _, err := cNoVid.Start(StartRequest{SessionID: testSess, Profile: testProf, Video: true, GateAllow: true}); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Start(Video=true) without VideoDialer = %v, want ErrDisabled", err)
+	}
+
+	c, st, fa, fv := newTestVideoCapturer(t)
+	reg := &Region{X: 100, Y: 50, W: 400, H: 300}
+	info, err := c.Start(StartRequest{
+		SessionID: testSess,
+		Profile:   testProf,
+		TokenID:   "tok-v",
+		TokenName: "vid-agent",
+		Video:     true,
+		Region:    reg,
+		GateAllow: true,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !info.Video || info.Region == nil || *info.Region != *reg {
+		t.Fatalf("Start info = %+v, want Video=true Region=%+v", info, reg)
+	}
+
+	ad := fa.next(t)
+	vd := fv.next(t)
+	if ad.handover || vd.handover {
+		t.Fatal("initial dials must not use handover=true")
+	}
+	if vd.region == nil || *vd.region != *reg {
+		t.Fatalf("video dial region = %+v, want %+v", vd.region, reg)
+	}
+
+	oggBytes := append(testOggHeaders(1), testAudioPage(1, 2, 'A', 120)...)
+	mp4Bytes := append(testMP4Init(), testMP4Fragment(1, 'V', 240)...)
+	if _, err := ad.w.Write(oggBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vd.w.Write(mp4Bytes); err != nil {
+		t.Fatal(err)
+	}
+
+	wantTotal := int64(len(oggBytes) + len(mp4Bytes))
+	waitUntil(t, "both audio and video bytes in flight", func() bool {
+		live, ok := c.Status(testSess)
+		return ok && live.TotalBytes == wantTotal
+	})
+
+	stopped, err := c.Stop(testSess, "stopped")
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	_ = ad.w.Close()
+	_ = vd.w.Close()
+
+	if !stopped.Video || stopped.Region == nil || *stopped.Region != *reg || len(stopped.Segments) != 1 {
+		t.Fatalf("stopped = %+v", stopped)
+	}
+	seg := stopped.Segments[0]
+	if seg.File != "0001.ogg" || seg.VideoFile != "0001.mp4" || seg.Bytes != int64(len(oggBytes)) || seg.VideoBytes != int64(len(mp4Bytes)) {
+		t.Fatalf("segment = %+v", seg)
+	}
+	if stopped.TotalBytes != wantTotal {
+		t.Fatalf("TotalBytes = %d, want %d", stopped.TotalBytes, wantTotal)
+	}
+	if got := readCapSegment(t, st, testProf, testSess, info.ID, "0001.ogg"); !bytes.Equal(got, oggBytes) {
+		t.Fatal("0001.ogg content mismatch")
+	}
+	if got := readCapSegment(t, st, testProf, testSess, info.ID, "0001.mp4"); !bytes.Equal(got, mp4Bytes) {
+		t.Fatal("0001.mp4 content mismatch")
+	}
+}
+
+func TestCapturerVideoGateCloseDropsPostCloseBytesAndNoPauseOverlap(t *testing.T) {
+	c, st, fa, fv := newTestVideoCapturer(t)
+	info, err := c.Start(StartRequest{SessionID: testSess, Profile: testProf, TokenID: "tok1", Video: true, GateAllow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ad1 := fa.next(t)
+	vd1 := fv.next(t)
+	ogg1 := append(testOggHeaders(10), testAudioPage(10, 2, 'A', 100)...)
+	mp41 := append(testMP4Init(), testMP4Fragment(1, 'V', 160)...)
+	if _, err := ad1.w.Write(ogg1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vd1.w.Write(mp41); err != nil {
+		t.Fatal(err)
+	}
+	want1 := int64(len(ogg1) + len(mp41))
+	waitUntil(t, "pre-gate bytes written", func() bool {
+		live, ok := c.Status(testSess)
+		return ok && live.TotalBytes == want1
+	})
+
+	// Person takes control: gate closes immediately.
+	c.SetGate(testSess, false, Person)
+
+	// Blast secret post-gate audio and video after SetGate(false).
+	go func() {
+		for seq := uint32(3); seq <= 20; seq++ {
+			if _, err := ad1.w.Write(testAudioPage(10, seq, 'P', 120)); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		for i := 0; i < 20; i++ {
+			if _, err := vd1.w.Write(testMP4Fragment(1, 'Q', 200)); err != nil {
+				return
+			}
+		}
+	}()
+
+	waitUntil(t, "segment 1 finalized after gate close", func() bool {
+		ci, err := st.Get(info.ID)
+		return err == nil && len(ci.Segments) == 1
+	})
+
+	seg1Ogg := readCapSegment(t, st, testProf, testSess, info.ID, "0001.ogg")
+	seg1MP4 := readCapSegment(t, st, testProf, testSess, info.ID, "0001.mp4")
+	if bytes.Contains(seg1Ogg, bytes.Repeat([]byte{'P'}, 16)) || len(seg1Ogg) != len(ogg1) {
+		t.Fatalf("0001.ogg leaked post-gate bytes: len=%d want=%d", len(seg1Ogg), len(ogg1))
+	}
+	if bytes.Contains(seg1MP4, bytes.Repeat([]byte{'Q'}, 16)) || len(seg1MP4) != len(mp41) {
+		t.Fatalf("0001.mp4 leaked post-gate bytes: len=%d want=%d", len(seg1MP4), len(mp41))
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	c.SetGate(testSess, true, "")
+
+	ad2 := fa.next(t)
+	vd2 := fv.next(t)
+	if ad2.handover || vd2.handover {
+		t.Fatal("reopen after pause must NOT use handover=true")
+	}
+	ogg2 := append(testOggHeaders(20), testAudioPage(20, 2, 'R', 80)...)
+	mp42 := append(testMP4Init(), testMP4Fragment(1, 'W', 120)...)
+	if _, err := ad2.w.Write(ogg2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vd2.w.Write(mp42); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "segment 2 bytes written", func() bool {
+		live, ok := c.Status(testSess)
+		return ok && live.State == StateRunning && live.TotalBytes == want1+int64(len(ogg2)+len(mp42))
+	})
+
+	stopped, err := c.Stop(testSess, "stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ad1.w.Close()
+	_ = vd1.w.Close()
+	_ = ad2.w.Close()
+	_ = vd2.w.Close()
+
+	if len(stopped.Segments) != 2 {
+		t.Fatalf("segments = %+v, want 2", stopped.Segments)
+	}
+	if stopped.Segments[1].File != "0002.ogg" || stopped.Segments[1].VideoFile != "0002.mp4" {
+		t.Fatalf("seg 2 = %+v", stopped.Segments[1])
+	}
+	if stopped.Segments[1].Start.Before(stopped.Segments[0].End) {
+		t.Fatalf("pause resume must not overlap: seg0.End=%v seg1.Start=%v", stopped.Segments[0].End, stopped.Segments[1].Start)
+	}
+	if len(stopped.Gaps) != 1 || stopped.Gaps[0].Reason != Person {
+		t.Fatalf("gaps = %+v, want [Person]", stopped.Gaps)
+	}
+}
+
+func TestCapturerVideoPlannedRolloverOverlap(t *testing.T) {
+	c, _, fa, fv := newTestVideoCapturer(t)
+	c.SetSegmentTiming(250*time.Millisecond, 80*time.Millisecond)
+
+	if _, err := c.Start(StartRequest{SessionID: testSess, Profile: testProf, TokenID: "tok1", Video: true, GateAllow: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	ad1 := fa.next(t)
+	vd1 := fv.next(t)
+	if ad1.handover || vd1.handover {
+		t.Fatal("primary dials must not have handover=true")
+	}
+
+	// Keep feeding primary audio and video until cancelled.
+	go func() {
+		defer func() { _ = ad1.w.Close() }()
+		if _, err := ad1.w.Write(testOggHeaders(1)); err != nil {
+			return
+		}
+		for seq := uint32(2); ; seq++ {
+			if _, err := ad1.w.Write(testAudioPage(1, seq, '1', 60)); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer func() { _ = vd1.w.Close() }()
+		if _, err := vd1.w.Write(testMP4Init()); err != nil {
+			return
+		}
+		for {
+			if _, err := vd1.w.Write(testMP4Fragment(1, '1', 100)); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	// Rollover triggers handover=true on BOTH audio and video.
+	ad2 := fa.next(t)
+	vd2 := fv.next(t)
+	if !ad2.handover || !vd2.handover {
+		t.Fatalf("rollover dials handover=(%v, %v), want (true, true)", ad2.handover, vd2.handover)
+	}
+	if _, err := ad2.w.Write(append(testOggHeaders(2), testAudioPage(2, 2, '2', 60)...)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vd2.w.Write(append(testMP4Init(), testMP4Fragment(1, '2', 100)...)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for primary to finish its overlap and commit segment 1.
+	waitUntil(t, "primary video segment finalized after overlap", func() bool {
+		live, ok := c.Status(testSess)
+		return ok && len(live.Segments) >= 1
+	})
+
+	stopped, err := c.Stop(testSess, "stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ad2.w.Close()
+	_ = vd2.w.Close()
+
+	if len(stopped.Segments) < 2 {
+		t.Fatalf("segments = %+v, want >= 2", stopped.Segments)
+	}
+	if stopped.Segments[0].File != "0001.ogg" || stopped.Segments[0].VideoFile != "0001.mp4" ||
+		stopped.Segments[1].File != "0002.ogg" || stopped.Segments[1].VideoFile != "0002.mp4" {
+		t.Fatalf("unexpected rollover segments: %+v", stopped.Segments)
+	}
+	if !stopped.Segments[1].Start.Before(stopped.Segments[0].End) {
+		t.Fatalf("expected planned rollover overlap: seg0.End=%v seg1.Start=%v", stopped.Segments[0].End, stopped.Segments[1].Start)
+	}
+	if len(stopped.Gaps) != 0 {
+		t.Fatalf("planned rollover should leave no gaps, got %+v", stopped.Gaps)
+	}
+}
+
+func TestCapturerVideoCorruptMP4MarksLostGapAndRecovers(t *testing.T) {
+	c, _, fa, fv := newTestVideoCapturer(t)
+	if _, err := c.Start(StartRequest{SessionID: testSess, Profile: testProf, TokenID: "tok1", Video: true, GateAllow: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1: audio valid, video sends corrupt MP4 -> marks Lost gap and retries.
+	ad1 := fa.next(t)
+	vd1 := fv.next(t)
+	go func() { _, _ = ad1.w.Write(append(testOggHeaders(1), testAudioPage(1, 2, 'A', 64)...)) }()
+	_, _ = vd1.w.Write([]byte("not-valid-mp4-data"))
+	_ = vd1.w.Close()
+
+	// Attempt 2: both valid -> recovers cleanly with a Lost gap recorded.
+	ad2 := fa.next(t)
+	vd2 := fv.next(t)
+	_ = ad1.w.Close()
+	time.Sleep(15 * time.Millisecond)
+	if _, err := ad2.w.Write(append(testOggHeaders(2), testAudioPage(2, 2, 'B', 64)...)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vd2.w.Write(append(testMP4Init(), testMP4Fragment(1, 'V', 100)...)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "recovered video segment bytes", func() bool {
+		live, ok := c.Status(testSess)
+		return ok && live.TotalBytes > int64(len(testMP4Init()))
+	})
+
+	stopped, err := c.Stop(testSess, "stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ad2.w.Close()
+	_ = vd2.w.Close()
+
+	hasLost := false
+	for _, g := range stopped.Gaps {
+		if g.Reason == Lost {
+			hasLost = true
+		}
+	}
+	if !hasLost {
+		t.Fatalf("expected Lost gap after corrupt MP4, got gaps=%+v", stopped.Gaps)
+	}
+}
+
+func TestCapturerVideoNoRoomAndCaptureCapStopCleanly(t *testing.T) {
+	t.Run("ErrNoRoom stops video capture", func(t *testing.T) {
+		c, st, fa, fv := newTestVideoCapturer(t)
+		st.SetLimits(Limits{MaxBytes: 1024, MinFree: 0, Retention: 24 * time.Hour})
+
+		info, err := c.Start(StartRequest{SessionID: testSess, Profile: testProf, TokenID: "tok1", Video: true, GateAllow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ad := fa.next(t)
+		vd := fv.next(t)
+		defer func() {
+			_ = ad.w.Close()
+			_ = vd.w.Close()
+		}()
+		go func() { _, _ = ad.w.Write(append(testOggHeaders(1), testAudioPage(1, 2, 'A', 64)...)) }()
+		// Fragment larger than 1024-byte store quota triggers ErrNoRoom.
+		go func() { _, _ = vd.w.Write(append(testMP4Init(), testMP4Fragment(1, 'V', 1200)...)) }()
+
+		waitUntil(t, "video capture stops on ErrNoRoom", func() bool {
+			_, ok := c.Status(testSess)
+			return !ok
+		})
+		got, err := st.Get(info.ID)
+		if err != nil || got.State != StateEnded || got.StopReason != "no_room" {
+			t.Fatalf("stored = %+v, err=%v; want ended/no_room", got, err)
+		}
+	})
+
+	t.Run("MaxMP4CaptureBytes stops capture with limit", func(t *testing.T) {
+		c, st, fa, fv := newTestVideoCapturer(t)
+		c.maxMP4CaptureBytes = 500
+
+		info, err := c.Start(StartRequest{SessionID: testSess, Profile: testProf, TokenID: "tok1", Video: true, GateAllow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ad := fa.next(t)
+		vd := fv.next(t)
+		defer func() {
+			_ = ad.w.Close()
+			_ = vd.w.Close()
+		}()
+		go func() { _, _ = ad.w.Write(append(testOggHeaders(1), testAudioPage(1, 2, 'A', 64)...)) }()
+		go func() { _, _ = vd.w.Write(append(testMP4Init(), testMP4Fragment(1, 'V', 600)...)) }()
+
+		waitUntil(t, "video capture stops on MP4 capture cap", func() bool {
+			_, ok := c.Status(testSess)
+			return !ok
+		})
+		got, err := st.Get(info.ID)
+		if err != nil || got.State != StateEnded || got.StopReason != "limit" {
+			t.Fatalf("stored = %+v, err=%v; want ended/limit", got, err)
+		}
+	})
+}

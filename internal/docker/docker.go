@@ -84,8 +84,10 @@ const (
 // never fire; 16 adds a locked-down per-container PulseAudio null sink and
 // enables Chromium's AudioServiceSandbox so every browser has sound output
 // under Chromium's audio seccomp sandbox; 17 adds the entrypoint's GET /audio
-// endpoint for streaming the null sink's monitor as Opus in Ogg.
-const Spec = "17"
+// endpoint for streaming the null sink's monitor as Opus in Ogg; 18 adds the
+// entrypoint's GET /video endpoint for streaming H.264 video with mono Opus
+// audio in fragmented MP4 (whole screen or cropped region).
+const Spec = "18"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
