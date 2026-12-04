@@ -1221,3 +1221,178 @@ func TestCaptureStartingProtectsIdleAndRecapEndsUnconditionally(t *testing.T) {
 		t.Fatalf("stored capture after Stop = %+v, err=%v; want ended/session_ended", got, err)
 	}
 }
+
+type fakeVideoCapDialer struct {
+	mu      sync.Mutex
+	dials   int
+	regions []*capture.Region
+	ch      chan *io.PipeWriter
+}
+
+func newFakeVideoCapDialer() *fakeVideoCapDialer {
+	return &fakeVideoCapDialer{ch: make(chan *io.PipeWriter, 32)}
+}
+
+func (d *fakeVideoCapDialer) dial(ctx context.Context, _ string, region *capture.Region, _ bool) (io.ReadCloser, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	pr, pw := io.Pipe()
+	d.mu.Lock()
+	d.dials++
+	if region != nil {
+		r := *region
+		d.regions = append(d.regions, &r)
+	} else {
+		d.regions = append(d.regions, nil)
+	}
+	d.mu.Unlock()
+	select {
+	case d.ch <- pw:
+	default:
+	}
+	go func() {
+		<-ctx.Done()
+		_ = pw.Close()
+	}()
+	return pr, nil
+}
+
+func TestVideoCaptureRegionClampingAndLifecycle(t *testing.T) {
+	f, cap, st, _, _ := captureFixture(t, true)
+	vidDialer := newFakeVideoCapDialer()
+	cap.SetVideoDialer(vidDialer.dial)
+
+	ctx := context.Background()
+	s := f.start(f.m)
+	if s.Width < 100 || s.Height < 100 {
+		t.Fatalf("unexpected test session screen size %dx%d", s.Width, s.Height)
+	}
+
+	// 1. Invalid regions are rejected with capture.ErrInvalidRegion.
+	for _, bad := range []capture.Region{
+		{X: 0, Y: 0, W: 0, H: 100},
+		{X: 0, Y: 0, W: 1, H: 100},
+		{X: s.Width, Y: 0, W: 100, H: 100},
+		{X: s.Width - 1, Y: 0, W: 50, H: 50},
+		{X: -100, Y: 0, W: 100, H: 100},
+	} {
+		r := bad
+		if _, err := f.m.StartCaptureWithOptions(ctx, s.ID, "tok-a", "agent-a", StartCaptureOptions{
+			Video:  true,
+			Region: &r,
+		}, nil); !errors.Is(err, capture.ErrInvalidRegion) {
+			t.Fatalf("StartCaptureWithOptions(%+v) = %v, want ErrInvalidRegion", bad, err)
+		}
+	}
+
+	// 2. Valid region gets clamped to session screen and rounded down to even.
+	reqReg := capture.Region{X: -10, Y: 50, W: 301, H: 201}
+	info, err := f.m.StartCaptureWithOptions(ctx, s.ID, "tok-a", "agent-a", StartCaptureOptions{
+		MaxMinutes: 30,
+		Video:      true,
+		Region:     &reqReg,
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartCaptureWithOptions: %v", err)
+	}
+	wantReg := capture.Region{X: 0, Y: 50, W: 290, H: 200}
+	if !info.Video || info.Region == nil || *info.Region != wantReg {
+		t.Fatalf("info = %+v, want Video=true Region=%+v", info, wantReg)
+	}
+	// Wait for video dialer to receive the clamped region.
+	select {
+	case <-vidDialer.ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for video dial")
+	}
+	vidDialer.mu.Lock()
+	gotReg := vidDialer.regions[0]
+	vidDialer.mu.Unlock()
+	if gotReg == nil || *gotReg != wantReg {
+		t.Fatalf("video dialer region = %+v, want %+v", gotReg, wantReg)
+	}
+
+	// 3. TakeControl pauses video capture; ReleaseControl reopens it.
+	if err := f.m.TakeControl(s.ID, "person"); err != nil {
+		t.Fatal(err)
+	}
+	if active, paused, _ := f.m.CaptureState(s.ID); !active || !paused {
+		t.Fatalf("during takeover: active=%v paused=%v, want true/true", active, paused)
+	}
+	f.m.ReleaseControl(s.ID)
+	if active, paused, _ := f.m.CaptureState(s.ID); !active || paused {
+		t.Fatalf("after release: active=%v paused=%v, want true/false", active, paused)
+	}
+
+	// 4. Token revocation stops video capture immediately.
+	f.m.DisconnectToken("tok-a")
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("video capture still active after DisconnectToken")
+	}
+	got, err := st.GetInSession("google", s.ID, info.ID)
+	if err != nil || got.State != capture.StateEnded || got.StopReason != "revoked" || !got.Video {
+		t.Fatalf("after revoke: got=%+v err=%v", got, err)
+	}
+
+	// 5. Turning AllowSoundCapture off stops an active video capture.
+	info2, err := f.m.StartCaptureWithOptions(ctx, s.ID, "tok-b", "agent-b", StartCaptureOptions{Video: true}, nil)
+	if err != nil {
+		t.Fatalf("StartCaptureWithOptions(whole screen): %v", err)
+	}
+	if !info2.Video || info2.Region != nil {
+		t.Fatalf("whole-screen video info = %+v", info2)
+	}
+	p, _ := f.m.Profiles().Get(ctx, "google")
+	p.AllowSoundCapture = false
+	if _, err := f.m.Profiles().Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.RefreshCapture(ctx, "google"); err != nil {
+		t.Fatal(err)
+	}
+	if _, active := f.m.CaptureStatus(s.ID); active {
+		t.Fatal("video capture still active after switch off")
+	}
+	got2, err := st.GetInSession("google", s.ID, info2.ID)
+	if err != nil || got2.State != capture.StateEnded || got2.StopReason != "off" {
+		t.Fatalf("after switch off: got=%+v err=%v", got2, err)
+	}
+}
+
+func TestCaptureVideoStreamQueryParams(t *testing.T) {
+	f, _, _, _, _ := captureFixture(t, true)
+	var gotQuery string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("GET /video", func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("ftyp"))
+	})
+	f.rt.Control = mux
+	_ = f.start(f.m)
+
+	rc, err := f.m.CaptureVideoStream(context.Background(), "google", &capture.Region{X: 10, Y: 20, W: 300, H: 200}, true)
+	if err != nil {
+		t.Fatalf("CaptureVideoStream: %v", err)
+	}
+	body, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(body) != "ftyp" {
+		t.Fatalf("body = %q, err = %v", body, err)
+	}
+	if gotQuery != "h=200&handover=1&w=300&x=10&y=20" {
+		t.Fatalf("GET /video query = %q, want %q", gotQuery, "h=200&handover=1&w=300&x=10&y=20")
+	}
+
+	rc2, err := f.m.CaptureVideoStream(context.Background(), "google", nil, false)
+	if err != nil {
+		t.Fatalf("CaptureVideoStream(whole): %v", err)
+	}
+	_, _ = io.ReadAll(rc2)
+	_ = rc2.Close()
+	if gotQuery != "" {
+		t.Fatalf("whole-screen GET /video query = %q, want empty", gotQuery)
+	}
+}

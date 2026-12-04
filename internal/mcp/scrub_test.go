@@ -106,7 +106,7 @@ func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		"watches": []map[string]any{{"id": s, "kind": s, "text": s}},
 		"events":  []map[string]any{{"cursor": 2, "watch_id": s, "kind": s, "event": s, "what": s, "screenshot_missing": s}}, "cursor": 2,
 		"download_prefix": s, "stop_reason": s,
-		"segments": []map[string]any{{"file": s, "bytes": 12, "url": s}},
+		"segments": []map[string]any{{"file": s, "bytes": 12, "url": s, "video_file": s, "video_bytes": 34, "video_url": s}},
 		"gaps":     []map[string]any{{"reason": s}},
 	})
 }

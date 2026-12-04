@@ -35,7 +35,8 @@ var captureGapLabels = map[capture.Reason]string{
 
 type captureSegmentRow struct {
 	capture.Segment
-	URL string
+	URL      string
+	VideoURL string
 }
 
 type captureGapRow struct {
@@ -83,6 +84,26 @@ func (c captureRow) Duration() time.Duration {
 	return sum
 }
 
+func (c captureRow) RegionLabel() string {
+	if !c.Video {
+		return ""
+	}
+	if c.Region != nil {
+		return fmt.Sprintf("%d×%d", c.Region.W, c.Region.H)
+	}
+	return "Full screen"
+}
+
+func (c captureRow) RegionTitle() string {
+	if !c.Video {
+		return ""
+	}
+	if c.Region != nil {
+		return fmt.Sprintf("Region %d×%d at (%d, %d)", c.Region.W, c.Region.H, c.Region.X, c.Region.Y)
+	}
+	return "Whole screen (scaled to 3/4)"
+}
+
 func (c captureRow) StopLabel() string {
 	switch c.StopReason {
 	case "", "stopped":
@@ -100,6 +121,9 @@ func (c captureRow) StopLabel() string {
 	case "limit":
 		return "reached size limit"
 	case "stream_error":
+		if c.Video {
+			return "media stream lost"
+		}
 		return "audio stream lost"
 	case "session_ended":
 		return "browser stopped"
@@ -124,16 +148,23 @@ func (u *UI) captures(profile string) []captureRow {
 	out := make([]captureRow, 0, len(list))
 	escProfile := url.PathEscape(profile)
 	for _, info := range list {
+		if live, ok := u.m.CaptureStatus(info.SessionID); ok && live.ID == info.ID {
+			info = live
+		}
 		base := "/profiles/" + escProfile + "/captures/" + info.SessionID + "/" + info.ID
 		row := captureRow{
 			CaptureInfo: info,
 			DeleteURL:   base + "/delete",
 		}
 		for _, seg := range info.Segments {
-			row.Segments = append(row.Segments, captureSegmentRow{
-				Segment: seg,
-				URL:     base + "/" + seg.File,
-			})
+			sr := captureSegmentRow{Segment: seg}
+			if seg.File != "" {
+				sr.URL = base + "/" + url.PathEscape(seg.File)
+			}
+			if seg.VideoFile != "" {
+				sr.VideoURL = base + "/" + url.PathEscape(seg.VideoFile)
+			}
+			row.Segments = append(row.Segments, sr)
 		}
 		for _, g := range info.Gaps {
 			label := captureGapLabels[g.Reason]
@@ -173,26 +204,31 @@ func (u *UI) stopCapture(w http.ResponseWriter, r *http.Request) {
 	done(w, r, back, "Sound capture stopped", false)
 }
 
-// captureSegment serves one finalized Ogg/Opus segment to the signed-in admin.
-// Anyone else receives 404.
+// captureSegment serves one finalized segment file (.ogg or .mp4) to the
+// signed-in admin. Anyone else receives 404.
 func (u *UI) captureSegment(w http.ResponseWriter, r *http.Request) {
 	cs := u.m.CaptureStore()
 	if cs == nil || !u.web.SignedIn(r) {
 		http.NotFound(w, r)
 		return
 	}
-	f, seg, err := cs.OpenSegment(r.PathValue("name"), r.PathValue("session"), r.PathValue("capture"), r.PathValue("file"))
+	file := r.PathValue("file")
+	f, seg, err := cs.OpenSegment(r.PathValue("name"), r.PathValue("session"), r.PathValue("capture"), file)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer func() { _ = f.Close() }()
+	serveName := seg.File
+	if seg.VideoFile != "" && file == seg.VideoFile {
+		serveName = seg.VideoFile
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, seg.File))
-	http.ServeContent(w, r, seg.File, seg.End, f)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, serveName))
+	http.ServeContent(w, r, serveName, seg.End, f)
 }
 
 // deleteCapture deletes a finished sound capture for a profile.

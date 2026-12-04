@@ -17,6 +17,11 @@ import (
 // When handover is true, the caller appends ?handover=1 for planned segment rollover.
 type Dialer func(ctx context.Context, profile string, handover bool) (io.ReadCloser, error)
 
+// VideoDialer opens a browser's GET /video stream over the control socket.
+// When region is non-nil, the caller passes x/y/w/h screen pixel coordinates.
+// When handover is true, the caller appends ?handover=1 for planned segment rollover.
+type VideoDialer func(ctx context.Context, profile string, region *Region, handover bool) (io.ReadCloser, error)
+
 // Timer is the handle returned by an injected afterFunc so it can be stopped.
 // *time.Timer satisfies this interface.
 type Timer interface {
@@ -55,36 +60,42 @@ type StartRequest struct {
 	TokenID    string
 	TokenName  string
 	MaxMinutes int // 0 defaults to DefaultMaxMinutes (45); max is LimitMaxMinutes (120)
+	Video      bool
+	Region     *Region
 	GateAllow  bool
 	GateReason Reason
 }
 
-// Capturer manages active sound captures across sessions (at most one active
-// capture per session).
+// Capturer manages active sound and video+sound captures across sessions (at
+// most one active capture per session).
 type Capturer struct {
-	store *Store
-	dial  Dialer
-	log   *slog.Logger
+	store     *Store
+	dial      Dialer
+	videoDial VideoDialer
+	log       *slog.Logger
 
 	// OnEnd is invoked whenever a capture finishes (for any reason: manual
 	// stop, max_minutes, ErrNoRoom, switch off, session end, limit, stream
 	// error, or Close). Always called without any Capturer locks held.
 	OnEnd func(CaptureInfo)
 
-	mu              sync.Mutex
-	nowFn           func() time.Time
-	afterFn         func(time.Duration, func()) Timer
-	newIDFn         func() string
-	segmentLength   time.Duration
-	overlap         time.Duration
-	retryAfter      time.Duration
-	maxPageBytes    int
-	maxPerMinute    int64
-	maxSegmentBytes int64
-	maxCaptureBytes int64
-	maxSegments     int
-	segsPerMinute   int
-	maxStreamErrors int
+	mu                 sync.Mutex
+	nowFn              func() time.Time
+	afterFn            func(time.Duration, func()) Timer
+	newIDFn            func() string
+	segmentLength      time.Duration
+	overlap            time.Duration
+	retryAfter         time.Duration
+	maxPageBytes       int
+	maxPerMinute       int64
+	maxSegmentBytes    int64
+	maxCaptureBytes    int64
+	maxMP4PerMinute    int64
+	maxMP4SegmentBytes int64
+	maxMP4CaptureBytes int64
+	maxSegments        int
+	segsPerMinute      int
+	maxStreamErrors    int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -101,25 +112,28 @@ func NewCapturer(store *Store, dial Dialer, log *slog.Logger) *Capturer {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Capturer{
-		store:           store,
-		dial:            dial,
-		log:             log,
-		nowFn:           time.Now,
-		afterFn:         func(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) },
-		newIDFn:         randomID,
-		segmentLength:   SegmentLength,
-		overlap:         Overlap,
-		retryAfter:      defaultRetryAfter,
-		maxPageBytes:    MaxPageBytes,
-		maxPerMinute:    MaxPerMinute,
-		maxSegmentBytes: MaxSegmentBytes,
-		maxCaptureBytes: MaxCaptureBytes,
-		maxSegments:     MaxSegmentsPerCapture,
-		segsPerMinute:   maxSegmentsPerMinuteCap,
-		maxStreamErrors: defaultMaxStreamErrors,
-		ctx:             ctx,
-		cancel:          cancel,
-		active:          map[string]*activeCapture{},
+		store:              store,
+		dial:               dial,
+		log:                log,
+		nowFn:              time.Now,
+		afterFn:            func(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) },
+		newIDFn:            randomID,
+		segmentLength:      SegmentLength,
+		overlap:            Overlap,
+		retryAfter:         defaultRetryAfter,
+		maxPageBytes:       MaxPageBytes,
+		maxPerMinute:       MaxPerMinute,
+		maxSegmentBytes:    MaxSegmentBytes,
+		maxCaptureBytes:    MaxCaptureBytes,
+		maxMP4PerMinute:    MaxMP4PerMinute,
+		maxMP4SegmentBytes: MaxMP4SegmentBytes,
+		maxMP4CaptureBytes: MaxMP4CaptureBytes,
+		maxSegments:        MaxSegmentsPerCapture,
+		segsPerMinute:      maxSegmentsPerMinuteCap,
+		maxStreamErrors:    defaultMaxStreamErrors,
+		ctx:                ctx,
+		cancel:             cancel,
+		active:             map[string]*activeCapture{},
 	}
 }
 
@@ -131,6 +145,14 @@ func randomID() string {
 
 // Store returns the underlying capture store.
 func (c *Capturer) Store() *Store { return c.store }
+
+// SetVideoDialer configures the dialer used to open GET /video streams for
+// video captures. Safe to call before starting video captures.
+func (c *Capturer) SetVideoDialer(dial VideoDialer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.videoDial = dial
+}
 
 // SetClock overrides the clock and timer factory (for fake-clock tests).
 // Call before starting captures.
@@ -218,6 +240,8 @@ type activeCapture struct {
 	tokenName  string
 	startedAt  time.Time
 	maxMinutes int
+	video      bool
+	region     *Region
 
 	kick   chan struct{}
 	events chan streamEvent
@@ -225,31 +249,35 @@ type activeCapture struct {
 
 	mu sync.Mutex
 	// allow is the current gate answer; epoch bumps on every change or stop.
-	allow       bool
-	epoch       uint64
-	why         Reason
-	state       State
-	stopping    bool
-	stopReason  string
-	finalInfo   CaptureInfo
-	maxTimer    Timer
-	overlapTmr  Timer
-	nextStream  uint64
-	cancels     map[uint64]context.CancelFunc
-	draftsOpen  int
-	inFlight    int64 // bytes written to currently open drafts
-	committed   int64 // bytes committed to finalized segments
-	segments    int
-	lastCovered time.Time
+	allow          bool
+	epoch          uint64
+	why            Reason
+	state          State
+	stopping       bool
+	stopReason     string
+	finalInfo      CaptureInfo
+	maxTimer       Timer
+	overlapTmr     Timer
+	nextStream     uint64
+	cancels        map[uint64]context.CancelFunc
+	draftsOpen     int
+	inFlight       int64 // audio bytes written to currently open drafts
+	committed      int64 // audio bytes committed to finalized segments
+	videoInFlight  int64 // video bytes written to currently open drafts
+	videoCommitted int64 // video bytes committed to finalized segments
+	segments       int
+	lastCovered    time.Time
 
 	cutWhy   Reason
 	gapStart time.Time
 	gapWhy   Reason
 	gaps     []Gap
 
-	minute      time.Time
-	minuteBytes int64
-	minuteSegs  int
+	minute           time.Time
+	minuteBytes      int64
+	minuteSegs       int
+	videoMinute      time.Time
+	videoMinuteBytes int64
 
 	warned map[string]bool
 }
@@ -283,9 +311,19 @@ func (c *Capturer) Start(req StartRequest) (CaptureInfo, error) {
 		c.mu.Unlock()
 		return CaptureInfo{}, ErrCaptureActive
 	}
+	if req.Video && c.videoDial == nil {
+		c.mu.Unlock()
+		return CaptureInfo{}, ErrDisabled
+	}
 	now := c.nowFn()
 	id := c.newIDFn()
 	afterFn := c.afterFn
+
+	var regionCopy *Region
+	if req.Video && req.Region != nil {
+		r := *req.Region
+		regionCopy = &r
+	}
 
 	state := StateRunning
 	if !req.GateAllow {
@@ -298,6 +336,8 @@ func (c *Capturer) Start(req StartRequest) (CaptureInfo, error) {
 		TokenID:    req.TokenID,
 		TokenName:  req.TokenName,
 		State:      state,
+		Video:      req.Video,
+		Region:     copyRegion(regionCopy),
 		StartedAt:  now,
 		MaxMinutes: maxMin,
 		Segments:   []Segment{},
@@ -315,6 +355,8 @@ func (c *Capturer) Start(req StartRequest) (CaptureInfo, error) {
 		tokenName:  req.TokenName,
 		startedAt:  now,
 		maxMinutes: maxMin,
+		video:      req.Video,
+		region:     regionCopy,
 		kick:       make(chan struct{}, 1),
 		events:     make(chan streamEvent, 16),
 		done:       make(chan struct{}),
@@ -523,7 +565,7 @@ func (c *Capturer) Status(sessionID string) (CaptureInfo, bool) {
 		return CaptureInfo{}, false
 	}
 	state := ac.state
-	inFlight := ac.inFlight
+	inFlight := ac.inFlight + ac.videoInFlight
 	pendingGaps := slices.Clone(ac.gaps)
 	startedAt := ac.startedAt
 	profile, sid, cid := ac.profile, ac.sessionID, ac.id
@@ -627,6 +669,14 @@ func (ac *activeCapture) accept(epoch uint64) bool {
 	return ac.allow && ac.epoch == epoch && !ac.stopping
 }
 
+func copyRegion(r *Region) *Region {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
 func (ac *activeCapture) onDraftOpened(start time.Time, initialBytes int64) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
@@ -645,6 +695,52 @@ func (ac *activeCapture) onDraftOpened(start time.Time, initialBytes int64) {
 	}
 }
 
+func (ac *activeCapture) claimSegmentSlot(maxSegs int) bool {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.segments >= maxSegs {
+		return false
+	}
+	ac.segments++
+	return true
+}
+
+func (ac *activeCapture) releaseSegmentSlot() {
+	ac.mu.Lock()
+	if ac.segments > 0 {
+		ac.segments--
+	}
+	ac.mu.Unlock()
+}
+
+func (ac *activeCapture) addInFlight(video bool, n int64) {
+	ac.mu.Lock()
+	if video {
+		ac.videoInFlight += n
+	} else {
+		ac.inFlight += n
+	}
+	ac.mu.Unlock()
+}
+
+func (ac *activeCapture) onPairedDraftOpened(start, last time.Time) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.draftsOpen == 0 {
+		if !ac.gapStart.IsZero() && ac.gapWhy != "" && start.After(ac.gapStart) {
+			ac.gaps = append(ac.gaps, Gap{Start: ac.gapStart, End: start, Reason: ac.gapWhy})
+		}
+		ac.gapStart, ac.gapWhy = time.Time{}, ""
+		ac.cutWhy = ""
+	}
+	ac.draftsOpen++
+	if last.After(ac.lastCovered) {
+		ac.lastCovered = last
+	} else if start.After(ac.lastCovered) {
+		ac.lastCovered = start
+	}
+}
+
 func (ac *activeCapture) onDraftBytes(n int64, at time.Time) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
@@ -654,14 +750,32 @@ func (ac *activeCapture) onDraftBytes(n int64, at time.Time) {
 	}
 }
 
-func (ac *activeCapture) onDraftCommitted(bytes int64, end time.Time, why Reason) {
+func (ac *activeCapture) onVideoDraftBytes(n int64, at time.Time) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
-	ac.inFlight -= bytes
+	ac.videoInFlight += n
+	if at.After(ac.lastCovered) {
+		ac.lastCovered = at
+	}
+}
+
+func (ac *activeCapture) onDraftCommitted(bytes int64, end time.Time, why Reason) {
+	ac.onPairedDraftCommitted(bytes, 0, end, why)
+}
+
+func (ac *activeCapture) onPairedDraftCommitted(audioBytes, videoBytes int64, end time.Time, why Reason) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	ac.inFlight -= audioBytes
 	if ac.inFlight < 0 {
 		ac.inFlight = 0
 	}
-	ac.committed += bytes
+	ac.committed += audioBytes
+	ac.videoInFlight -= videoBytes
+	if ac.videoInFlight < 0 {
+		ac.videoInFlight = 0
+	}
+	ac.videoCommitted += videoBytes
 	if end.After(ac.lastCovered) {
 		ac.lastCovered = end
 	}
@@ -683,26 +797,45 @@ func (ac *activeCapture) onDraftCommitted(bytes int64, end time.Time, why Reason
 }
 
 func (ac *activeCapture) onDraftAborted(bytes int64, at time.Time, why Reason) {
+	ac.onPairedDraftAborted(bytes, 0, at, why, true)
+}
+
+func (ac *activeCapture) onPairedDraftAborted(audioBytes, videoBytes int64, at time.Time, why Reason, wasOpen bool) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
-	ac.inFlight -= bytes
+	ac.inFlight -= audioBytes
 	if ac.inFlight < 0 {
 		ac.inFlight = 0
 	}
-	ac.draftsOpen--
-	if ac.draftsOpen <= 0 {
-		ac.draftsOpen = 0
-		if why == "" {
-			why = ac.cutWhy
+	ac.videoInFlight -= videoBytes
+	if ac.videoInFlight < 0 {
+		ac.videoInFlight = 0
+	}
+	if ac.segments > 0 {
+		ac.segments--
+	}
+	if wasOpen {
+		ac.draftsOpen--
+		if ac.draftsOpen <= 0 {
+			ac.draftsOpen = 0
+			if why == "" {
+				why = ac.cutWhy
+			}
+			if why == "" && !ac.allow {
+				why = ac.why
+			}
+			ac.cutWhy = ""
+			if why != "" && ac.gapStart.IsZero() {
+				ac.gapStart = at
+				ac.gapWhy = why
+			}
 		}
-		if why == "" && !ac.allow {
-			why = ac.why
+	} else if ac.draftsOpen == 0 && why != "" && ac.gapWhy != why {
+		if !ac.gapStart.IsZero() && ac.gapWhy != "" && at.After(ac.gapStart) {
+			ac.gaps = append(ac.gaps, Gap{Start: ac.gapStart, End: at, Reason: ac.gapWhy})
 		}
-		ac.cutWhy = ""
-		if why != "" && ac.gapStart.IsZero() {
-			ac.gapStart = at
-			ac.gapWhy = why
-		}
+		ac.gapStart = at
+		ac.gapWhy = why
 	}
 }
 
@@ -735,6 +868,16 @@ func (ac *activeCapture) checkCaptureCapsLocked(bytes int64, maxCapture int64, n
 	return true
 }
 
+func (ac *activeCapture) checkVideoCaptureCapsLocked(bytes int64, maxCapture int64, newSeg bool, maxSegs int) bool {
+	if newSeg && ac.segments >= maxSegs {
+		return false
+	}
+	if ac.videoCommitted+ac.videoInFlight+bytes > maxCapture {
+		return false
+	}
+	return true
+}
+
 func (ac *activeCapture) countMinute(at time.Time, n, limit int64, newSeg bool, segLimit int) bool {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
@@ -751,6 +894,19 @@ func (ac *activeCapture) countMinute(at time.Time, n, limit int64, newSeg bool, 
 	if newSeg {
 		ac.minuteSegs++
 	}
+	return true
+}
+
+func (ac *activeCapture) countVideoMinute(at time.Time, n, limit int64) bool {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.videoMinute.IsZero() || at.Sub(ac.videoMinute) >= time.Minute {
+		ac.videoMinute, ac.videoMinuteBytes = at, 0
+	}
+	if ac.videoMinuteBytes+n > limit {
+		return false
+	}
+	ac.videoMinuteBytes += n
 	return true
 }
 
@@ -783,7 +939,11 @@ func (c *Capturer) spawnStream(ac *activeCapture, handover bool, epoch uint64) *
 		handover: handover,
 		cancel:   cancel,
 	}
-	go c.runStream(ctx, ac, job)
+	if ac.video {
+		go c.runVideoStream(ctx, ac, job)
+	} else {
+		go c.runStream(ctx, ac, job)
+	}
 	return job
 }
 
@@ -1010,6 +1170,8 @@ func (c *Capturer) finalize(ac *activeCapture) {
 			TokenID:         ac.tokenID,
 			TokenName:       ac.tokenName,
 			State:           StateEnded,
+			Video:           ac.video,
+			Region:          copyRegion(ac.region),
 			StartedAt:       ac.startedAt,
 			EndedAt:         &ended,
 			MaxMinutes:      ac.maxMinutes,
@@ -1305,5 +1467,578 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 		}
 		last = at
 		ac.onDraftBytes(pageLen, at)
+	}
+}
+
+type trackResult struct {
+	outcome streamOutcome
+	err     error
+	backoff time.Duration
+}
+
+func outcomePriority(o streamOutcome) int {
+	switch o {
+	case outNoRoom:
+		return 6
+	case outLimit:
+		return 5
+	case outBadStream:
+		return 4
+	case outDialFailed:
+		return 3
+	case outEOF:
+		return 2
+	case outRolledOver:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func combineTrackOutcomes(a, v trackResult) trackResult {
+	if outcomePriority(v.outcome) > outcomePriority(a.outcome) {
+		return v
+	}
+	return a
+}
+
+// runVideoStream runs paired GET /audio (.ogg) and GET /video (.mp4) streams
+// for one logical segment NNNN under the same gate, epoch, and rollover lifecycle.
+func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *streamJob) {
+	res := trackResult{outcome: outGateClosed}
+	hadDraft := false
+
+	defer func() {
+		ac.mu.Lock()
+		delete(ac.cancels, job.id)
+		ac.mu.Unlock()
+		job.cancel()
+		ac.events <- streamEvent{
+			kind:     evDone,
+			streamID: job.id,
+			epoch:    job.epoch,
+			outcome:  res.outcome,
+			err:      res.err,
+			hadDraft: hadDraft,
+			backoff:  res.backoff,
+		}
+	}()
+
+	c.mu.Lock()
+	videoDial := c.videoDial
+	maxPage := c.maxPageBytes
+	maxPerMin := c.maxPerMinute
+	maxSegBytes := c.maxSegmentBytes
+	maxCapBytes := c.maxCaptureBytes
+	maxMP4PerMin := c.maxMP4PerMinute
+	maxMP4SegBytes := c.maxMP4SegmentBytes
+	maxMP4CapBytes := c.maxMP4CaptureBytes
+	maxSegs := c.maxSegments
+	segsPerMin := c.segsPerMinute
+	retryAfter := c.retryAfter
+	c.mu.Unlock()
+
+	if videoDial == nil {
+		res = trackResult{outcome: outDialFailed, err: ErrDisabled}
+		return
+	}
+
+	if !ac.claimSegmentSlot(maxSegs) {
+		res = trackResult{outcome: outLimit}
+		return
+	}
+
+	draft, err := c.store.newPairedSegment(ac.profile, ac.sessionID, ac.id)
+	if err != nil {
+		ac.releaseSegmentSlot()
+		res = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+		return
+	}
+
+	segLen, overlap := c.effectiveTiming()
+	segCtx, segCancel := context.WithCancel(ctx)
+	defer segCancel()
+
+	var (
+		segMu         sync.Mutex
+		opened        bool
+		audioOpened   bool
+		videoOpened   bool
+		evOpenedSent  bool
+		start, last   time.Time
+		rolloverSent  atomic.Bool
+		rolloverTimer Timer
+		hardEndTimer  Timer
+	)
+	stopTimers := func() {
+		segMu.Lock()
+		if rolloverTimer != nil {
+			rolloverTimer.Stop()
+			rolloverTimer = nil
+		}
+		if hardEndTimer != nil {
+			hardEndTimer.Stop()
+			hardEndTimer = nil
+		}
+		segMu.Unlock()
+	}
+	defer stopTimers()
+
+	triggerRollover := func() {
+		if rolloverSent.CompareAndSwap(false, true) {
+			if ac.accept(job.epoch) {
+				select {
+				case ac.events <- streamEvent{kind: evRollover, streamID: job.id, epoch: job.epoch}:
+				default:
+				}
+			}
+		}
+	}
+
+	recordOpen := func(isVideo bool, at time.Time, initialBytes int64) {
+		var sendOpened bool
+		var openedAt time.Time
+		segMu.Lock()
+		if !opened {
+			opened = true
+			start, last = at, at
+			if overlap > 0 {
+				rolloverTimer = c.afterFunc(segLen-overlap, triggerRollover)
+				hardEndTimer = c.afterFunc(segLen+overlap, func() {
+					job.rolledOver.Store(true)
+					job.cancel()
+				})
+			} else {
+				hardEndTimer = c.afterFunc(segLen, func() {
+					job.rolledOver.Store(true)
+					job.cancel()
+				})
+			}
+		} else if at.After(last) {
+			last = at
+		}
+		ac.addInFlight(isVideo, initialBytes)
+		if isVideo {
+			videoOpened = true
+		} else {
+			audioOpened = true
+		}
+		if audioOpened && videoOpened && !evOpenedSent {
+			evOpenedSent = true
+			hadDraft = true
+			sendOpened = true
+			openedAt = start
+			ac.onPairedDraftOpened(start, last)
+		}
+		segMu.Unlock()
+
+		if sendOpened {
+			ac.events <- streamEvent{kind: evOpened, streamID: job.id, epoch: job.epoch, at: openedAt}
+		}
+	}
+
+	checkClockRollover := func(at time.Time) bool {
+		segMu.Lock()
+		isOpen := opened
+		s := start
+		segMu.Unlock()
+		if !isOpen {
+			return false
+		}
+		if overlap > 0 && at.Sub(s) >= segLen-overlap {
+			triggerRollover()
+		}
+		if at.Sub(s) >= segLen+overlap || (overlap == 0 && at.Sub(s) >= segLen) {
+			job.rolledOver.Store(true)
+			segCancel()
+			return true
+		}
+		return false
+	}
+
+	recordBytes := func(isVideo bool, at time.Time, n int64) {
+		segMu.Lock()
+		if at.After(last) {
+			last = at
+		}
+		bothOpen := audioOpened && videoOpened
+		segMu.Unlock()
+		if bothOpen {
+			if isVideo {
+				ac.onVideoDraftBytes(n, at)
+			} else {
+				ac.onDraftBytes(n, at)
+			}
+		} else {
+			ac.addInFlight(isVideo, n)
+		}
+	}
+
+	var (
+		audioRes trackResult
+		videoRes trackResult
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+
+	// Audio (.ogg) track goroutine.
+	go func() {
+		defer wg.Done()
+		body, err := c.dial(segCtx, ac.profile, job.handover)
+		if err != nil {
+			switch {
+			case !ac.accept(job.epoch) || ctx.Err() != nil:
+				audioRes = trackResult{outcome: outGateClosed}
+			case job.rolledOver.Load():
+				audioRes = trackResult{outcome: outRolledOver}
+			case segCtx.Err() != nil:
+				audioRes = trackResult{outcome: outGateClosed}
+			default:
+				audioRes = trackResult{outcome: outDialFailed, err: err}
+				segCancel()
+			}
+			return
+		}
+		defer func() { _ = body.Close() }()
+		stopClose := context.AfterFunc(segCtx, func() { _ = body.Close() })
+		defer stopClose()
+
+		reader := NewOggReader(body, maxPage)
+		headers, err := reader.ReadHeaders()
+		if err != nil {
+			switch {
+			case !ac.accept(job.epoch) || ctx.Err() != nil:
+				audioRes = trackResult{outcome: outGateClosed}
+			case job.rolledOver.Load():
+				audioRes = trackResult{outcome: outRolledOver}
+			case segCtx.Err() != nil:
+				audioRes = trackResult{outcome: outGateClosed}
+			default:
+				c.warnOnce(ac, "stream", "browser audio stream failed Ogg/Opus header check", "err", err)
+				audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+				segCancel()
+			}
+			return
+		}
+
+		var (
+			openedSelf   bool
+			audioWritten int64
+		)
+		for {
+			page, err := reader.ReadPage()
+			at := c.now()
+			if err != nil {
+				switch {
+				case !ac.accept(job.epoch):
+					audioRes = trackResult{outcome: outGateClosed}
+				case job.rolledOver.Load():
+					audioRes = trackResult{outcome: outRolledOver}
+				case ctx.Err() != nil || segCtx.Err() != nil:
+					audioRes = trackResult{outcome: outGateClosed}
+				case errors.Is(err, io.EOF):
+					audioRes = trackResult{outcome: outEOF, backoff: retryAfter}
+					segCancel()
+				default:
+					c.warnOnce(ac, "stream", "browser audio stream framing or cap error", "err", err)
+					audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+					segCancel()
+				}
+				return
+			}
+
+			if !ac.accept(job.epoch) {
+				audioRes = trackResult{outcome: outGateClosed}
+				return
+			}
+			if job.rolledOver.Load() {
+				audioRes = trackResult{outcome: outRolledOver}
+				return
+			}
+			if segCtx.Err() != nil {
+				audioRes = trackResult{outcome: outGateClosed}
+				return
+			}
+
+			if !openedSelf {
+				firstLen := int64(len(headers) + len(page.Raw))
+				if firstLen > maxSegBytes {
+					c.warnOnce(ac, "segment-cap", "audio page exceeds segment cap")
+					audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+					segCancel()
+					return
+				}
+				ac.mu.Lock()
+				okCap := ac.checkCaptureCapsLocked(firstLen, maxCapBytes, false, maxSegs)
+				ac.mu.Unlock()
+				if !okCap {
+					audioRes = trackResult{outcome: outLimit}
+					segCancel()
+					return
+				}
+				if !ac.countMinute(at, firstLen, maxPerMin, true, segsPerMin) {
+					c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
+					audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+					segCancel()
+					return
+				}
+
+				buf := make([]byte, 0, len(headers)+len(page.Raw))
+				buf = append(buf, headers...)
+				buf = append(buf, page.Raw...)
+				if err := draft.openAudio(buf); err != nil {
+					if errors.Is(err, ErrNoRoom) {
+						audioRes = trackResult{outcome: outNoRoom, err: err}
+					} else {
+						c.warnOnce(ac, "create", "creating capture segment", "err", err)
+						audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+					}
+					segCancel()
+					return
+				}
+				openedSelf = true
+				audioWritten = firstLen
+				recordOpen(false, at, firstLen)
+				continue
+			}
+
+			if checkClockRollover(at) {
+				audioRes = trackResult{outcome: outRolledOver}
+				return
+			}
+			pageLen := int64(len(page.Raw))
+			if audioWritten+pageLen > maxSegBytes {
+				c.warnOnce(ac, "segment-cap", "capture segment reached max byte cap")
+				audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+				segCancel()
+				return
+			}
+			ac.mu.Lock()
+			okCap := ac.checkCaptureCapsLocked(pageLen, maxCapBytes, false, maxSegs)
+			ac.mu.Unlock()
+			if !okCap {
+				audioRes = trackResult{outcome: outLimit}
+				segCancel()
+				return
+			}
+			if !ac.countMinute(at, pageLen, maxPerMin, false, segsPerMin) {
+				c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
+				audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+				segCancel()
+				return
+			}
+			if err := draft.writeAudio(page.Raw); err != nil {
+				if errors.Is(err, ErrNoRoom) {
+					audioRes = trackResult{outcome: outNoRoom, err: err}
+				} else {
+					c.warnOnce(ac, "write", "writing capture segment", "err", err)
+					audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+				}
+				segCancel()
+				return
+			}
+			audioWritten += pageLen
+			recordBytes(false, at, pageLen)
+		}
+	}()
+
+	// Video+audio (.mp4) track goroutine.
+	go func() {
+		defer wg.Done()
+		body, err := videoDial(segCtx, ac.profile, copyRegion(ac.region), job.handover)
+		if err != nil {
+			switch {
+			case !ac.accept(job.epoch) || ctx.Err() != nil:
+				videoRes = trackResult{outcome: outGateClosed}
+			case job.rolledOver.Load():
+				videoRes = trackResult{outcome: outRolledOver}
+			case segCtx.Err() != nil:
+				videoRes = trackResult{outcome: outGateClosed}
+			default:
+				videoRes = trackResult{outcome: outDialFailed, err: err}
+				segCancel()
+			}
+			return
+		}
+		defer func() { _ = body.Close() }()
+		stopClose := context.AfterFunc(segCtx, func() { _ = body.Close() })
+		defer stopClose()
+
+		reader := NewMP4Reader(body)
+		initBytes, err := reader.ReadInit()
+		if err != nil {
+			switch {
+			case !ac.accept(job.epoch) || ctx.Err() != nil:
+				videoRes = trackResult{outcome: outGateClosed}
+			case job.rolledOver.Load():
+				videoRes = trackResult{outcome: outRolledOver}
+			case segCtx.Err() != nil:
+				videoRes = trackResult{outcome: outGateClosed}
+			default:
+				c.warnOnce(ac, "video-stream", "browser video stream failed fMP4 init check", "err", err)
+				videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+				segCancel()
+			}
+			return
+		}
+
+		var (
+			openedSelf   bool
+			videoWritten int64
+		)
+		for {
+			frag, err := reader.ReadFragment()
+			at := c.now()
+			if err != nil {
+				switch {
+				case !ac.accept(job.epoch):
+					videoRes = trackResult{outcome: outGateClosed}
+				case job.rolledOver.Load():
+					videoRes = trackResult{outcome: outRolledOver}
+				case ctx.Err() != nil || segCtx.Err() != nil:
+					videoRes = trackResult{outcome: outGateClosed}
+				case errors.Is(err, io.EOF):
+					videoRes = trackResult{outcome: outEOF, backoff: retryAfter}
+					segCancel()
+				default:
+					c.warnOnce(ac, "video-stream", "browser video stream framing or cap error", "err", err)
+					videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+					segCancel()
+				}
+				return
+			}
+
+			if !ac.accept(job.epoch) {
+				videoRes = trackResult{outcome: outGateClosed}
+				return
+			}
+			if job.rolledOver.Load() {
+				videoRes = trackResult{outcome: outRolledOver}
+				return
+			}
+			if segCtx.Err() != nil {
+				videoRes = trackResult{outcome: outGateClosed}
+				return
+			}
+
+			if !openedSelf {
+				firstLen := int64(len(initBytes) + len(frag))
+				if firstLen > maxMP4SegBytes {
+					c.warnOnce(ac, "video-segment-cap", "video fragment exceeds segment cap")
+					videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+					segCancel()
+					return
+				}
+				ac.mu.Lock()
+				okCap := ac.checkVideoCaptureCapsLocked(firstLen, maxMP4CapBytes, false, maxSegs)
+				ac.mu.Unlock()
+				if !okCap {
+					videoRes = trackResult{outcome: outLimit}
+					segCancel()
+					return
+				}
+				if !ac.countVideoMinute(at, firstLen, maxMP4PerMin) {
+					c.warnOnce(ac, "video-minute-cap", "video stream exceeded per-minute rate cap")
+					videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+					segCancel()
+					return
+				}
+
+				buf := make([]byte, 0, len(initBytes)+len(frag))
+				buf = append(buf, initBytes...)
+				buf = append(buf, frag...)
+				if err := draft.openVideo(buf); err != nil {
+					if errors.Is(err, ErrNoRoom) {
+						videoRes = trackResult{outcome: outNoRoom, err: err}
+					} else {
+						c.warnOnce(ac, "create-video", "creating video capture segment", "err", err)
+						videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+					}
+					segCancel()
+					return
+				}
+				openedSelf = true
+				videoWritten = firstLen
+				recordOpen(true, at, firstLen)
+				continue
+			}
+
+			if checkClockRollover(at) {
+				videoRes = trackResult{outcome: outRolledOver}
+				return
+			}
+			fragLen := int64(len(frag))
+			if videoWritten+fragLen > maxMP4SegBytes {
+				c.warnOnce(ac, "video-segment-cap", "video capture segment reached max byte cap")
+				videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+				segCancel()
+				return
+			}
+			ac.mu.Lock()
+			okCap := ac.checkVideoCaptureCapsLocked(fragLen, maxMP4CapBytes, false, maxSegs)
+			ac.mu.Unlock()
+			if !okCap {
+				videoRes = trackResult{outcome: outLimit}
+				segCancel()
+				return
+			}
+			if !ac.countVideoMinute(at, fragLen, maxMP4PerMin) {
+				c.warnOnce(ac, "video-minute-cap", "video stream exceeded per-minute rate cap")
+				videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
+				segCancel()
+				return
+			}
+			if err := draft.writeVideo(frag); err != nil {
+				if errors.Is(err, ErrNoRoom) {
+					videoRes = trackResult{outcome: outNoRoom, err: err}
+				} else {
+					c.warnOnce(ac, "write-video", "writing video capture segment", "err", err)
+					videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+				}
+				segCancel()
+				return
+			}
+			videoWritten += fragLen
+			recordBytes(true, at, fragLen)
+		}
+	}()
+
+	wg.Wait()
+	stopTimers()
+
+	res = combineTrackOutcomes(audioRes, videoRes)
+	if !ac.accept(job.epoch) && res.outcome != outNoRoom && res.outcome != outLimit {
+		res = trackResult{outcome: outGateClosed}
+	} else if job.rolledOver.Load() && res.outcome != outNoRoom && res.outcome != outLimit && res.outcome != outBadStream {
+		res = trackResult{outcome: outRolledOver}
+	}
+
+	hasBoth, audioBytes, videoBytes := draft.stats()
+	if audioOpened && videoOpened && hasBoth {
+		var gapWhy Reason
+		if res.outcome == outBadStream || res.outcome == outEOF {
+			gapWhy = Lost
+		}
+		dur := last.Sub(ac.startedAt).Seconds()
+		if dur < 0 {
+			dur = 0
+		}
+		if _, err := draft.commit(start, last, ac.takeGaps(), dur); err != nil {
+			c.warnOnce(ac, "commit", "saving capture segment", "err", err)
+			ac.onPairedDraftAborted(audioBytes, videoBytes, last, gapWhy, true)
+			return
+		}
+		ac.onPairedDraftCommitted(audioBytes, videoBytes, last, gapWhy)
+	} else {
+		draft.abort()
+		var gapWhy Reason
+		if opened && (res.outcome == outBadStream || res.outcome == outEOF || res.outcome == outDialFailed) {
+			gapWhy = Lost
+		}
+		gapAt := start
+		if gapAt.IsZero() {
+			gapAt = c.now()
+		}
+		ac.onPairedDraftAborted(audioBytes, videoBytes, gapAt, gapWhy, false)
 	}
 }
