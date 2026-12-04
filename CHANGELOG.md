@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0
+
+**Before you update:**
+- The browser definition changed (private PulseAudio null sink, `AudioServiceSandbox`, and `/audio` + `/video` capture streams on the control socket; `docker.Spec` 18), so browsers started by 0.7.x are closed gracefully on the first start of 0.8.0, logins kept, and start again under the new definition the next time they're used.
+- **Sites see a new audio output, once:** every browser now runs with a private PulseAudio null sink (`enumerateDevices()` reports one `audiooutput`, `AudioContext.sampleRate` is `48000` Hz, no microphone input is exposed, and nothing is spoofed), so each profile's audio fingerprint shifts once with this update and stays stable across restarts.
+- **No going back to 0.7.x:** 0.8.0 adds a database migration for the per-profile sound/video capture switch, and 0.7.x won't open it afterwards. Back up `./data` first.
+
+**Changed for people running BrowserPier**
+- **Sound output in every browser:** each browser container runs its own locked-down PulseAudio null sink on a private `0700` Unix socket (no host audio device, no D-Bus, X11, or network listener, `--disallow-module-loading`) with Chromium's audio utility process running under `--enable-features=AudioServiceSandbox` and automatic recovery if the sound daemon restarts, leaving logins intact.
+- **Per-profile capture switch and separate storage limit:** a new admin-only switch, **Agents may capture sound** (off by default, never enabled by agents or profile imports), lets agents capture sound or video + sound on that profile; turning it off stops any running capture at once. Settings adds **Space for captures** (1 GB default, 1 GB free-disk floor, 24-hour retention), completely separate from admin session recordings.
+- **Capture status and admin controls:** the profile page shows a non-orange **Capturing** or **Capture paused** pill with a **Stop** button, the live view shows a capture status line, the stop-browser confirmation dialog warns when an agent is capturing, and the profile page lists captures with paired `.mp4` and `.ogg` downloads and delete actions.
+
+**New**
+- **Agent sound capture:** `POST/GET/DELETE /api/sessions/{id}/capture`, `GET /api/sessions/{id}/captures`, `GET /api/sessions/{id}/captures/{cid}/{file}`, and `DELETE /api/sessions/{id}/captures/{cid}` over REST, plus `start_capture`, `capture_status`, and `stop_capture` over MCP. Captures mono Opus-in-Ogg segments (up to 10 minutes each, ~32 kbit/s / ~15.5 MB/hr) with ~1 s planned overlap between consecutive segments so speech-to-text loses no words, downloadable while the capture is running and after the session ends (`application/octet-stream`, `nosniff`, `Content-Security-Policy: sandbox`).
+- **Agent video + sound capture (whole screen or region):** pass `video: true` and an optional `region` (`{x, y, w, h}` in screen pixels over REST, or `{x, y, width, height}` in the last screenshot's pixels over MCP, scaled like `zoom`) to capture H.264 + Opus fragmented MP4 (5 fps, 3/4 screen size for whole screen or 1:1 full resolution for an explicit region, clamped and rounded down to even dimensions `>= 2`) alongside the sound-only `.ogg` segment.
+- **Takeover gating, session lifecycle, and isolation:** captures pause before Take control, handoff opening, `HoldSession`, or `PauseRecording` returns, drop any trailing bytes, and start a fresh segment only after hand-back fences input and empties both clipboards. Active captures keep the browser from stopping as idle up to `max_minutes` (45 default, 120 max), expose `capturing_by` on sessions (and `"capturing (<token>)"` in out-of-room reports), isolate files per token, and stop immediately on token revocation.
+
+**Fixed & Maintenance**
+- Synced the dark live-view reference screen and screenshots with the live-view bar and clipboard popover.
+- Updated `github.com/modelcontextprotocol/go-sdk` to `1.9.0`, bumped the Docker and docs-site Node toolchain to Node 26, and updated `actions/setup-go` to `7.1.0`.
+
 ## 0.7.0
 
 **Before you update:**
