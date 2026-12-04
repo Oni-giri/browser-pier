@@ -12,7 +12,7 @@ services:
   web:
     # Pinned to the release, with BROWSERPIER_BROWSER_IMAGE below to match
     # (RELEASING.md, step 6).
-    image: ghcr.io/oni-giri/browser-pier:0.7.0@sha256:e9a838eb24301a5a7691a3adeff25d6f98236f19b12407932c2ab6a83b92f239
+    image: ghcr.io/oni-giri/browser-pier:0.8.0@sha256:9fc1bfd300be519fe19fe3c96b0bfbf5b3bd6fd33a547389d831f7b1b7548028
     restart: on-failure
     # Time to stop every browser gracefully on the way out (each gets 30s,
     # all at once).
@@ -30,7 +30,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       # The browser image of the same release, pinned likewise.
-      BROWSERPIER_BROWSER_IMAGE: ghcr.io/oni-giri/browser-pier-chromium:0.7.0@sha256:3bbe8f78531b8e0874fe0b59ff7306084c056d428be556647e16355192b3e11f
+      BROWSERPIER_BROWSER_IMAGE: ghcr.io/oni-giri/browser-pier-chromium:0.8.0@sha256:ed27ae0274bcd4c843a6a94662eb647482031e21452c5e5423634355656353e6
       # The app password shown under Info.
       BROWSERPIER_ADMIN_PASSWORD: ${APP_PASSWORD}
       # Umbrel's proxy (in umbreld, umbrelOS 2.0) reaches BrowserPier from

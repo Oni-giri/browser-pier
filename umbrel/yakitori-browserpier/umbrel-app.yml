@@ -6,7 +6,7 @@ storage:
   dataRoot: data
 category: developer
 name: BrowserPier
-version: "0.7.0"
+version: "0.8.0"
 tagline: Persistent browsers your AI agents can borrow
 icon: https://raw.githubusercontent.com/Oni-giri/yakitoris-app-store/master/yakitori-browserpier/icon.svg
 description: >-
@@ -41,16 +41,16 @@ description: >-
   and the docs are at /docs, without an Umbrel login. BrowserPier checks tokens,
   PIN and links itself.
 releaseNotes: >-
-  Import cookies and localStorage from an existing browser into a new or
-  stopped profile (admin-only, offline import), cap restored tabs to 5 on
-  graceful stop with a Start clean option, built-in docs at /docs/ and via
-  MCP read_docs, a new navy pier logo, and an expanded ad-block allowlist
-  for sign-in and checkout flows. Agents get event watches, unified
-  page_content with format: outline and a <page> envelope, faster
-  same-document back/forward, and bounded Take control fairness. Multi-arch
-  amd64 and arm64 images are back on latest. Back up your data first: 0.6.x
-  can't open it afterwards. Browsers started by 0.6.x are closed gracefully
-  on the first start, logins kept.
+  Every browser now has a private, sandboxed PulseAudio null sink (no host
+  audio device, AudioServiceSandbox enabled), and agents can capture a page's
+  sound (mono Opus-in-Ogg segments) or video with sound (H.264 + Opus MP4 of
+  the whole screen or a region, alongside the .ogg) via REST and MCP. Controlled
+  by a new admin-only "Agents may capture sound" switch per profile (off by
+  default) and a separate "Space for captures" setting in Settings, with strict
+  takeover/handoff privacy gating and live capture pills in the web UI. Back up
+  your data first: 0.7.x can't open it afterwards. Browsers started by 0.7.x
+  are closed gracefully on the first start, logins kept, and sites see the new
+  audio output once.
 developer: Oni-giri
 website: https://github.com/Oni-giri/browser-pier
 dependencies: []
