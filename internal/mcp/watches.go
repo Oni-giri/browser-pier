@@ -118,7 +118,7 @@ func (s *Server) watch(ctx context.Context, req *sdk.CallToolRequest, in watchAr
 		body["cooldown_s"] = *in.Cooldown
 	}
 	if in.Region != nil || in.Shot {
-		sc, err := s.sessionScreen(ctx, req.Extra, in.SessionID)
+		sc, err := s.sessionScreen(ctx, req.Extra, in.SessionID, "set the watch")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -145,8 +145,8 @@ func (s *Server) watch(ctx context.Context, req *sdk.CallToolRequest, in watchAr
 // sessionScreen is the size of the screen the session's browser was
 // started with, as the API says it. Unlike screenOf, it takes no
 // screenshot, which would count as using the browser: setting a watch
-// never does. A size that isn't known is never guessed.
-func (s *Server) sessionScreen(ctx context.Context, extra *sdk.RequestExtra, id string) (screen, error) {
+// or starting a capture never does. A size that isn't known is never guessed.
+func (s *Server) sessionScreen(ctx context.Context, extra *sdk.RequestExtra, id, action string) (screen, error) {
 	var out struct {
 		Screen struct {
 			Width  int `json:"width"`
@@ -157,7 +157,7 @@ func (s *Server) sessionScreen(ctx context.Context, extra *sdk.RequestExtra, id 
 		return screen{}, err
 	}
 	if out.Screen.Width <= 0 || out.Screen.Height <= 0 {
-		return screen{}, toolError("this browser's screen size isn't known (it was started by an older BrowserPier); stop it and start it again, then set the watch")
+		return screen{}, toolError("this browser's screen size isn't known (it was started by an older BrowserPier); stop it and start it again, then " + action)
 	}
 	return screen{W: out.Screen.Width, H: out.Screen.Height}, nil
 }

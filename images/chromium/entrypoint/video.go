@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -276,6 +278,7 @@ func (s *videoStreamer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		killAfter = videoStreamKillFallback
 	}
 	done := make(chan struct{})
+	var pipeEOF atomic.Bool
 	go func() {
 		<-exited
 		close(done)
@@ -284,23 +287,58 @@ func (s *videoStreamer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	groupAlive := func() bool {
+		err := syscall.Kill(-pid, 0)
+		return err == nil || errors.Is(err, syscall.EPERM)
+	}
+
 	var stopOnce sync.Once
 	stopCmd := func() {
 		stopOnce.Do(func() {
+			leaderDone := false
 			select {
 			case <-done:
-				return
+				leaderDone = true
 			default:
 			}
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			if r.Context().Err() != nil {
+				closePR()
+			}
+			// Signal the process group unless the leader has already exited,
+			// the pipe reached EOF, and no member remains in -pid. A child
+			// holding fd 3 open after the leader exits keeps PGID pid reserved
+			// on Linux until every group member exits.
+			if leaderDone && pipeEOF.Load() && !groupAlive() {
+				return
+			}
+			if err := syscall.Kill(-pid, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
+				return
+			}
 			go func() {
-				select {
-				case <-done:
-				case <-time.After(killAfter):
+				deadline := time.NewTimer(killAfter)
+				defer deadline.Stop()
+				tick := time.NewTicker(20 * time.Millisecond)
+				defer tick.Stop()
+				for {
 					select {
-					case <-done:
-					default:
+					case <-tick.C:
+						select {
+						case <-done:
+							if !groupAlive() {
+								return
+							}
+						default:
+						}
+					case <-deadline.C:
+						select {
+						case <-done:
+							if !groupAlive() {
+								return
+							}
+						default:
+						}
 						_ = syscall.Kill(-pid, syscall.SIGKILL)
+						return
 					}
 				}
 			}()
@@ -323,10 +361,14 @@ func (s *videoStreamer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = rc.Flush()
 		}
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				pipeEOF.Store(true)
+			}
 			break
 		}
 	}
 
+	closePR()
 	stopCmd()
 	<-done
 }

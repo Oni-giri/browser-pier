@@ -737,3 +737,73 @@ func TestActiveVideoCaptureLiveLineAndSideCard(t *testing.T) {
 		t.Fatalf("stop video capture: %d", r.code)
 	}
 }
+
+func TestAdminCaptureListOverlaysLivePausedStatus(t *testing.T) {
+	f := newFixture(t)
+	_, _, dialer := f.withCapture()
+	f.profile("google")
+	p, _ := f.m.Profiles().Get(context.Background(), "google")
+	p.AllowSoundCapture = true
+	if _, err := f.m.Profiles().Update(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := f.m.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.StartCapture(context.Background(), sess.ID, "tok1", "transcriber", 45, func() bool { return true }); err != nil {
+		t.Fatalf("StartCapture: %v", err)
+	}
+	select {
+	case pw := <-dialer.ch:
+		_, _ = pw.Write(buildTestOpusStream(1, []byte("live-in-flight")))
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for capture stream dial")
+	}
+
+	extractCapsList := func(body string) string {
+		start := strings.Index(body, `<ul class="caps">`)
+		if start < 0 {
+			t.Fatalf("missing <ul class=\"caps\"> in page")
+		}
+		rest := body[start:]
+		end := strings.Index(rest, `</ul>`)
+		if end < 0 {
+			t.Fatalf("unterminated <ul class=\"caps\"> in page")
+		}
+		return rest[:end+len(`</ul>`)]
+	}
+
+	// Pause capture before any segment commits to index.json: both .cap-live and
+	// the active row inside <ul class="caps"> must render "Capture paused".
+	release, err := f.m.PauseRecording(sess.ID)
+	if err != nil {
+		t.Fatalf("PauseRecording: %v", err)
+	}
+	pausedPage := f.get("/profiles/google")
+	if pausedPage.code != http.StatusOK {
+		t.Fatalf("GET /profiles/google = %d", pausedPage.code)
+	}
+	capsList := extractCapsList(pausedPage.body)
+	if !strings.Contains(capsList, `<span class="pill rec paused">Capture paused</span>`) {
+		t.Fatalf("<ul class=\"caps\"> did not overlay live paused state:\n%s", capsList)
+	}
+	if strings.Contains(capsList, `>Capturing</span>`) {
+		t.Fatalf("<ul class=\"caps\"> still rendered stale Capturing state while paused:\n%s", capsList)
+	}
+	release()
+
+	// Resuming updates <ul class="caps"> back to Capturing.
+	resumedPage := f.get("/profiles/google")
+	if resumedPage.code != http.StatusOK {
+		t.Fatalf("GET /profiles/google after resume = %d", resumedPage.code)
+	}
+	resumedList := extractCapsList(resumedPage.body)
+	if !strings.Contains(resumedList, `<span class="pill rec">Capturing</span>`) {
+		t.Fatalf("<ul class=\"caps\"> did not return to Capturing after resume:\n%s", resumedList)
+	}
+
+	if r := f.post("/profiles/google/capture/stop", url.Values{}); r.code != http.StatusSeeOther {
+		t.Fatalf("stop capture: %d", r.code)
+	}
+}

@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -324,4 +329,75 @@ func TestVideoStreamerKillsProcessGroupOnDisconnect(t *testing.T) {
 	_ = resp.Body.Close()
 
 	waitVideoIdle(t, vs)
+}
+
+func TestVideoStreamerLeaderExitChildHoldingFD3(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	vs := &videoStreamer{
+		screenW:     1440,
+		screenH:     900,
+		wait:        100 * time.Millisecond,
+		killTimeout: 150 * time.Millisecond,
+		command: func(_ *videoRegion) *exec.Cmd {
+			// Group leader writes initial bytes, spawns a background child that
+			// ignores SIGTERM and keeps fd 3 open, then exits immediately.
+			return exec.Command("sh", "-c",
+				`printf 'ftyp' >&3; sh -c 'trap "" TERM; echo $$ > "$1"; exec sleep 30' _ "$1" & exit 0`,
+				"_", pidFile)
+		},
+	}
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, geo{}, nil, "off"))
+	defer ctl.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ctl.URL+"/video", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "ftyp" {
+		t.Fatalf("read %q, %v", buf, err)
+	}
+
+	// Wait for the child to write its PID and for the leader to have exited.
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				childPID = pid
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for background child PID")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let the group leader finish exiting while the client is still connected.
+	time.Sleep(50 * time.Millisecond)
+
+	// Disconnect client: ServeHTTP must unblock, free the active reader slot,
+	// and SIGKILL the SIGTERM-trapping background child in the process group.
+	cancel()
+	_ = resp.Body.Close()
+
+	waitVideoIdle(t, vs)
+
+	killDeadline := time.Now().Add(3 * time.Second)
+	for {
+		err := syscall.Kill(childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(killDeadline) {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+			t.Fatalf("background child %d still alive after client disconnect", childPID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

@@ -96,22 +96,6 @@ func capturePath(sessionID string) string {
 	return "/api/sessions/" + url.PathEscape(sessionID) + "/capture"
 }
 
-func (s *Server) captureSessionScreen(ctx context.Context, extra *sdk.RequestExtra, id string) (screen, error) {
-	var out struct {
-		Screen struct {
-			Width  int `json:"width"`
-			Height int `json:"height"`
-		} `json:"screen"`
-	}
-	if err := s.callJSON(ctx, extra, "GET", "/api/sessions/"+url.PathEscape(id), nil, &out); err != nil {
-		return screen{}, err
-	}
-	if out.Screen.Width <= 0 || out.Screen.Height <= 0 {
-		return screen{}, toolError("this browser's screen size isn't known; stop it and start it again, then start the capture")
-	}
-	return screen{W: out.Screen.Width, H: out.Screen.Height}, nil
-}
-
 func (s *Server) startCapture(ctx context.Context, req *sdk.CallToolRequest, in startCaptureArgs) (*sdk.CallToolResult, any, error) {
 	if in.Region != nil {
 		if in.Video != nil && !*in.Video {
@@ -131,7 +115,7 @@ func (s *Server) startCapture(ctx context.Context, req *sdk.CallToolRequest, in 
 			body["video"] = *in.Video
 		}
 		if r := in.Region; r != nil {
-			sc, err := s.captureSessionScreen(ctx, req.Extra, in.SessionID)
+			sc, err := s.sessionScreen(ctx, req.Extra, in.SessionID, "start the capture")
 			if err != nil {
 				return nil, nil, err
 			}

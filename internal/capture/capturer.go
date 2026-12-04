@@ -678,10 +678,6 @@ func copyRegion(r *Region) *Region {
 }
 
 func (ac *activeCapture) onDraftOpened(start time.Time, initialBytes int64) {
-	ac.onPairedDraftOpened(start, initialBytes, 0)
-}
-
-func (ac *activeCapture) onPairedDraftOpened(start time.Time, audioBytes, videoBytes int64) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
 	if ac.draftsOpen == 0 {
@@ -693,9 +689,54 @@ func (ac *activeCapture) onPairedDraftOpened(start time.Time, audioBytes, videoB
 	}
 	ac.draftsOpen++
 	ac.segments++
-	ac.inFlight += audioBytes
-	ac.videoInFlight += videoBytes
+	ac.inFlight += initialBytes
 	if start.After(ac.lastCovered) {
+		ac.lastCovered = start
+	}
+}
+
+func (ac *activeCapture) claimSegmentSlot(maxSegs int) bool {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.segments >= maxSegs {
+		return false
+	}
+	ac.segments++
+	return true
+}
+
+func (ac *activeCapture) releaseSegmentSlot() {
+	ac.mu.Lock()
+	if ac.segments > 0 {
+		ac.segments--
+	}
+	ac.mu.Unlock()
+}
+
+func (ac *activeCapture) addInFlight(video bool, n int64) {
+	ac.mu.Lock()
+	if video {
+		ac.videoInFlight += n
+	} else {
+		ac.inFlight += n
+	}
+	ac.mu.Unlock()
+}
+
+func (ac *activeCapture) onPairedDraftOpened(start, last time.Time) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.draftsOpen == 0 {
+		if !ac.gapStart.IsZero() && ac.gapWhy != "" && start.After(ac.gapStart) {
+			ac.gaps = append(ac.gaps, Gap{Start: ac.gapStart, End: start, Reason: ac.gapWhy})
+		}
+		ac.gapStart, ac.gapWhy = time.Time{}, ""
+		ac.cutWhy = ""
+	}
+	ac.draftsOpen++
+	if last.After(ac.lastCovered) {
+		ac.lastCovered = last
+	} else if start.After(ac.lastCovered) {
 		ac.lastCovered = start
 	}
 }
@@ -756,10 +797,10 @@ func (ac *activeCapture) onPairedDraftCommitted(audioBytes, videoBytes int64, en
 }
 
 func (ac *activeCapture) onDraftAborted(bytes int64, at time.Time, why Reason) {
-	ac.onPairedDraftAborted(bytes, 0, at, why)
+	ac.onPairedDraftAborted(bytes, 0, at, why, true)
 }
 
-func (ac *activeCapture) onPairedDraftAborted(audioBytes, videoBytes int64, at time.Time, why Reason) {
+func (ac *activeCapture) onPairedDraftAborted(audioBytes, videoBytes int64, at time.Time, why Reason, wasOpen bool) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
 	ac.inFlight -= audioBytes
@@ -770,20 +811,31 @@ func (ac *activeCapture) onPairedDraftAborted(audioBytes, videoBytes int64, at t
 	if ac.videoInFlight < 0 {
 		ac.videoInFlight = 0
 	}
-	ac.draftsOpen--
-	if ac.draftsOpen <= 0 {
-		ac.draftsOpen = 0
-		if why == "" {
-			why = ac.cutWhy
+	if ac.segments > 0 {
+		ac.segments--
+	}
+	if wasOpen {
+		ac.draftsOpen--
+		if ac.draftsOpen <= 0 {
+			ac.draftsOpen = 0
+			if why == "" {
+				why = ac.cutWhy
+			}
+			if why == "" && !ac.allow {
+				why = ac.why
+			}
+			ac.cutWhy = ""
+			if why != "" && ac.gapStart.IsZero() {
+				ac.gapStart = at
+				ac.gapWhy = why
+			}
 		}
-		if why == "" && !ac.allow {
-			why = ac.why
+	} else if ac.draftsOpen == 0 && why != "" && ac.gapWhy != why {
+		if !ac.gapStart.IsZero() && ac.gapWhy != "" && at.After(ac.gapStart) {
+			ac.gaps = append(ac.gaps, Gap{Start: ac.gapStart, End: at, Reason: ac.gapWhy})
 		}
-		ac.cutWhy = ""
-		if why != "" && ac.gapStart.IsZero() {
-			ac.gapStart = at
-			ac.gapWhy = why
-		}
+		ac.gapStart = at
+		ac.gapWhy = why
 	}
 }
 
@@ -1491,8 +1543,14 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		return
 	}
 
+	if !ac.claimSegmentSlot(maxSegs) {
+		res = trackResult{outcome: outLimit}
+		return
+	}
+
 	draft, err := c.store.newPairedSegment(ac.profile, ac.sessionID, ac.id)
 	if err != nil {
+		ac.releaseSegmentSlot()
 		res = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
 		return
 	}
@@ -1543,13 +1601,7 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		segMu.Lock()
 		if !opened {
 			opened = true
-			hadDraft = true
 			start, last = at, at
-			if isVideo {
-				ac.onPairedDraftOpened(start, 0, initialBytes)
-			} else {
-				ac.onPairedDraftOpened(start, initialBytes, 0)
-			}
 			if overlap > 0 {
 				rolloverTimer = c.afterFunc(segLen-overlap, triggerRollover)
 				hardEndTimer = c.afterFunc(segLen+overlap, func() {
@@ -1562,16 +1614,10 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 					job.cancel()
 				})
 			}
-		} else {
-			if at.After(last) {
-				last = at
-			}
-			if isVideo {
-				ac.onVideoDraftBytes(initialBytes, at)
-			} else {
-				ac.onDraftBytes(initialBytes, at)
-			}
+		} else if at.After(last) {
+			last = at
 		}
+		ac.addInFlight(isVideo, initialBytes)
 		if isVideo {
 			videoOpened = true
 		} else {
@@ -1579,8 +1625,10 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		}
 		if audioOpened && videoOpened && !evOpenedSent {
 			evOpenedSent = true
+			hadDraft = true
 			sendOpened = true
 			openedAt = start
+			ac.onPairedDraftOpened(start, last)
 		}
 		segMu.Unlock()
 
@@ -1608,19 +1656,22 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		return false
 	}
 
-	isPairOpened := func() bool {
-		segMu.Lock()
-		v := opened
-		segMu.Unlock()
-		return v
-	}
-
-	updateLast := func(at time.Time) {
+	recordBytes := func(isVideo bool, at time.Time, n int64) {
 		segMu.Lock()
 		if at.After(last) {
 			last = at
 		}
+		bothOpen := audioOpened && videoOpened
 		segMu.Unlock()
+		if bothOpen {
+			if isVideo {
+				ac.onVideoDraftBytes(n, at)
+			} else {
+				ac.onDraftBytes(n, at)
+			}
+		} else {
+			ac.addInFlight(isVideo, n)
+		}
 	}
 
 	var (
@@ -1717,9 +1768,8 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 					segCancel()
 					return
 				}
-				needSeg := !isPairOpened()
 				ac.mu.Lock()
-				okCap := ac.checkCaptureCapsLocked(firstLen, maxCapBytes, needSeg, maxSegs)
+				okCap := ac.checkCaptureCapsLocked(firstLen, maxCapBytes, false, maxSegs)
 				ac.mu.Unlock()
 				if !okCap {
 					audioRes = trackResult{outcome: outLimit}
@@ -1788,8 +1838,7 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 				return
 			}
 			audioWritten += pageLen
-			updateLast(at)
-			ac.onDraftBytes(pageLen, at)
+			recordBytes(false, at, pageLen)
 		}
 	}()
 
@@ -1880,9 +1929,8 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 					segCancel()
 					return
 				}
-				needSeg := !isPairOpened()
 				ac.mu.Lock()
-				okCap := ac.checkVideoCaptureCapsLocked(firstLen, maxMP4CapBytes, needSeg, maxSegs)
+				okCap := ac.checkVideoCaptureCapsLocked(firstLen, maxMP4CapBytes, false, maxSegs)
 				ac.mu.Unlock()
 				if !okCap {
 					videoRes = trackResult{outcome: outLimit}
@@ -1951,8 +1999,7 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 				return
 			}
 			videoWritten += fragLen
-			updateLast(at)
-			ac.onVideoDraftBytes(fragLen, at)
+			recordBytes(true, at, fragLen)
 		}
 	}()
 
@@ -1966,8 +2013,8 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		res = trackResult{outcome: outRolledOver}
 	}
 
-	hasAny, audioBytes, videoBytes := draft.stats()
-	if opened && hasAny {
+	hasBoth, audioBytes, videoBytes := draft.stats()
+	if audioOpened && videoOpened && hasBoth {
 		var gapWhy Reason
 		if res.outcome == outBadStream || res.outcome == outEOF {
 			gapWhy = Lost
@@ -1978,14 +2025,20 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		}
 		if _, err := draft.commit(start, last, ac.takeGaps(), dur); err != nil {
 			c.warnOnce(ac, "commit", "saving capture segment", "err", err)
-			ac.onPairedDraftAborted(audioBytes, videoBytes, last, gapWhy)
+			ac.onPairedDraftAborted(audioBytes, videoBytes, last, gapWhy, true)
 			return
 		}
 		ac.onPairedDraftCommitted(audioBytes, videoBytes, last, gapWhy)
-	} else if opened {
-		draft.abort()
-		ac.onPairedDraftAborted(audioBytes, videoBytes, last, "")
 	} else {
 		draft.abort()
+		var gapWhy Reason
+		if opened && (res.outcome == outBadStream || res.outcome == outEOF || res.outcome == outDialFailed) {
+			gapWhy = Lost
+		}
+		gapAt := start
+		if gapAt.IsZero() {
+			gapAt = c.now()
+		}
+		ac.onPairedDraftAborted(audioBytes, videoBytes, gapAt, gapWhy, false)
 	}
 }

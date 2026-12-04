@@ -148,6 +148,9 @@ func (u *UI) captures(profile string) []captureRow {
 	out := make([]captureRow, 0, len(list))
 	escProfile := url.PathEscape(profile)
 	for _, info := range list {
+		if live, ok := u.m.CaptureStatus(info.SessionID); ok && live.ID == info.ID {
+			info = live
+		}
 		base := "/profiles/" + escProfile + "/captures/" + info.SessionID + "/" + info.ID
 		row := captureRow{
 			CaptureInfo: info,

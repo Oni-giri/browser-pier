@@ -147,7 +147,7 @@ curl -s "https://pier.example.com/api/sessions/$SESSION/capture" \
 | `region` | Resolved screen-pixel rectangle `{x, y, w, h}` after clamping and even rounding. Omitted on sound-only or whole-screen captures. |
 | `stop_reason` | Present once `ended`: `stopped`, `admin`, `max_minutes`, `revoked`, `off`, `no_room`, `limit`, `stream_error`, `session_ended`, or `restart`. |
 | `duration_seconds` | Captured length in seconds. |
-| `total_bytes` | Total size of all finalized segment files (`.ogg` and `.mp4`) in bytes. |
+| `total_bytes` | Total size in bytes, including finalized segment files (`.ogg` and `.mp4`) and, while `running` or `paused`, in-flight bytes of the current open segment. |
 | `download_prefix` | Base path for this capture's files: `/api/sessions/{id}/captures/{cid}`. |
 | `segments` | Finalized standalone segments (up to 10 minutes each). Every segment carries sound-only mono Ogg/Opus (`file`, `bytes`, `url`; ~32 kbit/s, ~15 MB per hour) plus wall-clock `start` and `end`. Video captures also include `video_file` (`0001.mp4`, …), `video_bytes`, and `video_url` (H.264 at 5 fps + mono 48 kHz Opus at 32 kbit/s in fragmented MP4; full 1:1 resolution for `region`, 3/4 size for whole screen). |
 | `gaps` | Present when any stretch had no capture. Each entry holds `start`, `end`, and `reason` (`person`, `handoff`, `paused`, `held`, `off`, or `lost`). |

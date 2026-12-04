@@ -1014,6 +1014,9 @@ func (d *pairedSegmentDraft) openTrack(ext string, first []byte) error {
 	f, err := root.OpenFile(dir+"/"+name+partSuffix, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if allocated {
+			if d.s.seq[d.captureID] == seq {
+				d.s.seq[d.captureID]--
+			}
 			if d.s.writing[d.captureID]--; d.s.writing[d.captureID] <= 0 {
 				delete(d.s.writing, d.captureID)
 			}
@@ -1035,6 +1038,9 @@ func (d *pairedSegmentDraft) openTrack(ext string, first []byte) error {
 			_ = d.s.root.Remove(dir + "/" + name + partSuffix)
 		}
 		if allocated {
+			if d.s.seq[d.captureID] == seq {
+				d.s.seq[d.captureID]--
+			}
 			if d.s.writing[d.captureID]--; d.s.writing[d.captureID] <= 0 {
 				delete(d.s.writing, d.captureID)
 			}
@@ -1102,10 +1108,10 @@ func (d *pairedSegmentDraft) writeVideo(b []byte) error {
 	return err
 }
 
-func (d *pairedSegmentDraft) stats() (hasAny bool, audioBytes, videoBytes int64) {
+func (d *pairedSegmentDraft) stats() (hasBoth bool, audioBytes, videoBytes int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.audioFile != nil || d.videoFile != nil, d.audioBytes, d.videoBytes
+	return d.audioFile != nil && d.videoFile != nil, d.audioBytes, d.videoBytes
 }
 
 func (d *pairedSegmentDraft) abort() {
@@ -1137,6 +1143,9 @@ func (d *pairedSegmentDraft) abort() {
 		s.unreserveLocked(d.profile, d.captureID, total)
 	}
 	if d.seq != 0 {
+		if s.seq[d.captureID] == d.seq {
+			s.seq[d.captureID]--
+		}
 		if s.writing[d.captureID]--; s.writing[d.captureID] <= 0 {
 			delete(s.writing, d.captureID)
 		}
@@ -1174,6 +1183,11 @@ func (d *pairedSegmentDraft) commit(start, end time.Time, gaps []Gap, durationSe
 	}
 
 	dir := captureDir(d.profile, d.sessionID, d.captureID)
+	rollbackSeq := func() {
+		if s.seq[d.captureID] == d.seq {
+			s.seq[d.captureID]--
+		}
+	}
 	cleanupParts := func() {
 		if s.root == nil {
 			return
@@ -1185,11 +1199,18 @@ func (d *pairedSegmentDraft) commit(start, end time.Time, gaps []Gap, durationSe
 			_ = s.root.Remove(dir + "/" + d.videoName + partSuffix)
 		}
 	}
+	if d.audioName == "" || d.videoName == "" {
+		cleanupParts()
+		rollbackSeq()
+		return Segment{}, errors.New("paired segment draft is incomplete")
+	}
 	if ioErr != nil {
 		cleanupParts()
+		rollbackSeq()
 		return Segment{}, ioErr
 	}
 	if s.root == nil {
+		rollbackSeq()
 		return Segment{}, ErrNotFound
 	}
 
@@ -1197,6 +1218,7 @@ func (d *pairedSegmentDraft) commit(start, end time.Time, gaps []Gap, durationSe
 	if d.audioName != "" {
 		if err := s.root.Rename(dir+"/"+d.audioName+partSuffix, dir+"/"+d.audioName); err != nil {
 			cleanupParts()
+			rollbackSeq()
 			return Segment{}, err
 		}
 		audioRenamed = true
@@ -1208,6 +1230,7 @@ func (d *pairedSegmentDraft) commit(start, end time.Time, gaps []Gap, durationSe
 				_ = s.root.Remove(dir + "/" + d.audioName)
 			}
 			cleanupParts()
+			rollbackSeq()
 			return Segment{}, err
 		}
 		videoRenamed = true
@@ -1221,6 +1244,7 @@ func (d *pairedSegmentDraft) commit(start, end time.Time, gaps []Gap, durationSe
 		if videoRenamed {
 			_ = s.root.Remove(dir + "/" + d.videoName)
 		}
+		rollbackSeq()
 		return Segment{}, ErrNotFound
 	}
 	seg := Segment{
