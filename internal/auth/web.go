@@ -66,6 +66,9 @@ type Web struct {
 	badToken    *Lockout
 	tickets     *tickets
 	pages       map[string]*template.Template
+	// signedOut, if set, hears the ID of each admin session ended by
+	// signing out, to drop what is kept in memory for it.
+	signedOut func(sessionID string)
 }
 
 //go:embed pages.html
@@ -730,10 +733,17 @@ func (w *Web) SetDeviceCookie(rw http.ResponseWriter, r *http.Request, device st
 	})
 }
 
+// OnSignOut sets f to hear the ID of each admin session ended by signing
+// out. Set it before serving.
+func (w *Web) OnSignOut(f func(sessionID string)) { w.signedOut = f }
+
 func (w *Web) logout(rw http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(CookieName); err == nil {
 		if err := w.admin.EndSession(r.Context(), c.Value); err != nil {
 			w.log.Error("signing out", "err", err)
+		}
+		if w.signedOut != nil {
+			w.signedOut(hashToken(c.Value))
 		}
 	}
 	//nolint:gosec // as in signIn

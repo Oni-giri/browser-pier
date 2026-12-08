@@ -22,6 +22,7 @@ import (
 // containers with no live session are stopped.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	m.removeTombstones()
+	m.removeLocalStorageCopies()
 	if m.recStore != nil || m.capStore != nil {
 		// Recordings and captures of profiles that are gone go, with
 		// half-written segments and those past retention.

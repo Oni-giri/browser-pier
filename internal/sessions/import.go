@@ -19,10 +19,19 @@ import (
 type importBrowser struct {
 	profile string
 	isNew   bool
+	export  bool // a cookie export's (RunExport), not an import's
 	cid     string
 	ready   bool
 	cancel  context.CancelFunc
 	done    chan struct{}
+}
+
+// kind names what the browser is for, in errors.
+func (imp *importBrowser) kind() string {
+	if imp.export {
+		return "export"
+	}
+	return "import"
 }
 
 func (imp *importBrowser) stopAndWait(ctx context.Context) error {
@@ -73,6 +82,80 @@ func (m *Manager) checkRoomNoEvict(ctx context.Context) error {
 	return &NoRoomError{Limit: limit, Used: used, Host: underLimit, Booting: growing > 0, Free: free, Each: each, Running: running}
 }
 
+// offlineBusyLocked says why profile can't take an offline browser now,
+// nil if it can. m.mu must be held.
+func (m *Manager) offlineBusyLocked(profile string) error {
+	switch {
+	case m.draining:
+		return ErrClosed
+	case m.live[profile] != nil:
+		return ErrProfileBusy
+	case m.held[profile] || m.importing[profile] != nil:
+		return ErrProfileHeld
+	}
+	return nil
+}
+
+// admitOffline checks that profile can take an offline browser, without
+// stopping any other, and registers it in m.importing: from then on
+// nothing starts the profile, holds it or deletes it. A new profile
+// (newProfile non-nil) is created hidden (profiles.ImportNew); an existing
+// one an import writes to is marked profiles.ImportExisting; an export
+// marks nothing. finish must be called once the browser is done.
+func (m *Manager) admitOffline(ctx context.Context, profile string, newProfile *profiles.Profile, export bool) (imp *importBrowser, p profiles.Profile, impCtx context.Context, finish func(), err error) {
+	m.admit.Lock()
+	defer m.admit.Unlock()
+	m.mu.Lock()
+	err = m.offlineBusyLocked(profile)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, p, nil, nil, err
+	}
+	if newProfile == nil {
+		if p, err = m.profiles.Get(ctx, profile); err != nil {
+			return nil, p, nil, nil, err
+		}
+		if p.ImportState == profiles.ImportNew {
+			return nil, p, nil, nil, profiles.ErrNotFound
+		}
+	} else if _, gerr := m.profiles.Get(ctx, profile); gerr == nil {
+		return nil, p, nil, nil, profiles.ErrExists
+	}
+	if err := m.checkRoomNoEvict(ctx); err != nil {
+		return nil, p, nil, nil, err
+	}
+
+	impCtx, impCancel := context.WithCancel(ctx)
+	stopParent := context.AfterFunc(m.ctx, impCancel)
+	fail := func(err error) (*importBrowser, profiles.Profile, context.Context, func(), error) {
+		stopParent()
+		impCancel()
+		return nil, p, nil, nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.offlineBusyLocked(profile); err != nil {
+		return fail(err)
+	}
+	switch {
+	case newProfile != nil:
+		if p, err = m.profiles.CreateWithImportState(ctx, *newProfile, profiles.ImportNew); err != nil {
+			return fail(err)
+		}
+	case !export:
+		if err := m.profiles.SetImportState(ctx, profile, profiles.ImportExisting); err != nil {
+			return fail(err)
+		}
+	}
+	imp = &importBrowser{profile: profile, isNew: newProfile != nil, export: export, cancel: impCancel, done: make(chan struct{})}
+	m.importing[profile] = imp
+	return imp, p, impCtx, func() {
+		stopParent()
+		impCancel()
+		close(imp.done)
+	}, nil
+}
+
 // RunImport runs fn against a short-lived offline Chromium container for
 // profile (#127). If newProfile is non-nil, the profile is created held and
 // deleted on any failure or interruption. If newProfile is nil, profile must
@@ -91,95 +174,11 @@ func (m *Manager) RunImport(ctx context.Context, profile string, newProfile *pro
 		}
 	}
 
-	m.admit.Lock()
-	var (
-		p   profiles.Profile
-		err error
-	)
-	m.mu.Lock()
-	switch {
-	case m.draining:
-		err = ErrClosed
-	case m.live[profile] != nil:
-		err = ErrProfileBusy
-	case m.held[profile] || m.importing[profile] != nil:
-		err = ErrProfileHeld
-	}
-	m.mu.Unlock()
+	imp, p, impCtx, finish, err := m.admitOffline(ctx, profile, newProfile, false)
 	if err != nil {
-		m.admit.Unlock()
 		return err
 	}
-
-	if newProfile == nil {
-		p, err = m.profiles.Get(ctx, profile)
-		if err != nil {
-			m.admit.Unlock()
-			return err
-		}
-		if p.ImportState == profiles.ImportNew {
-			m.admit.Unlock()
-			return profiles.ErrNotFound
-		}
-	} else {
-		if _, gerr := m.profiles.Get(ctx, profile); gerr == nil {
-			m.admit.Unlock()
-			return profiles.ErrExists
-		}
-	}
-
-	if err := m.checkRoomNoEvict(ctx); err != nil {
-		m.admit.Unlock()
-		return err
-	}
-
-	impCtx, impCancel := context.WithCancel(ctx)
-	stopParent := context.AfterFunc(m.ctx, impCancel)
-
-	m.mu.Lock()
-	switch {
-	case m.draining:
-		err = ErrClosed
-	case m.live[profile] != nil:
-		err = ErrProfileBusy
-	case m.held[profile] || m.importing[profile] != nil:
-		err = ErrProfileHeld
-	}
-	if err != nil {
-		m.mu.Unlock()
-		stopParent()
-		impCancel()
-		m.admit.Unlock()
-		return err
-	}
-	if newProfile != nil {
-		p, err = m.profiles.CreateWithImportState(ctx, *newProfile, profiles.ImportNew)
-		if err != nil {
-			m.mu.Unlock()
-			stopParent()
-			impCancel()
-			m.admit.Unlock()
-			return err
-		}
-	} else {
-		if err := m.profiles.SetImportState(ctx, profile, profiles.ImportExisting); err != nil {
-			m.mu.Unlock()
-			stopParent()
-			impCancel()
-			m.admit.Unlock()
-			return err
-		}
-	}
-	imp := &importBrowser{profile: profile, isNew: newProfile != nil, cancel: impCancel, done: make(chan struct{})}
-	m.importing[profile] = imp
-	m.mu.Unlock()
-	m.admit.Unlock()
-
-	defer func() {
-		stopParent()
-		impCancel()
-		close(imp.done)
-	}()
+	defer finish()
 
 	runErr, interrupted := m.runImportContainer(impCtx, imp, p, fn)
 
@@ -254,7 +253,7 @@ func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p 
 	if err := m.prepare(p.Name, importID); err != nil {
 		return fmt.Errorf("preparing the profile folder: %w", err), ctx.Err() != nil
 	}
-	// Ensure no stale proxy or blocklist file exists for the offline import container.
+	// Ensure no stale proxy or blocklist file exists for the offline container.
 	if root, err := os.OpenRoot(m.layout.dir(p.Name, "run")); err == nil {
 		_ = root.Remove("proxy.json")
 		_ = root.Remove("blocklist.txt")
@@ -267,7 +266,7 @@ func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p 
 	spec := docker.BrowserSpec{
 		Name:       containerName(p.Name),
 		Profile:    p.Name,
-		Session:    "import-" + importID,
+		Session:    imp.kind() + "-" + importID,
 		ProfileDir: m.layout.hostDir(p.Name, "chrome"),
 		ControlDir: m.layout.hostDir(p.Name, "run"),
 		FilesDir:   m.layout.hostDir(p.Name, "files"),
@@ -293,7 +292,7 @@ func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p 
 		var err error
 		cid, err = m.rt.Create(ctx, spec)
 		if err != nil {
-			return fmt.Errorf("creating the import browser: %w", err), ctx.Err() != nil
+			return fmt.Errorf("creating the %s browser: %w", imp.kind(), err), ctx.Err() != nil
 		}
 		m.mu.Lock()
 		imp.cid = cid
@@ -308,7 +307,7 @@ func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p 
 			}
 		}
 		_ = m.rt.Remove(context.Background(), cid)
-		return fmt.Errorf("starting the import browser: %w", err), ctx.Err() != nil
+		return fmt.Errorf("starting the %s browser: %w", imp.kind(), err), ctx.Err() != nil
 	}
 
 	type waitRes struct {
@@ -352,17 +351,17 @@ func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p 
 			deadline.Stop()
 			tick.Stop()
 			_ = m.rt.Remove(context.Background(), cid)
-			return fmt.Errorf("import browser exited during startup (status %d)", wr.code), ctx.Err() != nil
+			return fmt.Errorf("%s browser exited during startup (status %d)", imp.kind(), wr.code), ctx.Err() != nil
 		case <-ctx.Done():
 			deadline.Stop()
 			tick.Stop()
 			_, _ = stopAndRemove()
-			return errors.New("import cancelled"), true
+			return errors.New(imp.kind() + " cancelled"), true
 		case <-deadline.C:
 			deadline.Stop()
 			tick.Stop()
 			_, _ = stopAndRemove()
-			return fmt.Errorf("import browser wasn't ready after %s", m.readyTimeout), true
+			return fmt.Errorf("%s browser wasn't ready after %s", imp.kind(), m.readyTimeout), true
 		case <-tick.C:
 		}
 	}
@@ -381,10 +380,10 @@ func (m *Manager) runImportContainer(ctx context.Context, imp *importBrowser, p 
 		return fnErr, cancelled || stopErr != nil || code != 0
 	}
 	if cancelled {
-		return errors.New("import cancelled"), true
+		return errors.New(imp.kind() + " cancelled"), true
 	}
 	if stopErr != nil || code != 0 {
-		return fmt.Errorf("import browser didn't close cleanly (exit status %d)", code), true
+		return fmt.Errorf("%s browser didn't close cleanly (exit status %d)", imp.kind(), code), true
 	}
 	return nil, false
 }

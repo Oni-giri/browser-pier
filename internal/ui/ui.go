@@ -99,6 +99,15 @@ type UI struct {
 	cookieImports  map[string]cookieImportDraft
 	applyCookies   func(context.Context, string, []seedimport.Cookie, []seedimport.OriginStorage, *slog.Logger) (seedimport.ApplyResult, error)
 
+	// cookieExports holds at most one read cookie export per admin session
+	// for 10 minutes, in memory only (cookie_export.go). cookieExportGen
+	// numbers the drafts, so a draft's timer only ever drops its own.
+	cookieExportMu   sync.Mutex
+	cookieExports    map[string]cookieExportDraft
+	cookieExportGen  uint64
+	readCookies      func(context.Context, string) ([]seedimport.ExportCookie, error)
+	readLocalStorage func(ctx context.Context, chromeDir, scratchParent string) ([]seedimport.OriginStorage, error)
+
 	// prevMu also serialises screenshots: one at a time is plenty.
 	prevMu   sync.Mutex
 	previews map[previewKey]cachedPreview
@@ -120,9 +129,11 @@ type UI struct {
 func New(m *sessions.Manager, web *auth.Web, handoffs *handoff.Service, st *settings.Store, log *slog.Logger, o Options) *UI {
 	u := &UI{m: m, web: web, handoffs: handoffs, settings: st, log: log, o: o, pages: map[string]*template.Template{}, previews: map[previewKey]cachedPreview{},
 		pinTries: auth.NewLockout(5, 15*time.Minute, 15*time.Minute), twoStepDrafts: map[string]twoStepDraft{},
-		cookieImports: map[string]cookieImportDraft{}, applyCookies: seedimport.Apply, now: time.Now}
+		cookieImports: map[string]cookieImportDraft{}, applyCookies: seedimport.Apply,
+		cookieExports: map[string]cookieExportDraft{}, readCookies: seedimport.ReadCookies, readLocalStorage: seedimport.ReadLocalStorage, now: time.Now}
+	web.OnSignOut(u.dropCookieExportOf)
 	base := template.Must(template.New("").Funcs(funcs).ParseFS(embedded, "templates/layout.html", "templates/parts.html"))
-	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "import-cookies", "agents", "settings", "recording"} {
+	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "import-cookies", "export-cookies", "agents", "settings", "recording"} {
 		t := template.Must(base.Clone())
 		u.pages[page] = template.Must(t.ParseFS(embedded, "templates/"+page+".html"))
 	}
@@ -177,17 +188,19 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /profiles/{name}/chooser", admin(u.chooser(u.o.Picker.Answer)))
 	mux.Handle("POST /profiles/{name}/chooser/upload", admin(u.chooser(u.o.Picker.Upload)))
 	mux.Handle("POST /profiles/{name}/export", admin(u.exportProfile))
+	mux.Handle("POST /profiles/{name}/export-cookies", u.noAgents(noCookieExports, admin(u.openCookieExport)))
+	mux.Handle("POST /profiles/{name}/export-cookies/download", u.noAgents(noCookieExports, admin(u.downloadCookieExport)))
 	// Recordings answer only the signed-in admin. A segment answers 404
 	// to anyone else, and the others 401 to an agent's token: no redirect
 	// to the sign-in page for it.
-	mux.Handle("GET /profiles/{name}/recordings/{session}", u.noAgents(admin(u.playerPage)))
+	mux.Handle("GET /profiles/{name}/recordings/{session}", u.noAgents(noRecordings, admin(u.playerPage)))
 	mux.HandleFunc("GET /profiles/{name}/recordings/{session}/{file}", u.segment)
-	mux.Handle("POST /profiles/{name}/recordings/{session}/delete", u.noAgents(admin(u.deleteRecording)))
-	mux.Handle("POST /profiles/{name}/recordings/delete", u.noAgents(admin(u.deleteRecordings)))
+	mux.Handle("POST /profiles/{name}/recordings/{session}/delete", u.noAgents(noRecordings, admin(u.deleteRecording)))
+	mux.Handle("POST /profiles/{name}/recordings/delete", u.noAgents(noRecordings, admin(u.deleteRecordings)))
 	// Agent sound capture admin controls: signed-in admin only.
-	mux.Handle("POST /profiles/{name}/capture/stop", u.noAgentsCapture(admin(u.stopCapture)))
+	mux.Handle("POST /profiles/{name}/capture/stop", u.noAgents(noCaptures, admin(u.stopCapture)))
 	mux.HandleFunc("GET /profiles/{name}/captures/{session}/{capture}/{file}", u.captureSegment)
-	mux.Handle("POST /profiles/{name}/captures/{session}/{capture}/delete", u.noAgentsCapture(admin(u.deleteCapture)))
+	mux.Handle("POST /profiles/{name}/captures/{session}/{capture}/delete", u.noAgents(noCaptures, admin(u.deleteCapture)))
 	mux.Handle("POST /profiles/{name}/new-exit", admin(u.newExit))
 	mux.Handle("POST /profiles/{name}/dismiss-import", admin(u.dismissImport))
 	mux.Handle("POST /profiles/import", admin(u.importProfile))
@@ -211,6 +224,25 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /settings/notify/remove", admin(u.removeNotify))
 	mux.Handle("POST /settings/notify/secret", admin(u.regenerateNotify))
 	mux.Handle("POST /settings/notify/test", admin(u.testNotify))
+}
+
+// The 401s noAgents gives an agent's token on admin-only routes.
+const (
+	noCookieExports = "cookie exports are for the admin, signed in"
+	noRecordings    = "recordings are for the admin, signed in"
+	noCaptures      = "admin capture controls require admin sign-in"
+)
+
+// noAgents answers 401 with msg to a request that carries a token (an
+// agent's) and no admin session, rather than sending it to sign in.
+func (u *UI) noAgents(msg string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" && !u.web.SignedIn(r) {
+			http.Error(w, msg, http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // page is what every app page's layout needs.

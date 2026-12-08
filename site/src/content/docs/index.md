@@ -8,6 +8,7 @@ BrowserPier runs one real Chromium per profile (`github`, `google`, …) on your
 ## Where to start
 
 - **Ask a person to take over a browser:** [Hand a browser to a person](/docs/guides/handoff/).
+- **Take a profile's logins to a Playwright script:** [Export a profile's cookies for Playwright](/docs/guides/export-cookies/).
 - **Start, list and stop browsers, and list profiles:** the [Sessions API](/docs/reference/sessions/).
 - **Read a page as an outline, Markdown, screenshot or PDF:** the [Page content API](/docs/reference/page-content/).
 - **Watch a browser for page or session events:** the [Watches API](/docs/reference/watches/).

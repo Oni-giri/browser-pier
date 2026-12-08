@@ -173,6 +173,12 @@ func (f *fixture) post(path string, form url.Values, header ...string) reply {
 
 func (f *fixture) do(method, path string, form url.Values, header ...string) reply {
 	f.t.Helper()
+	return f.doWith(f.client, method, path, form, header...)
+}
+
+// doWith sends the request with c, another client than the fixture's own.
+func (f *fixture) doWith(c *http.Client, method, path string, form url.Values, header ...string) reply {
+	f.t.Helper()
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -184,7 +190,7 @@ func (f *fixture) do(method, path string, form url.Values, header ...string) rep
 	for i := 0; i+1 < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
-	resp, err := f.client.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		f.t.Fatal(err)
 	}

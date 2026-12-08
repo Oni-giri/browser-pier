@@ -6,6 +6,8 @@ You can seed a BrowserPier profile with logins you already have in your own brow
 
 ## Exporting from your browser
 
+To move logins from one BrowserPier profile to another, export them from the first with **Export cookies (JSON)** in its ⋯ menu, decrypt the file with `age -d`, and import the JSON here (see [Export a profile's cookies for Playwright](https://browserpier.com/docs/guides/export-cookies/)). To copy a whole profile, use **Export profile** instead.
+
 BrowserPier automatically detects three formats (up to 5 MiB):
 
 ### 1. Cookie-Editor / EditThisCookie JSON (cookies only)

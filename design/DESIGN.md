@@ -17,6 +17,7 @@ The reference for the web UI (PROJ-11), the handoff page (PROJ-10) and the landi
 | Handoff link (phone) | `screens/handoff.html` | `/h/{token}` | `screenshots/handoff.png` |
 | File chooser (modal over Live view and the handoff page) | `screens/live-view.html?props={"chooser":"one"}`, `screens/handoff.html?props={"chooser":"one"}` (also `several`, `empty`, `uploading`) | over `/profiles/{name}` and `/h/{token}` | `screenshots/live-view-chooser.png`, `screenshots/handoff-chooser.png` |
 | Landing page (marketing site) | `screens/landing.html` | separate site | `screenshots/landing.png` |
+| Export cookies (modal over Profiles: reading, domains, localStorage left out, nothing to export) | `screens/profiles.html?props={"cookieExport":"review"}` (also `reading`, `leftout`, `empty`) | `POST /profiles/{name}/export-cookies` (modal, htmx) | `screenshots/profiles-export-cookies.png` |
 | Recordings: indicator, list, player, handoff line, settings (PROJ-23) | `screens/recordings.html` | `/profiles/{name}/recordings/{session}` and cells on other screens | none yet |
 
 Every screen also has a dark version with the same file name in `screens-dark/` and `screenshots-dark/` (plus `screenshots-dark/profiles-table.png`). See **Dark mode** below.
