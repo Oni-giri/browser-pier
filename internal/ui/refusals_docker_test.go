@@ -102,14 +102,17 @@ func TestActivityPanelRefusalsInABrowser(t *testing.T) {
 	// Off: the LAN page is refused, and loopback is always blocked.
 	s, page := start("lan")
 	open(page, lanURL)
-	open(page, "http://127.0.0.1:8081/") // not port 9: Chromium refuses that one itself
 	// The row leads with the address; a host given by name is its second line.
 	row := `<span class="mono">` + host + `</span> (local network), port ` + port
 	if net.ParseIP(host) == nil {
 		row = `<span class="refusal-name mono">` + host + `</span>`
 	}
-	got := waitSide("lan", "refused without the local network", row, `(local network), port `+port,
-		"(Edit settings → Let pages reach the local network; applies at the next start)",
+	// Each page refused before the next is asked, so the second can't
+	// cancel the first before it reaches the forwarder.
+	waitSide("lan", "refused without the local network", row, `(local network), port `+port,
+		"(Edit settings → Let pages reach the local network; applies at the next start)")
+	open(page, "http://127.0.0.1:8081/") // not port 9: Chromium refuses that one itself
+	got := waitSide("lan", "loopback always blocked", row,
 		`addresses that are always blocked (such as <span class="mono">127.0.0.1</span>)`)
 	if served.Load() != 0 {
 		t.Fatal("the LAN page was served without the local network")
