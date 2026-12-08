@@ -58,18 +58,26 @@ func (a *API) relayCDP(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	go func() { ended <- relayMessages(ctx, browser, agent, nil) }()
 	go func() { ended <- relayMessages(ctx, agent, browser, scrubber) }()
 	err = <-ended
+	// Before cancel, ctx ending is Attach's: the relay was told to stop.
+	stopped := ctx.Err() != nil
 	var tooBig *tooBigError
-	if errors.As(err, &tooBig) {
-		// Before cancel: a read whose context ends closes the connection
-		// at once, and the agent should hear why.
+	switch {
+	case errors.As(err, &tooBig):
+		// The browser first, so nothing more the agent sends reaches it;
+		// then, before cancel (a read whose context ends closes the
+		// connection at once), the agent hears why.
+		_ = browser.CloseNow()
 		_ = agent.Close(websocket.StatusMessageTooBig, tooBigReason)
-		return
-	}
-	cancel()
-	if code := websocket.CloseStatus(err); code == -1 && ctx.Err() == nil && !errors.Is(err, io.EOF) {
+	case websocket.CloseStatus(err) == -1 && !stopped && !errors.Is(err, io.EOF):
 		// The close's reason is the peer's to word: only its code, if any.
 		a.log.Info("CDP relay ended", "err", err)
 	}
+	// Both directions are over before the relay returns, and with it the
+	// caller's Attach (which a fill hold waits for).
+	cancel()
+	_ = browser.CloseNow()
+	_ = agent.CloseNow()
+	<-ended
 }
 
 // tooBigError is a browser message over maxScrubbedMessage.

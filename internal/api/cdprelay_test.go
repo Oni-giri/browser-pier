@@ -1,11 +1,17 @@
 package api
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net"
+	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,10 +103,41 @@ func TestCDPRelayScrubsFilledSecrets(t *testing.T) {
 	}
 }
 
+// relayLog is a fixture whose log the test reads.
+func relayLog(t *testing.T) (*fixture, func() string) {
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	f := newFixtureLogging(t, slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, nil)))
+	return f, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
+	}
+}
+
+// relayLetGo fails unless the relay has let go of the session's browser
+// at once: a fill hold, which waits for the agents' CDP connections to
+// be gone, gets it without waiting.
+func (f *fixture) relayLetGo(sessionID string) {
+	f.t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for len(f.m.ConnectedTokens()) > 0 {
+		if time.Now().After(deadline) {
+			f.t.Fatal("the relay still holds the browser")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	release, err := f.m.FillHold(sessionID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	release()
+}
+
 func TestCDPRelayClosesOnAMessageTooBigToScrub(t *testing.T) {
 	maxScrubbedMessage = 1 << 10
 	t.Cleanup(func() { maxScrubbedMessage = 64 << 20 })
-	f := newFixture(t)
+	f, logged := relayLog(t)
 	s := f.start(f.all, "google", "api")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -126,5 +163,60 @@ func TestCDPRelayClosesOnAMessageTooBigToScrub(t *testing.T) {
 	var ce websocket.CloseError
 	if !errors.As(err, &ce) || ce.Reason != tooBigReason {
 		t.Errorf("close reason: %v", err)
+	}
+	// Both directions are over, the browser's connection closed too.
+	f.relayLetGo(s.ID)
+	if strings.Contains(logged(), "CDP relay ended") {
+		t.Errorf("a too-big message logged as a failure: %s", logged())
+	}
+}
+
+// The relay logs a connection that failed, never one it was told to end
+// (Attach's context: the token revoked, a person took over).
+func TestCDPRelayLogsOnlyItsFailures(t *testing.T) {
+	f, logged := relayLog(t)
+	s := f.start(f.all, "google", "api")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	conn := f.cdpConn(ctx, s.ID)
+	if _, got := roundTrip(ctx, t, conn, websocket.MessageText, "hi"); got != "echo:hi" {
+		t.Fatalf("relay: %q", got)
+	}
+	for _, id := range f.m.ConnectedTokens() {
+		f.m.DisconnectToken(id)
+	}
+	if _, _, err := conn.Read(ctx); err == nil {
+		t.Fatal("the connection outlived its token")
+	}
+	f.relayLetGo(s.ID)
+	if strings.Contains(logged(), "CDP relay ended") {
+		t.Fatalf("an ended connection logged as a failure: %s", logged())
+	}
+
+	// An agent that breaks the protocol (a frame a client must mask, not
+	// masked) is a failure.
+	u, err := url.Parse(f.ticket(f.all, s.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	_, _ = raw.Write([]byte("GET " + u.RequestURI() + " HTTP/1.1\r\nHost: " + u.Host +
+		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+	resp, err := http.ReadResponse(bufio.NewReader(raw), nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %v %v", resp, err)
+	}
+	_, _ = raw.Write([]byte{0x81, 0x01, 'x'})
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logged(), "CDP relay ended") {
+		if time.Now().After(deadline) {
+			t.Fatalf("a broken connection wasn't logged: %s", logged())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
