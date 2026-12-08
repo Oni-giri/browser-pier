@@ -1,15 +1,21 @@
 package browsertest
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 // Signals are what a bot-detection script reads from a page: the checks
@@ -64,8 +70,9 @@ type Signals struct {
 	Voices                 int    `json:"voices"`
 }
 
-// Detector serves a page that collects Signals and posts them back, and
-// one (InputURL) that records the input events a page sees.
+// Detector serves a page that collects Signals and posts them back, one
+// (InputURL) that records the input events a page sees, and a continuous
+// CDP detector (CDPURL).
 type Detector struct {
 	URL     string
 	reports chan Signals
@@ -77,6 +84,10 @@ type Detector struct {
 	// out of order.
 	value    string
 	valueSeq int
+	// cdpHits is what the CDP detector page found since ResetCDP, and
+	// cdpTicks how many checks each of its threads ran ("main", "worker").
+	cdpHits  []Hit
+	cdpTicks map[string]int
 }
 
 // InputEvent is a mouse or key event as a page's own script records it.
@@ -177,7 +188,7 @@ const detectPage = `<!doctype html><title>Detector</title><pre id="out">checking
 // the browser container reaches this machine.
 func NewDetector(t *testing.T, host string) *Detector {
 	t.Helper()
-	d := &Detector{reports: make(chan Signals, 4)}
+	d := &Detector{reports: make(chan Signals, 4), cdpTicks: map[string]int{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -210,6 +221,32 @@ func NewDetector(t *testing.T, host string) *Detector {
 		d.mu.Lock()
 		if v.Seq > d.valueSeq {
 			d.value, d.valueSeq = v.Value, v.Seq
+		}
+		d.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /cdp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, cdpPage)
+	})
+	mux.HandleFunc("POST /cdp/report", func(w http.ResponseWriter, r *http.Request) {
+		var rep struct {
+			Where string `json:"where"`
+			Ticks int    `json:"ticks"`
+			Found map[string]struct {
+				N int    `json:"n"`
+				D string `json:"d"`
+			} `json:"found"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&rep); err != nil {
+			t.Errorf("CDP detector report: %v", err)
+			return
+		}
+		d.mu.Lock()
+		d.cdpTicks[rep.Where] += rep.Ticks
+		for _, kind := range slices.Sorted(maps.Keys(rep.Found)) {
+			f := rep.Found[kind]
+			d.cdpHits = append(d.cdpHits, Hit{Kind: kind, Where: rep.Where, Detail: fmt.Sprintf("%d of %d checks %s", f.N, rep.Ticks, f.D)})
 		}
 		d.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -291,5 +328,271 @@ func (d *Detector) Report(t *testing.T) Signals {
 	case <-time.After(45 * time.Second):
 		t.Fatal("the detection page never reported")
 		return Signals{}
+	}
+}
+
+// cdpPage is the continuous CDP detector: every 20 ms, on its main
+// thread and in a dedicated worker, it runs the checks pages use to spot
+// an attached CDP client, and reports every 250 ms how many checks each
+// thread ran and what they found. Its text field (#user, focused on load)
+// gives a checker something to read.
+//
+// The checks:
+//   - prepare-stack: a fresh Error logged with console.debug, with an
+//     Error.prepareStackTrace hook in place for that one call. The page
+//     never reads the error's stack, so nothing formats it unless a
+//     client has the Runtime domain enabled on that thread: the
+//     inspector then describes the logged error, which formats its stack
+//     and calls the hook. Measured on Chromium 156 (2026-12-08): every
+//     check while Runtime is enabled, none otherwise. It is what still
+//     catches Runtime.enable since the stack getter below stopped.
+//   - stack-getter: a getter on a logged Error's own stack, the classic
+//     Runtime.enable leak; Chromium 156 no longer calls it. Kept for
+//     other browsers.
+//   - debugger-pause: a debugger statement that takes over 100 ms, which
+//     it only does while a client has the Debugger domain enabled.
+//   - webdriver: navigator.webdriver.
+//
+// On the main thread it also lists automation globals (cdc_…,
+// __playwright…, __puppeteer…), as automation-globals. Getters on an
+// Error's message or name, a Symbol.toStringTag getter, a function's own
+// toString and an array element's getter aren't checked: Chromium's
+// console reads them on every call, attached or not.
+const cdpPage = `<!doctype html><title>CDP detector</title>
+<style>body{font:16px sans-serif;margin:20px}input{display:block;margin:10px 0;font-size:18px;padding:6px;width:400px}</style>
+<label for="user">User</label><input id="user" name="user" autocomplete="username" autofocus>
+<script>
+const probe = String.raw` + "`" + `
+function cdpProbe(where, send) {
+  let ticks = 0, found = {};
+  const hit = (k, d) => { found[k] = found[k] || {n: 0, d: ''}; found[k].n++; if (d) found[k].d = String(d); };
+  setInterval(() => {
+    ticks++;
+    let formatted = false;
+    const saved = Error.prepareStackTrace;
+    Error.prepareStackTrace = () => { formatted = true; return ''; };
+    try { console.debug(new Error('probe')); } finally { Error.prepareStackTrace = saved; }
+    if (formatted) hit('prepare-stack');
+    const e = new Error('probe');
+    let read = false;
+    Object.defineProperty(e, 'stack', {configurable: true, get() { read = true; return ''; }});
+    console.debug(e);
+    if (read) hit('stack-getter');
+    const t0 = performance.now();
+    debugger;
+    const paused = performance.now() - t0;
+    if (paused > 100) hit('debugger-pause', paused.toFixed(0) + ' ms');
+    if (navigator.webdriver) hit('webdriver');
+    if (typeof window !== 'undefined') {
+      const g = Object.getOwnPropertyNames(window).filter(k => /^(cdc_|\$cdc_|__playwright|__pw|__puppeteer|__selenium|__webdriver|domAutomation)/.test(k));
+      if (g.length) hit('automation-globals', g.join(','));
+    }
+  }, 20);
+  setInterval(() => { send({where, ticks, found}); ticks = 0; found = {}; }, 250);
+}
+` + "`" + `;
+const post = r => fetch('/cdp/report', {method: 'POST', body: JSON.stringify(r)}).catch(() => {});
+new Function(probe + ' return cdpProbe;')()('main', post);
+const worker = new Worker(URL.createObjectURL(new Blob([probe + ' cdpProbe("worker", r => postMessage(r));'], {type: 'text/javascript'})));
+worker.onmessage = e => post(e.data);
+</script>`
+
+// CDPURL is the continuous CDP detector's page (cdpPage).
+func (d *Detector) CDPURL() string { return d.URL + "cdp" }
+
+// CDPHits returns what the CDP detector found since ResetCDP, one hit per
+// kind, thread and report (its detail counts the checks that found it).
+func (d *Detector) CDPHits() []Hit {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.cdpHits)
+}
+
+// CDPKinds returns the distinct kinds the CDP detector found, as
+// "kind@where", in order of first sight.
+func (d *Detector) CDPKinds() []string { return kinds(d.CDPHits()) }
+
+// CDPTicks counts the checks each of the CDP detector's threads ran since
+// ResetCDP.
+func (d *Detector) CDPTicks() (main, worker int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cdpTicks["main"], d.cdpTicks["worker"]
+}
+
+// ResetCDP forgets the CDP detector's hits and checks so far.
+func (d *Detector) ResetCDP() {
+	d.mu.Lock()
+	d.cdpHits, d.cdpTicks = nil, map[string]int{}
+	d.mu.Unlock()
+}
+
+// WaitCDPTicks waits until both of the CDP detector's threads have run at
+// least n checks since ResetCDP, so what was done has been looked at.
+func (d *Detector) WaitCDPTicks(t testing.TB, n int) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		m, w := d.CDPTicks()
+		if m >= n && w >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the CDP detector ran %d checks on its main thread and %d in its worker in 30 s, want %d each", m, w, n)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// AttachLikePlaywright is the CDP detector's positive control: it does
+// what Playwright does to a page when it connects, over a browser-level
+// connection through the control socket. It attaches to the first page
+// whose URL contains urlPart (flat session) and enables Runtime and Page
+// there; with workers, it also auto-attaches to the page's workers and
+// enables Runtime in each, as Playwright does to report their console.
+// It stays attached until the returned func is called.
+func AttachLikePlaywright(t testing.TB, control *http.Client, urlPart string, workers bool) (detach func()) {
+	t.Helper()
+	resp, err := control.Get("http://control/cdp/json/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ WebSocketDebuggerURL string }
+	err = json.NewDecoder(resp.Body).Decode(&v)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	path := v.WebSocketDebuggerURL[strings.Index(v.WebSocketDebuggerURL, "/devtools/"):]
+	//nolint:bodyclose // after an upgrade the connection owns the body
+	conn, _, err := websocket.Dial(ctx, "ws://control/cdp"+path, &websocket.DialOptions{HTTPClient: control})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	conn.SetReadLimit(64 << 20)
+	pw := &playwrightLike{conn: conn, ctx: ctx, waiting: map[int]chan json.RawMessage{}}
+	go pw.read()
+	stop := func() {
+		cancel()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}
+	var targets struct {
+		TargetInfos []struct{ TargetID, Type, URL string }
+	}
+	if err := pw.call("", "Target.getTargets", nil, &targets); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	id := ""
+	for _, ti := range targets.TargetInfos {
+		if ti.Type == "page" && strings.Contains(ti.URL, urlPart) {
+			id = ti.TargetID
+			break
+		}
+	}
+	var att struct{ SessionID string }
+	if err := pw.call("", "Target.attachToTarget", map[string]any{"targetId": id, "flatten": true}, &att); err != nil {
+		stop()
+		t.Fatalf("attach to the page at %q: %v", urlPart, err)
+	}
+	for _, m := range []string{"Runtime.enable", "Page.enable"} {
+		if err := pw.call(att.SessionID, m, nil, nil); err != nil {
+			stop()
+			t.Fatalf("%s: %v", m, err)
+		}
+	}
+	if workers {
+		pw.workers.Store(true)
+		if err := pw.call(att.SessionID, "Target.setAutoAttach", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}, nil); err != nil {
+			stop()
+			t.Fatalf("Target.setAutoAttach: %v", err)
+		}
+	}
+	return stop
+}
+
+// playwrightLike is AttachLikePlaywright's connection: calls wait for
+// their answer, and a worker attached on its own gets Runtime enabled.
+type playwrightLike struct {
+	conn    *websocket.Conn
+	ctx     context.Context
+	workers atomic.Bool
+
+	mu      sync.Mutex
+	id      int
+	waiting map[int]chan json.RawMessage
+}
+
+func (p *playwrightLike) call(session, method string, params, out any) error {
+	p.mu.Lock()
+	p.id++
+	id := p.id
+	ch := make(chan json.RawMessage, 1)
+	p.waiting[id] = ch
+	p.mu.Unlock()
+	msg := map[string]any{"id": id, "method": method}
+	if params != nil {
+		msg["params"] = params
+	}
+	if session != "" {
+		msg["sessionId"] = session
+	}
+	b, _ := json.Marshal(msg)
+	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+	defer cancel()
+	if err := p.conn.Write(ctx, websocket.MessageText, b); err != nil {
+		return err
+	}
+	select {
+	case r := <-ch:
+		var resp struct {
+			Result json.RawMessage
+			Error  *struct{ Message string }
+		}
+		_ = json.Unmarshal(r, &resp)
+		if resp.Error != nil {
+			return fmt.Errorf("%s", resp.Error.Message)
+		}
+		if out != nil {
+			return json.Unmarshal(resp.Result, out)
+		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%s: %w", method, ctx.Err())
+	}
+}
+
+func (p *playwrightLike) read() {
+	for {
+		_, data, err := p.conn.Read(p.ctx)
+		if err != nil {
+			return
+		}
+		var m struct {
+			ID     int
+			Method string
+			Params struct {
+				SessionID  string
+				TargetInfo struct{ Type string }
+			}
+		}
+		if json.Unmarshal(data, &m) != nil {
+			continue
+		}
+		if m.ID != 0 {
+			p.mu.Lock()
+			ch := p.waiting[m.ID]
+			delete(p.waiting, m.ID)
+			p.mu.Unlock()
+			if ch != nil {
+				ch <- data
+			}
+			continue
+		}
+		if m.Method == "Target.attachedToTarget" && m.Params.TargetInfo.Type == "worker" && p.workers.Load() {
+			go func() { _ = p.call(m.Params.SessionID, "Runtime.enable", nil, nil) }()
+		}
 	}
 }
