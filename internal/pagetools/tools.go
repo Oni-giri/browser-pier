@@ -19,9 +19,9 @@ package pagetools
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -274,7 +274,8 @@ type call struct {
 	title string
 	// notes are BrowserPier's own lines for the result, which go after
 	// the fence, not in it: the Cloudflare note, whose only part from the
-	// page is a clamped point.
+	// page is a clamped point, and how many connections the ad and
+	// tracker list blocked, which comes from the forwarder, not the page.
 	notes []string
 	// tabsTool: the call is the tabs tool's, whose every result gives
 	// the many-tabs line when it's due.
@@ -624,8 +625,8 @@ func runWith[T any](ctx context.Context, t *Tools, s sessions.Session, who Calle
 }
 
 // thousands writes n with comma separators.
-func thousands(n int) string {
-	s := fmt.Sprint(n)
+func thousands[T ~int | ~int64](n T) string {
+	s := strconv.FormatInt(int64(n), 10)
 	for i := len(s) - 3; i > 0; i -= 3 {
 		s = s[:i] + "," + s[i:]
 	}

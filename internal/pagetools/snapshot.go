@@ -56,6 +56,7 @@ func (t *Tools) Snapshot(ctx context.Context, s sessions.Session, who Caller, in
 			c.noteTitle(p.title)
 			c.note("Read the page")
 			c.noteChallenge(p.cf)
+			c.noteBlocked(ctx)
 			if r.kind == diffDone {
 				return c.pageResult("page changes", p.url, p.title, "outline-diff", r.body, r.trailer, false), nil
 			}
@@ -96,8 +97,28 @@ func (t *Tools) Snapshot(ctx context.Context, s sessions.Session, who Caller, in
 		c.noteTitle(p.title)
 		c.note("Read the page")
 		c.noteChallenge(p.cf)
+		c.noteBlocked(ctx)
 		return c.pageResult("page snapshot", p.url, p.title, "outline", body, marker, true), nil
 	})
+}
+
+// noteBlocked adds to the call's notes how many connections the session's
+// browser has refused for the ad and tracker list since it started, as
+// its forwarder counts them (on the control socket, never over CDP).
+// Connections, not requests: one connection carries many requests. There
+// is no line when the session doesn't block, nothing was refused, or the
+// count can't be read; the snapshot answers all the same.
+func (c *call) noteBlocked(ctx context.Context) {
+	if !c.sess.BlockAds {
+		return
+	}
+	switch n, ok := c.t.m.Blocked(ctx, c.sess.Profile); {
+	case !ok || n <= 0:
+	case n == 1:
+		c.notes = append(c.notes, "1 connection blocked")
+	default:
+		c.notes = append(c.notes, thousands(n)+" connections blocked")
+	}
 }
 
 // header is the URL and title lines, which navigate and tabs answer

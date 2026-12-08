@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,6 +151,34 @@ type fakeBrowser struct {
 	// renderer does; mainRuns counts code that ran in a page's own world.
 	reuseIDs bool
 	mainRuns int
+	// blocked is what the forwarder's /proxy/stats says it refused for
+	// the ad and tracker list; nil: it answers 404. statsReads counts
+	// the reads.
+	blocked    *int64
+	statsReads int
+}
+
+// serveControl answers the control socket's paths other than CDP's:
+// the forwarder's stats, and the lift that ends a person's control, which
+// the orchestrator waits for (sessionstest answers it only for a mux with
+// no catch-all, which this is).
+func (fb *fakeBrowser) serveControl(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/input/release":
+		sessionstest.AnswerLift(w, r)
+		return
+	case r.Method != http.MethodGet || r.URL.Path != "/proxy/stats":
+		http.NotFound(w, r)
+		return
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	fb.statsReads++
+	if fb.blocked == nil {
+		http.NotFound(w, r)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]int64{"bytes_sent": 0, "blocked": *fb.blocked, "block_list": 3})
 }
 
 func newFakeBrowser(t *testing.T) *fakeBrowser {
@@ -689,7 +718,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(func() { _ = d.Close() })
 	fb := newFakeBrowser(t)
 	rt := sessionstest.New(dir)
-	rt.Control = fb.Handler(nil)
+	rt.Control = fb.Handler(http.HandlerFunc(fb.serveControl))
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	m, err := sessions.NewManager(d, rt, sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
 	if err != nil {
