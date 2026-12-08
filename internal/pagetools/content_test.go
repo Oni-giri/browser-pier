@@ -820,3 +820,28 @@ func TestFramesShareTheNodeBudget(t *testing.T) {
 		t.Errorf("truncated %v:\n%s", cb.truncated, md)
 	}
 }
+
+// TestFrameUnderSkippedElement: an iframe under an element whose content
+// is never page text (an svg's foreignObject) isn't read, and its
+// document spends none of the node budget.
+func TestFrameUnderSkippedElement(t *testing.T) {
+	doc := el("#document", "", "", box(0, 0, 400, 300), el("p", "", "", box(0, 0, 400, 20), txt("SVG-FRAME-TEXT", box(0, 0, 200, 20))))
+	page := el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
+		el("p", "", "", box(0, 0, 600, 20), txt("Before.", box(0, 0, 100, 20))),
+		el("svg", "", "", box(0, 50, 400, 300),
+			el("foreignObject", "", "", box(0, 50, 400, 300),
+				el("iframe", "", "", box(0, 50, 400, 300)).with(func(n *fnode) { n.docURL, n.frameDoc = "https://news.example/svg", doc }))))
+	d, _ := readFake(t, page)
+	cb := &contentBudget{text: 1 << 20, boiler: 1 << 20, nodes: 1000, seen: map[int]bool{0: true}}
+	root, _, err := docTree(context.Background(), d, [4]float64{}, cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _, err := pagetext.Markdown(context.Background(), root, nil, maxRendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(md, "SVG-FRAME-TEXT") || !strings.Contains(md, "Before.") || cb.nodes != 1000 {
+		t.Errorf("%d nodes left:\n%s", cb.nodes, md)
+	}
+}
