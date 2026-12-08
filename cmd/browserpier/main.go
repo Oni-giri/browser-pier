@@ -212,6 +212,7 @@ func run(log *slog.Logger) error {
 	}
 	go notifier.Run(ctx)
 	mgr.OnFailed(func(s sessions.Session, how sessions.EndReason) { notifier.BrowserFailed(s.Profile, string(how)) })
+	mgr.SetWatchDoorbell(notifier) // watch.fired, for watches set with webhook
 	if err := mgr.Reconcile(ctx); err != nil {
 		return fmt.Errorf("checking browsers left running: %w", err)
 	}
