@@ -148,7 +148,7 @@ func TestVideoStreamerRegionQueryValidationAndClamping(t *testing.T) {
 			return exec.Command("sh", "-c", `printf 'ftyp' >&3`)
 		},
 	}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	for _, bad := range []string{
@@ -218,7 +218,7 @@ func TestVideoStreamerOneReaderAndHandoverCap(t *testing.T) {
 			return exec.Command("sh", "-c", `printf 'ftyp' >&3; exec sleep 30`)
 		},
 	}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	// 1st normal reader succeeds with video/mp4.
@@ -309,7 +309,7 @@ func TestVideoStreamerKillsProcessGroupOnDisconnect(t *testing.T) {
 			return exec.Command("sh", "-c", `trap '' TERM; printf 'ftyp' >&3; sleep 30 & while :; do sleep 1; done`)
 		},
 	}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -346,7 +346,7 @@ func TestVideoStreamerLeaderExitChildHoldingFD3(t *testing.T) {
 				"_", pidFile)
 		},
 	}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), vs, nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -91,8 +91,12 @@ const (
 // older one answers 404, so those watches would never fire; 20 turns off,
 // by managed policy, Chromium's network time query at start and its captive
 // portal check on a certificate error: a browser from an older image would
-// keep asking Google for both on its own.
-const Spec = "20"
+// keep asking Google for both on its own; 21 runs Chromium in a user and
+// network namespace of its own with no route out, so a compromised
+// browser process can't reach the container's network, and widens the
+// sandbox check to that nested shape: a browser from an older image would
+// keep Chromium on the container's network.
+const Spec = "21"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker

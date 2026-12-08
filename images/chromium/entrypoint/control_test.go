@@ -49,7 +49,7 @@ func fakeCDP(t *testing.T) *httptest.Server {
 
 func TestControlRelaysCDP(t *testing.T) {
 	cdp := fakeCDP(t)
-	ctl := httptest.NewServer(newControlHandler(cdp.Listener.Addr().String(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler(cdp.Listener.Addr().String(), http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	req, _ := http.NewRequest(http.MethodGet, ctl.URL+"/cdp/json/version", nil)
@@ -67,7 +67,7 @@ func TestControlRelaysCDP(t *testing.T) {
 
 func TestControlRelaysWebSocketUpgrade(t *testing.T) {
 	cdp := fakeCDP(t)
-	ctl := httptest.NewServer(newControlHandler(cdp.Listener.Addr().String(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler(cdp.Listener.Addr().String(), http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	conn, err := net.Dial("tcp", ctl.Listener.Addr().String())
@@ -97,7 +97,7 @@ func TestStreamOneReaderAtATime(t *testing.T) {
 	s := &streamer{command: func() *exec.Cmd {
 		return exec.Command("sh", "-c", `printf 'frame' >&3; exec sleep 30`)
 	}}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", s, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, s, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	resp, err := http.Get(ctl.URL + "/stream")
@@ -142,7 +142,7 @@ func TestRecordOneReaderAtATime(t *testing.T) {
 	rec := &streamer{contentType: "video/mp4", wait: 300 * time.Millisecond, command: func() *exec.Cmd {
 		return exec.Command("sh", "-c", `printf 'ftyp' >&3; exec sleep 30`)
 	}}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), rec, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), rec, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	resp, err := http.Get(ctl.URL + "/record")
@@ -205,5 +205,63 @@ func TestRecordArgsAreFixedWordsAndTheScreenSize(t *testing.T) {
 	}
 	if w, h := recordSize(1281, 721); w != 960 || h != 540 {
 		t.Errorf("recordSize(1281, 721) = %d, %d, want even 960, 540", w, h)
+	}
+}
+
+// GET /network says whether Chromium has its own network namespace, and
+// if not why, for the orchestrator's log.
+func TestControlNetwork(t *testing.T) {
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{},
+		netnsStatus{Warning: "no veth"}, nil, "off"))
+	defer ctl.Close()
+	resp, err := http.Get(ctl.URL + "/network")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != `{"own_namespace":false,"warning":"no veth"}` {
+		t.Errorf("GET /network = %d %s", resp.StatusCode, body)
+	}
+}
+
+// The relay works through the entrypoint's own CDP client, which keeps no
+// connection between requests, WebSocket upgrades included.
+func TestControlRelaysThroughTheCDPClient(t *testing.T) {
+	cdp := fakeCDP(t)
+	ctl := httptest.NewServer(newControlHandler(cdp.Listener.Addr().String(), newCDPClient(nil), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
+	defer ctl.Close()
+	resp, err := http.Get(ctl.URL + "/cdp/json/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != `{"Browser":"fake"}` {
+		t.Errorf("body = %q", body)
+	}
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ctl.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = io.WriteString(conn, "GET /cdp/devtools/browser/x HTTP/1.1\r\nHost: control\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	r := bufio.NewReader(conn)
+	if status, _ := r.ReadString('\n'); !strings.Contains(status, "101") {
+		t.Fatalf("upgrade status %q", status)
+	}
+	for line, _ := r.ReadString('\n'); line != "\r\n" && line != ""; line, _ = r.ReadString('\n') {
+	}
+	_, _ = io.WriteString(conn, "ping\n")
+	if line, _ := r.ReadString('\n'); line != "echo ping\n" {
+		t.Errorf("read %q over the upgraded connection", line)
+	}
+}
+
+// newCDPClient keeps no idle connection to Chromium once a request is done.
+func TestCDPClientKeepsNoConnection(t *testing.T) {
+	tr, ok := newCDPClient(nil).Transport.(*http.Transport)
+	if !ok || !tr.DisableKeepAlives {
+		t.Fatalf("transport = %#v, want keep-alives off", newCDPClient(nil).Transport)
 	}
 }

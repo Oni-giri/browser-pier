@@ -152,7 +152,7 @@ func TestLevelerCancelledEndsAtOnce(t *testing.T) {
 
 func TestControlHandlerServesAudioLevel(t *testing.T) {
 	l := &leveler{command: fakeLevels("-10")}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), l, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), l, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 	resp, err := http.Get(ctl.URL + "/audio/level?ms=200")
 	if err != nil {

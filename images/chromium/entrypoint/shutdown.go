@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -23,14 +24,28 @@ const (
 	trimTabsTimeout = 3 * time.Second
 )
 
-// dialBrowserCDP opens a browser-level CDP WebSocket at cdp without
-// attaching to any page target.
-func dialBrowserCDP(ctx context.Context, cdp string) (*websocket.Conn, error) {
+// newCDPClient is what talks to Chromium's CDP port: dial, if not nil,
+// opens each connection (with Chromium in its own network namespace,
+// netnsLink.dial). No connection is kept for the next request, so none
+// stays open to Chromium once a request is done: in Visual mode no CDP
+// client stays attached.
+func newCDPClient(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DisableKeepAlives = true
+	if dial != nil {
+		tr.DialContext = dial
+	}
+	return &http.Client{Transport: tr}
+}
+
+// dialBrowserCDP opens a browser-level CDP WebSocket at cdp, through
+// client, without attaching to any page target.
+func dialBrowserCDP(ctx context.Context, client *http.Client, cdp string) (*websocket.Conn, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+cdp+"/json/version", nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +62,7 @@ func dialBrowserCDP(ctx context.Context, cdp string) (*websocket.Conn, error) {
 	if version.WebSocketDebuggerURL == "" {
 		return nil, errors.New("CDP version: missing webSocketDebuggerUrl")
 	}
-	conn, _, err := websocket.Dial(ctx, version.WebSocketDebuggerURL, nil) //nolint:bodyclose // the connection owns the body
+	conn, _, err := websocket.Dial(ctx, version.WebSocketDebuggerURL, &websocket.DialOptions{HTTPClient: client}) //nolint:bodyclose // the connection owns the body
 	if err != nil {
 		return nil, err
 	}
@@ -57,12 +72,12 @@ func dialBrowserCDP(ctx context.Context, cdp string) (*websocket.Conn, error) {
 // listPageTargets returns the open page target IDs from CDP's /json/list,
 // which Chromium sorts by last activity time descending (most recently
 // active first).
-func listPageTargets(ctx context.Context, cdp string) ([]string, error) {
+func listPageTargets(ctx context.Context, client *http.Client, cdp string) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+cdp+"/json/list", nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -90,15 +105,15 @@ func listPageTargets(ctx context.Context, cdp string) ([]string, error) {
 // ones over the browser-level CDP WebSocket and waits until /json/list
 // reflects at most keep pages (or ctx ends), so Chromium records the
 // closures before Browser.close saves the session.
-func trimTabs(ctx context.Context, cdp string, keep int) error {
+func trimTabs(ctx context.Context, client *http.Client, cdp string, keep int) error {
 	if keep <= 0 {
 		return nil
 	}
-	pages, err := listPageTargets(ctx, cdp)
+	pages, err := listPageTargets(ctx, client, cdp)
 	if err != nil || len(pages) <= keep {
 		return err
 	}
-	conn, err := dialBrowserCDP(ctx, cdp)
+	conn, err := dialBrowserCDP(ctx, client, cdp)
 	if err != nil {
 		return err
 	}
@@ -132,7 +147,7 @@ func trimTabs(ctx context.Context, cdp string, keep int) error {
 	// Wait briefly for Chromium's tab strip to drop the closed pages before
 	// Browser.close snapshots the session.
 	for {
-		remaining, err := listPageTargets(ctx, cdp)
+		remaining, err := listPageTargets(ctx, client, cdp)
 		if err != nil || len(remaining) <= keep {
 			return err
 		}
@@ -164,8 +179,8 @@ func waitCDPReply(ctx context.Context, conn *websocket.Conn, id int) error {
 // network service flushes the cookie store, this shuts the profile down
 // properly, so a cookie set a moment ago reaches disk. It returns once
 // Chromium has the request; the caller waits for the process to exit.
-func closeBrowser(ctx context.Context, cdp string) error {
-	conn, err := dialBrowserCDP(ctx, cdp)
+func closeBrowser(ctx context.Context, client *http.Client, cdp string) error {
+	conn, err := dialBrowserCDP(ctx, client, cdp)
 	if err != nil {
 		return err
 	}
