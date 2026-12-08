@@ -943,6 +943,7 @@ func (m *Manager) awaitReady(l *live, cid string) {
 	for {
 		if healthy(m.ctx, sock) {
 			m.recordLocation(sock, m.snapshot(l).Profile)
+			m.logNetwork(sock, m.snapshot(l).Profile)
 			select {
 			case <-l.done:
 				return
@@ -1300,6 +1301,29 @@ func (m *Manager) recordLocation(sock, profile string) {
 	loc := profiles.Location{Country: g.Country, TimeZone: g.TimeZone, IP: g.IP, CheckedAt: m.now()}
 	if err := m.profiles.SetLocation(ctx, profile, loc); err != nil {
 		m.log.Warn("saving the browser's location", "profile", profile, "err", err)
+	}
+}
+
+// logNetwork logs why the browser's Chromium has no network namespace of
+// its own, if it hasn't (see the entrypoint's startChromium). An image
+// from before answers 404, and says nothing.
+func (m *Manager) logNetwork(sock, profile string) {
+	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://control/network", nil)
+	resp, err := controlClient(sock).Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var n struct {
+		Warning string `json:"warning"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&n) != nil {
+		return
+	}
+	if n.Warning != "" {
+		m.log.Warn("browser network", "profile", profile, "warning", n.Warning)
 	}
 }
 
