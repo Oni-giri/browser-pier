@@ -3,6 +3,7 @@ package blocklist
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -286,5 +287,108 @@ func TestAllowlistNeverCompiledFromLists(t *testing.T) {
 		if !set.Matches(tracker) {
 			t.Errorf("tracker %q was unexpectedly dropped from the blocklist set", tracker)
 		}
+	}
+}
+
+// TestExceptionsCompile: an @@||name^ exception removes its name from the
+// set whether it comes before or after the rule, in the same list or
+// another one.
+func TestExceptionsCompile(t *testing.T) {
+	a := newListServer(t, `@@||before.example.com^
+||before.example.com^
+||after.example.com^
+@@||after.example.com^
+||other-list.example.com^
+@@||earlier-list.example.org^
+0.0.0.0 kept.example.com
+`)
+	b := newListServer(t, "@@||other-list.example.com^\n||earlier-list.example.org^\n||kept.example.org^\n")
+	l, _, lg := newLists(t, t.TempDir(), a.URL, b.URL)
+	l.Refresh(context.Background(), false)
+	if got := strings.Join(l.Set().Names(), " "); got != "kept.example.com kept.example.org" {
+		t.Errorf("set %q", got)
+	}
+	if st := l.Stats(); st.Names != 6 || st.Exceptions != 4 || st.Lines != 10 {
+		t.Errorf("stats %+v", st)
+	}
+	if !strings.Contains(lg.String(), "exceptions=4") {
+		t.Errorf("the compile log doesn't count exceptions: %s", lg)
+	}
+}
+
+// TestExceptionCoversSubdomains: an exception removes its name and the
+// listed names under it, nothing beside or above it. It can't open a
+// hole under a listed parent: the set is flat, so the parent still
+// blocks the excepted name.
+func TestExceptionCoversSubdomains(t *testing.T) {
+	srv := newListServer(t, `||ads.example.com^
+||sub.ads.example.com^
+||deep.sub.ads.example.com^
+||notads.example.com^
+||x.example.com^
+@@||ads.example.com^
+`)
+	l, _, _ := newLists(t, t.TempDir(), srv.URL)
+	l.Refresh(context.Background(), false)
+	set := l.Set()
+	if got := strings.Join(set.Names(), " "); got != "notads.example.com x.example.com" {
+		t.Errorf("set %q", got)
+	}
+	if set.Matches("ads.example.com") || set.Matches("sub.ads.example.com") || !set.Matches("notads.example.com") {
+		t.Errorf("set %q", set.Names())
+	}
+
+	parent := newListServer(t, "||example.com^\n@@||good.example.com^\n")
+	l, _, _ = newLists(t, t.TempDir(), parent.URL)
+	l.Refresh(context.Background(), false)
+	set = l.Set()
+	if got := strings.Join(set.Names(), " "); got != "example.com" {
+		t.Errorf("an exception under a listed parent: set %q", got)
+	}
+	if !set.Matches("good.example.com") {
+		t.Error("an exception opened a hole under a listed parent, which a flat set can't hold")
+	}
+}
+
+// TestExceptionOnlyList: a list of exceptions alone is a list, kept and
+// applied to the others; an error page still isn't.
+func TestExceptionOnlyList(t *testing.T) {
+	block := newListServer(t, "||good.example.com^\n||ads.example.com^\n")
+	allow := newListServer(t, "! our own exceptions\n@@||good.example.com^\n")
+	l, clk, lg := newLists(t, t.TempDir(), block.URL, allow.URL)
+	ctx := context.Background()
+	l.Refresh(ctx, false)
+	if got := strings.Join(l.Set().Names(), " "); got != "ads.example.com" {
+		t.Fatalf("set %q; log %s", got, lg)
+	}
+	allow.set(func(s *listServer) { s.body, s.etag = "<html>an error page</html>\n", `"v2"` })
+	clk.t = clk.t.Add(RefreshEvery)
+	l.Refresh(ctx, false)
+	if l.Set().Matches("good.example.com") {
+		t.Error("an error page replaced the list of exceptions")
+	}
+	if !strings.Contains(lg.String(), "keeping the last one") {
+		t.Errorf("no warning logged: %s", lg)
+	}
+}
+
+// TestExceptionCap: the compiler keeps at most domainset.MaxNames
+// exceptions and counts the rest.
+func TestExceptionCap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("a million exceptions")
+	}
+	c := newCompiler()
+	for i := range domainset.MaxNames + 3 {
+		c.addException(fmt.Sprintf("good%d.example.com", i))
+	}
+	c.addException("good0.example.com") // a duplicate isn't counted
+	if len(c.except) != domainset.MaxNames || c.exceptOver != 3 {
+		t.Errorf("kept %d exceptions, dropped %d", len(c.except), c.exceptOver)
+	}
+	c.add("good1.example.com")
+	c.add(fmt.Sprintf("good%d.example.com", domainset.MaxNames+1)) // its exception was dropped
+	if got := c.set().Names(); len(got) != 1 || got[0] != fmt.Sprintf("good%d.example.com", domainset.MaxNames+1) {
+		t.Errorf("set %q", got)
 	}
 }
