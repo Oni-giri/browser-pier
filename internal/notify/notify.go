@@ -1,6 +1,6 @@
 // Package notify tells one admin-set webhook when a person is needed: a
 // handoff asked for, expired or cancelled by wrong PINs, and optionally a
-// browser that failed. Each event is a small signed JSON POST, built only
+// browser that failed, or an agent's watch that fired (a doorbell). Each event is a small signed JSON POST, built only
 // from BrowserPier's own words and typed fields, sent from a bounded
 // in-memory queue so a slow or dead webhook never holds anyone up.
 package notify
@@ -31,11 +31,12 @@ const (
 	HandoffExpired   Kind = "handoff.expired"
 	HandoffCancelled Kind = "handoff.cancelled"
 	BrowserFailed    Kind = "browser.failed"
+	WatchFired       Kind = "watch.fired"
 	Test             Kind = "test"
 )
 
 // Toggles are the events the admin can turn on or off, in the order shown.
-var Toggles = []Kind{HandoffRequested, HandoffExpired, HandoffCancelled, BrowserFailed}
+var Toggles = []Kind{HandoffRequested, HandoffExpired, HandoffCancelled, BrowserFailed, WatchFired}
 
 // Toggle reports whether the admin can turn the event on or off.
 func (k Kind) Toggle() bool { return slices.Contains(Toggles, k) }
@@ -47,6 +48,7 @@ func (k Kind) Label() string {
 		HandoffExpired:   "A handoff wasn’t handed back in 15 minutes",
 		HandoffCancelled: "Five wrong PINs cancelled a handoff",
 		BrowserFailed:    "A browser crashed or failed to start",
+		WatchFired:       "An agent’s watch fired (only watches set with webhook)",
 	}[k]
 }
 
@@ -58,7 +60,8 @@ const (
 	QueueSize = 64
 	// FloodLimit handoff.requested events per profile in FloodWindow at
 	// most: an agent talked into opening and withdrawing handoffs in a
-	// loop must not fill a channel.
+	// loop must not fill a channel. watch.fired has the same limit, of
+	// its own.
 	FloodLimit  = 6
 	FloodWindow = 15 * time.Minute
 	// Timeout is per POST, connecting included.
@@ -120,7 +123,7 @@ type Notifier struct {
 	// gen changes whenever the webhook's URL or secret does, so a retry
 	// never goes to a webhook replaced or removed meanwhile.
 	gen   uint64
-	flood map[string][]time.Time // handoff.requested queued, per profile
+	flood map[Kind]map[string][]time.Time // handoff.requested and watch.fired queued, per profile
 }
 
 // New reads the webhook's settings.
@@ -138,7 +141,7 @@ func New(ctx context.Context, db *sql.DB, log *slog.Logger, o Options) (*Notifie
 	}
 	n := &Notifier{db: db, log: log, o: o, lookup: o.Lookup, queue: make(chan delivery, QueueSize),
 		now: time.Now, newID: newID, timeout: Timeout, retries: retries, slots: make(chan struct{}, Workers), minShare: minDialShare,
-		cfg: cfg, flood: map[string][]time.Time{}}
+		cfg: cfg, flood: map[Kind]map[string][]time.Time{HandoffRequested: {}, WatchFired: {}}}
 	if n.lookup == nil {
 		n.lookup = systemLookup
 	}
@@ -242,9 +245,19 @@ func (n *Notifier) enqueue(kind Kind, profile string, p payload, live func() boo
 		return false
 	}
 	p.ID, p.Event, p.Time = n.newID(), kind, n.now().UTC().Format(time.RFC3339)
-	if kind == HandoffRequested && !n.takeFloodSlot(profile) {
+	if kind == WatchFired && len(n.queue) >= QueueSize/2 {
+		// A doorbell never crowds out the events that need a person.
 		n.mu.Unlock()
-		n.log.Warn("webhook event dropped: too many handoffs asked for this profile", "event", kind, "id", p.ID, "profile", profile,
+		n.log.Warn("webhook event dropped: the queue is half full", "event", kind, "id", p.ID, "profile", profile)
+		return false
+	}
+	if n.flood[kind] != nil && !n.takeFloodSlot(kind, profile) {
+		n.mu.Unlock()
+		msg := "webhook event dropped: too many handoffs asked for this profile"
+		if kind == WatchFired {
+			msg = "webhook event dropped: too many watch events for this profile"
+		}
+		n.log.Warn(msg, "event", kind, "id", p.ID, "profile", profile,
 			"limit", FloodLimit, "window", FloodWindow.String())
 		return false
 	}
@@ -253,9 +266,9 @@ func (n *Notifier) enqueue(kind Kind, profile string, p payload, live func() boo
 	select {
 	case n.queue <- delivery{kind: kind, id: p.ID, profile: profile, body: body, gen: gen, live: live}:
 	default:
-		if kind == HandoffRequested {
+		if n.flood[kind] != nil {
 			n.mu.Lock()
-			n.giveFloodSlot(profile)
+			n.giveFloodSlot(kind, profile)
 			n.mu.Unlock()
 		}
 		n.log.Warn("webhook event dropped: the queue is full", "event", kind, "id", p.ID, "profile", profile)
@@ -267,28 +280,29 @@ func (n *Notifier) enqueue(kind Kind, profile string, p payload, live func() boo
 	return true
 }
 
-// takeFloodSlot counts a handoff.requested for the profile, if it is
-// under the limit. Call it with n.mu held.
-func (n *Notifier) takeFloodSlot(profile string) bool {
+// takeFloodSlot counts an event of a limited kind for the profile, if it
+// is under the limit. Call it with n.mu held.
+func (n *Notifier) takeFloodSlot(kind Kind, profile string) bool {
 	now := n.now()
-	recent := n.flood[profile][:0]
-	for _, t := range n.flood[profile] {
+	flood := n.flood[kind]
+	recent := flood[profile][:0]
+	for _, t := range flood[profile] {
 		if now.Sub(t) < FloodWindow {
 			recent = append(recent, t)
 		}
 	}
 	if len(recent) >= FloodLimit {
-		n.flood[profile] = recent
+		flood[profile] = recent
 		return false
 	}
-	n.flood[profile] = append(recent, now)
+	flood[profile] = append(recent, now)
 	return true
 }
 
 // giveFloodSlot undoes the last takeFloodSlot. Call it with n.mu held.
-func (n *Notifier) giveFloodSlot(profile string) {
-	if l := n.flood[profile]; len(l) > 0 {
-		n.flood[profile] = l[:len(l)-1]
+func (n *Notifier) giveFloodSlot(kind Kind, profile string) {
+	if l := n.flood[kind][profile]; len(l) > 0 {
+		n.flood[kind][profile] = l[:len(l)-1]
 	}
 }
 

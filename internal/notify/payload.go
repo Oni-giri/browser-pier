@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -38,6 +39,11 @@ type payload struct {
 	Cause     string `json:"cause,omitempty"`
 
 	Category string `json:"category,omitempty"`
+
+	// WatchID and Cursor say which watch fired, and the event's cursor:
+	// never its condition or anything it saw.
+	WatchID string `json:"watch_id,omitempty"`
+	Cursor  uint64 `json:"cursor,omitempty"`
 
 	// Text and Content are the same sentence, which Slack's and
 	// Discord's incoming webhooks show as they are.
@@ -181,6 +187,36 @@ func (n *Notifier) BrowserFailed(profile, category string) bool {
 	p.Text = sentence(p.Profile, what, p.URL)
 	p.Content = p.Text
 	return n.enqueue(BrowserFailed, profile, p, nil)
+}
+
+// watchIDRE is a watch's id (sessions): only such an id goes into the
+// sentence.
+var watchIDRE = regexp.MustCompile(`^w_[a-z0-9]{1,64}$`)
+
+// WatchFiredOn reports whether the admin turned watch.fired on, whether
+// or not a webhook is set: an agent that asks is told only this.
+func (n *Notifier) WatchFiredOn() bool {
+	if n == nil {
+		return false
+	}
+	cfg, _ := n.current()
+	return cfg.On[WatchFired]
+}
+
+// WatchFired queues watch.fired, a doorbell: an agent's watch set with
+// webhook fired, and its agent has events to read. It says which profile,
+// watch and cursor in fixed words, never the watch's condition, a page's
+// text or address, or the event. At most FloodLimit a profile in
+// FloodWindow, and dropped once the queue is half full, so it never
+// crowds out handoff.* or browser.failed.
+func (n *Notifier) WatchFired(profile, watchID string, cursor uint64) bool {
+	if n == nil || !watchIDRE.MatchString(watchID) {
+		return false
+	}
+	p := payload{Profile: safeProfile(profile), WatchID: watchID, Cursor: cursor}
+	p.Text = sentence(p.Profile, "an agent's watch fired (watch "+watchID+", event "+strconv.FormatUint(cursor, 10)+")", "")
+	p.Content = p.Text
+	return n.enqueue(WatchFired, profile, p, nil)
 }
 
 func testPayload() payload {

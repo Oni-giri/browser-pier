@@ -247,3 +247,28 @@ func TestABadNotificationsFormKeepsTheWebhook(t *testing.T) {
 		t.Error("the secret didn't survive")
 	}
 }
+
+func TestTheWatchDoorbellIsAnEventToTurnOn(t *testing.T) {
+	f := newFixture(t)
+	h := newHook(t, http.StatusOK)
+	page := f.get("/settings")
+	want(t, page, http.StatusOK, `value="watch.fired"`, "An agent’s watch fired")
+	if strings.Contains(page.body, `value="watch.fired" checked`) {
+		t.Error("watch.fired is checked before the admin chose")
+	}
+	r := f.post("/settings/notify", url.Values{"url": {h.URL + "/x"}, "event": {"handoff.requested", "watch.fired"}})
+	if r.code != http.StatusOK && r.code != http.StatusSeeOther {
+		t.Fatalf("saving: %d", r.code)
+	}
+	if v := f.notify.View(); !v.On[notify.WatchFired] || !f.notify.WatchFiredOn() {
+		t.Fatalf("watch.fired not saved on: %v", v.On)
+	}
+	want(t, f.get("/settings"), http.StatusOK, `value="watch.fired" checked`)
+	r = f.post("/settings/notify", url.Values{"url": {h.URL + "/…"}, "event": {"handoff.requested"}})
+	if r.code != http.StatusSeeOther {
+		t.Fatalf("saving again: %d", r.code)
+	}
+	if f.notify.WatchFiredOn() {
+		t.Fatal("watch.fired still on once unchecked")
+	}
+}
