@@ -165,8 +165,14 @@ func NewVaultwarden(cfg Config, deviceID string, o Options) (*Vaultwarden, error
 	}, nil
 }
 
-// Close drops idle connections.
-func (v *Vaultwarden) Close() { v.client.CloseIdleConnections() }
+// Close forgets the token and the unlocked keys and drops idle
+// connections. A call after it signs in and unlocks again.
+func (v *Vaultwarden) Close() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.token, v.keys, v.orgs = "", nil, nil
+	v.client.CloseIdleConnections()
+}
 
 // endpoint is the vault's URL with path (and its query, if any) appended.
 func (v *Vaultwarden) endpoint(path string) string {
@@ -339,6 +345,7 @@ type (
 	cipherJSON struct {
 		ID             string     `json:"id"`
 		OrganizationID *string    `json:"organizationId"`
+		CollectionIDs  []string   `json:"collectionIds"`
 		Type           int        `json:"type"`
 		Name           *string    `json:"name"`
 		Key            *string    `json:"key"`
@@ -400,10 +407,11 @@ func (v *Vaultwarden) sync(ctx context.Context) (syncAnswer, http.Header, error)
 
 // usable checks a cipher is one BrowserPier may use and returns the key
 // its fields open with. Only items shared through a confirmed
-// organization count: never the account's own vault.
+// organization's collection count: never the account's own vault, nor an
+// organization's item in no collection the account sees.
 func (v *Vaultwarden) usable(c cipherJSON) (symKey, error) {
 	switch {
-	case c.OrganizationID == nil || *c.OrganizationID == "":
+	case c.OrganizationID == nil || *c.OrganizationID == "" || len(c.CollectionIDs) == 0:
 		return symKey{}, &unavailable{"it isn't in an organization's collection"}
 	case c.DeletedDate != nil:
 		return symKey{}, &unavailable{"it is in the trash"}
@@ -473,11 +481,11 @@ func (v *Vaultwarden) Test(ctx context.Context) (TestResult, error) {
 			writable++
 		}
 	}
-	for _, c := range a.Ciphers {
-		if _, err := v.usable(c); err == nil {
-			r.Items++
-		}
+	items, err := v.summaries(a)
+	if err != nil {
+		return TestResult{}, err
 	}
+	r.Items = len(items)
 	if writable > 0 {
 		r.Warnings = append(r.Warnings, fmt.Sprintf("BrowserPier's account can change items in %d %s. Give it Can view or Can view, except passwords.",
 			writable, plural(writable, "collection", "collections")))
@@ -509,6 +517,14 @@ func (v *Vaultwarden) ListItems(ctx context.Context) ([]ItemSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	return v.summaries(a)
+}
+
+// summaries are the usable logins of a sync, for ListItems and Test
+// alike: an item BrowserPier may not use is skipped, but one it may use
+// and can't open (a key or a value that doesn't decrypt) fails the whole
+// call rather than vanish from the count. v.mu must be held.
+func (v *Vaultwarden) summaries(a syncAnswer) ([]ItemSummary, error) {
 	var out []ItemSummary
 	for _, c := range a.Ciphers {
 		k, err := v.usable(c)

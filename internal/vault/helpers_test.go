@@ -130,6 +130,8 @@ type item struct {
 	username, password, totp  string
 	uris                      []URI
 	ownKey, deleted, reprompt bool
+	unassigned                bool // in no collection the account sees
+	corrupt                   bool // its name doesn't decrypt
 }
 
 // fakeVault is a Vaultwarden-like server for one account.
@@ -180,6 +182,9 @@ func (f *fakeVault) orgKey(id string) symKey {
 func (f *fakeVault) cipherJSON(it item) map[string]any {
 	k := f.orgKey(it.org)
 	c := map[string]any{"id": it.id, "type": it.typ, "reprompt": 0, "collectionIds": []string{"c1"}, "object": "cipherDetails"}
+	if it.unassigned {
+		c["collectionIds"] = []string{}
+	}
 	if it.org != "" {
 		c["organizationId"] = it.org
 	} else {
@@ -203,6 +208,9 @@ func (f *fakeVault) cipherJSON(it item) map[string]any {
 		return encSym(f.t, []byte(s), k)
 	}
 	c["name"] = enc(it.name)
+	if it.corrupt {
+		c["name"] = encSym(f.t, []byte(it.name), randomKey(f.t)) // another key: its MAC fails
+	}
 	if it.typ == cipherLogin {
 		var uris []map[string]any
 		for _, u := range it.uris {

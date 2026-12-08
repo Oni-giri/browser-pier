@@ -41,7 +41,7 @@ func CheckURL(raw string) (*url.URL, error) {
 	case u.RawQuery != "" || u.Fragment != "" || u.ForceQuery:
 		return nil, errors.New("the vault URL can't have a query or a fragment")
 	}
-	u.Path = strings.TrimSuffix(u.Path, "/")
+	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
 	return u, nil
 }
@@ -110,7 +110,7 @@ func pinnedDial(lookup Lookup, dial DialFunc, plain bool) DialFunc {
 		}
 		var last error
 		for _, a := range addrs {
-			c, err := dial(ctx, network, net.JoinHostPort(a.String(), port))
+			c, err := dial(ctx, network, net.JoinHostPort(a.Unmap().String(), port))
 			if err == nil {
 				return c, nil
 			}

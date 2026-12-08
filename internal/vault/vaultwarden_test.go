@@ -29,6 +29,7 @@ func standardItems() []item {
 		{id: "aaaaaaaa-0000-4000-8000-000000000004", org: testOrg, typ: cipherLogin, name: "Old", password: "p", deleted: true}, // in the trash
 		{id: "aaaaaaaa-0000-4000-8000-000000000005", org: testOrg, typ: 2, name: "A note"},                                      // a secure note
 		{id: "aaaaaaaa-0000-4000-8000-000000000006", org: "99999999-9999-4999-8999-999999999999", typ: cipherLogin, name: "Unconfirmed", password: "p"},
+		{id: "aaaaaaaa-0000-4000-8000-000000000007", org: testOrg, typ: cipherLogin, name: "Unassigned", password: "p", unassigned: true}, // in the organization, in no collection
 	}
 }
 
@@ -105,6 +106,7 @@ func TestSummaryAndSecrets(t *testing.T) {
 		"aaaaaaaa-0000-4000-8000-000000000004": "trash",
 		"aaaaaaaa-0000-4000-8000-000000000005": "isn't a login",
 		"aaaaaaaa-0000-4000-8000-000000000006": "confirmed",
+		"aaaaaaaa-0000-4000-8000-000000000007": "collection",
 		"aaaaaaaa-0000-4000-8000-0000000000ff": "deleted",
 		"../../api/sync":                       "ID",
 	} {
@@ -220,6 +222,20 @@ func TestTestReportsCountsAndWarnings(t *testing.T) {
 	}
 }
 
+// A usable item that doesn't decrypt fails Test as it fails ListItems:
+// Test never counts fewer items than the picker would list in silence.
+func TestCorruptItemFailsTestAndListAlike(t *testing.T) {
+	f := newStandardVault(t, fastArgon, false)
+	f.items[1].corrupt = true
+	v := f.client(t)
+	ctx := context.Background()
+	_, listErr := v.ListItems(ctx)
+	_, testErr := v.Test(ctx)
+	if listErr == nil || testErr == nil || errors.Is(listErr, ErrUnavailable) || listErr.Error() != testErr.Error() {
+		t.Fatalf("list: %v; test: %v", listErr, testErr)
+	}
+}
+
 func TestSignInAndUnlockErrors(t *testing.T) {
 	f := newStandardVault(t, fastArgon, false)
 	ctx := context.Background()
@@ -282,9 +298,18 @@ func TestURLRule(t *testing.T) {
 			t.Errorf("%q: the error echoes it", raw)
 		}
 	}
-	for _, raw := range []string{"https://vault.example.com", "https://vault.example.com/bw/", "http://192.168.1.5:8080"} {
-		if _, err := CheckURL(raw); err != nil {
+	for raw, path := range map[string]string{
+		"https://vault.example.com":      "",
+		"https://vault.example.com/":     "",
+		"https://vault.example.com/bw/":  "/bw",
+		"https://vault.example.com/bw//": "/bw",
+		"  http://192.168.1.5:8080 ":     "",
+	} {
+		u, err := CheckURL(raw)
+		if err != nil {
 			t.Errorf("%q: %v", raw, err)
+		} else if u.Path != path {
+			t.Errorf("%q: path %q, want %q", raw, u.Path, path)
 		}
 	}
 	lookup := func(addrs ...string) Lookup {
@@ -328,6 +353,26 @@ func TestURLRule(t *testing.T) {
 	}
 	if _, err := resolve(ctx, nil, "8.8.8.8", true); err == nil {
 		t.Fatal("a public literal over http")
+	}
+}
+
+// An IPv4 address a lookup answers in its IPv6-mapped form is dialled as
+// the IPv4 address it is, as it was checked.
+func TestDialsAMappedAddressUnmapped(t *testing.T) {
+	var dialled []string
+	dial := pinnedDial(
+		func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("::ffff:10.9.8.7")}, nil
+		},
+		func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialled = append(dialled, addr)
+			return nil, errors.New("not dialling")
+		}, true)
+	if _, err := dial(context.Background(), "tcp", "vault.lan:8080"); err == nil {
+		t.Fatal("no error")
+	}
+	if !slices.Equal(dialled, []string{"10.9.8.7:8080"}) {
+		t.Fatalf("dialled %v", dialled)
 	}
 }
 
