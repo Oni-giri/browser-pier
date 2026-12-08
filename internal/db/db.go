@@ -182,6 +182,21 @@ var migrations = []string{
 	// The pace agents' input takes when a call doesn't say: human for the
 	// profiles that exist, as every call was before.
 	`ALTER TABLE profiles ADD COLUMN pace TEXT NOT NULL DEFAULT 'human';`,
+
+	// Logins in the admin's vault linked to a profile: the vault item's ID
+	// and the label agents will know it by, never anything of its values.
+	// One per profile for now, enforced in Go, so more needs no new
+	// schema. And whether each session's browser was started with
+	// Chromium's password manager turned off by policy, as a profile with
+	// a login is: one started before the link was made wasn't.
+	`CREATE TABLE profile_logins (
+		profile_name TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
+		item_id      TEXT NOT NULL,
+		label        TEXT NOT NULL,
+		UNIQUE (profile_name, item_id),
+		UNIQUE (profile_name, label COLLATE NOCASE)
+	);
+	ALTER TABLE sessions ADD COLUMN password_manager_disabled INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

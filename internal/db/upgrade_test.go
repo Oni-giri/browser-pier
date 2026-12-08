@@ -118,6 +118,10 @@ func TestSessionsFrom060KeepAllButTheirUnknownScreen(t *testing.T) {
 		}
 		delete(row, "screen_width")
 		delete(row, "screen_height")
+		if row["password_manager_disabled"] != int64(0) {
+			t.Errorf("%s: password_manager_disabled = %v, want 0: started without the policy", id, row["password_manager_disabled"])
+		}
+		delete(row, "password_manager_disabled")
 		if !maps.Equal(row, before[id]) {
 			t.Errorf("%s changed:\n%v\n%v", id, before[id], row)
 		}
