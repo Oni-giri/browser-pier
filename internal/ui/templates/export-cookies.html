@@ -1,0 +1,57 @@
+{{define "content"}}{{with .Data}}
+<div class="page">
+  <div class="crumbs" style="margin-bottom:20px"><a href="/profiles">Profiles</a><span class="sep">/</span><a href="/profiles/{{.Name}}">{{.Name}}</a><span class="sep">/</span><h1>Export cookies</h1></div>
+  <div class="cell" style="max-width:640px;padding:0">{{template "fields" .}}</div>
+</div>
+{{end}}{{end}}
+
+{{define "form"}}
+<dialog data-open aria-labelledby="export-cookies-title">{{template "fields" .}}</dialog>
+{{end}}
+
+{{define "fields"}}
+<form method="post" action="/profiles/{{.Name}}/export-cookies/download" data-download="Exporting. The download starts in a moment.">
+  <input type="hidden" name="back" value="{{.Back}}">
+  <div class="dlg-head">
+    <div>
+      <h2 id="export-cookies-title">Export cookies from {{.Name}}</h2>
+      <p>A Playwright <code>storageState</code> file, encrypted with your passphrase. Choose only the domains you need.</p>
+    </div>
+    {{if .Modal}}<button class="close" type="button" data-close aria-label="Close">✕</button>{{end}}
+  </div>
+  <div class="dlg-body">
+    <p class="notice">Anyone with the file and its passphrase can sign in as this profile on the domains you tick. Keep both safe.</p>
+    {{with .StorageLeftOut}}<p class="notice">localStorage was left out because {{.}}. The file holds cookies only.</p>{{end}}
+    {{if .NoSessionCookies}}<p class="notice">No session cookies came back after the browser stopped. Sites that rely on them will ask you to sign in again.</p>{{end}}
+    {{if .Domains}}
+    <fieldset class="field" style="border:0;padding:0;margin:0 0 18px">
+      <legend class="label" style="font-weight:500;margin-bottom:8px">Domains to export</legend>
+      <div class="domain-list">
+        {{range .Domains}}
+        <label class="domain-item">
+          <input type="checkbox" name="domain" value="{{.Domain}}">
+          <span>
+            <b>{{.Domain}}</b>
+            <small>
+              {{- if .Cookies}}{{.Cookies}} {{plural .Cookies "cookie" "cookies"}} ({{.HTTPOnly}} HttpOnly, {{.Secure}} Secure){{else}}0 cookies{{end -}}
+              {{- if not .LatestExpiry.IsZero}} · latest expiry {{.LatestExpiry.Format "2006-01-02"}}{{end -}}
+              {{- if .HasLocalStorage}} · localStorage ({{.StorageKeys}} {{plural .StorageKeys "key" "keys"}}){{end -}}
+            </small>
+          </span>
+        </label>
+        {{end}}
+      </div>
+      <span class="hint">All domains start unticked.</span>
+    </fieldset>
+    <label class="field"><span class="label">Passphrase</span><input class="input" name="passphrase" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required><span class="hint">At least 10 characters. <code>age -d</code> opens the file and gives the JSON, for Playwright's <code>storageState</code> or <b>Import cookies</b>. <a href="/docs/guides/export-cookies/">How to use it</a></span></label>
+    <label class="field"><span class="label">Repeat it</span><input class="input" name="confirm" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required></label>
+    {{else}}
+    <p>{{.Name}} has no cookies or localStorage to export.</p>
+    {{end}}
+  </div>
+  <div class="dlg-foot">
+    {{if .Modal}}<button class="btn" type="button" data-close>{{if .Domains}}Cancel{{else}}Close{{end}}</button>{{else}}<a class="btn" href="{{.Back}}">{{if .Domains}}Cancel{{else}}Back{{end}}</a>{{end}}
+    {{if .Domains}}<button class="btn primary" type="submit">Download encrypted file</button>{{end}}
+  </div>
+</form>
+{{end}}

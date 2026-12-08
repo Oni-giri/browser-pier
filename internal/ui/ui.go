@@ -99,6 +99,12 @@ type UI struct {
 	cookieImports  map[string]cookieImportDraft
 	applyCookies   func(context.Context, string, []seedimport.Cookie, []seedimport.OriginStorage, *slog.Logger) (seedimport.ApplyResult, error)
 
+	// cookieExports holds at most one read cookie export per admin session
+	// for 10 minutes, in memory only (cookie_export.go).
+	cookieExportMu sync.Mutex
+	cookieExports  map[string]cookieExportDraft
+	readCookies    func(context.Context, string) ([]seedimport.ExportCookie, error)
+
 	// prevMu also serialises screenshots: one at a time is plenty.
 	prevMu   sync.Mutex
 	previews map[previewKey]cachedPreview
@@ -120,9 +126,10 @@ type UI struct {
 func New(m *sessions.Manager, web *auth.Web, handoffs *handoff.Service, st *settings.Store, log *slog.Logger, o Options) *UI {
 	u := &UI{m: m, web: web, handoffs: handoffs, settings: st, log: log, o: o, pages: map[string]*template.Template{}, previews: map[previewKey]cachedPreview{},
 		pinTries: auth.NewLockout(5, 15*time.Minute, 15*time.Minute), twoStepDrafts: map[string]twoStepDraft{},
-		cookieImports: map[string]cookieImportDraft{}, applyCookies: seedimport.Apply, now: time.Now}
+		cookieImports: map[string]cookieImportDraft{}, applyCookies: seedimport.Apply,
+		cookieExports: map[string]cookieExportDraft{}, readCookies: seedimport.ReadCookies, now: time.Now}
 	base := template.Must(template.New("").Funcs(funcs).ParseFS(embedded, "templates/layout.html", "templates/parts.html"))
-	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "import-cookies", "agents", "settings", "recording"} {
+	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "import-cookies", "export-cookies", "agents", "settings", "recording"} {
 		t := template.Must(base.Clone())
 		u.pages[page] = template.Must(t.ParseFS(embedded, "templates/"+page+".html"))
 	}
@@ -177,6 +184,8 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /profiles/{name}/chooser", admin(u.chooser(u.o.Picker.Answer)))
 	mux.Handle("POST /profiles/{name}/chooser/upload", admin(u.chooser(u.o.Picker.Upload)))
 	mux.Handle("POST /profiles/{name}/export", admin(u.exportProfile))
+	mux.Handle("POST /profiles/{name}/export-cookies", u.noAgents(admin(u.openCookieExport)))
+	mux.Handle("POST /profiles/{name}/export-cookies/download", u.noAgents(admin(u.downloadCookieExport)))
 	// Recordings answer only the signed-in admin. A segment answers 404
 	// to anyone else, and the others 401 to an agent's token: no redirect
 	// to the sign-in page for it.
