@@ -900,7 +900,8 @@ type axFetch func(ctx context.Context, frameID string) ([]axNode, error)
 // items marked as in it (item.in) right after its iframe's line. A frame
 // is read only while its frame tree entry (loaders: frame ID to document)
 // is known, within maxReadFrames, maxFrameDepth and, for all the
-// documents read, maxDOMNodes; past them, or out of process, an iframe
+// documents read, maxDOMNodes (a frame whose AX tree can't be had counts
+// against maxReadFrames too); past them, or out of process, an iframe
 // stays one line. Every document shares the page's text budget, its tiers
 // and its overlay caps: boxes are translated into the top view (frameView).
 func joinFrames(ctx context.Context, nodes []axNode, d *dom, view [4]float64, loaders map[string]string, fetch axFetch) ([]item, map[int]*group, bool, error) {
@@ -1202,6 +1203,7 @@ func (j *joiner) frame(d *dom, ni int, parent *subDoc, line int, at place, depth
 	if n == 0 || j.nodes+n > maxDOMNodes || id == "" || loader == "" {
 		return
 	}
+	j.frames++ // a fetch that fails counts too: maxReadFrames bounds the calls
 	nodes, err := j.fetch(j.ctx, id)
 	var ce *cdp.Error
 	switch {
@@ -1211,7 +1213,6 @@ func (j *joiner) frame(d *dom, ni int, parent *subDoc, line int, at place, depth
 		j.stop = err
 		return
 	}
-	j.frames++
 	j.nodes += n
 	j.seen[di] = true
 	owner := d.doc().Nodes.BackendNodeID[ni]

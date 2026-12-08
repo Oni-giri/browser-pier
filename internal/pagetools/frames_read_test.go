@@ -396,6 +396,31 @@ func TestFramesReadAreBounded(t *testing.T) {
 			t.Errorf("the frames read aren't the first ones:\n%s", snap)
 		}
 	})
+	t.Run("failing", func(t *testing.T) {
+		// Frames whose AX tree the browser refuses count too: the read
+		// asks for no more than maxReadFrames of them.
+		f := newFixture(t)
+		var kids []*fnode
+		for i := range maxReadFrames + 4 {
+			doc := el("#document", "RootWebArea", "", box(0, 0, 100, 30), el("button", "button", fmt.Sprintf("Button %d", i), box(0, 0, 100, 30)))
+			kids = append(kids, el("iframe", "Iframe", "", box(0, float64(40*i), 100, 30)).with(func(n *fnode) { n.docURL, n.frameDoc = "about:srcdoc", doc }))
+		}
+		f.fb.addTab("https://news.example/", el("#document", "RootWebArea", "", box(0, 0, 1280, 800), kids...), true)
+		f.fb.intercept = func(_ *ftab, m cdptest.Message) (any, bool, error) {
+			if m.Method == "Accessibility.getFullAXTree" && strings.Contains(string(m.Params), `"frameId"`) {
+				return nil, true, cdptest.Error{Message: "Frame with the given frameId is not found."}
+			}
+			return nil, false, nil
+		}
+		before := len(f.fb.Received())
+		snap := f.mustSnapshot(new(MaxMaxChars))
+		if got := len(axFrameCalls(f.fb, before)); got != maxReadFrames+1 {
+			t.Errorf("%d AX trees asked for, want %d", got, maxReadFrames+1)
+		}
+		if got := strings.Count(snap, "about:srcdoc (not read)"); got != maxReadFrames+4 {
+			t.Errorf("%d frames not read, want %d:\n%s", got, maxReadFrames+4, snap)
+		}
+	})
 	t.Run("depth", func(t *testing.T) {
 		f := newFixture(t)
 		inner := el("#document", "RootWebArea", "", box(0, 0, 100, 30), el("button", "button", "Deepest", box(0, 0, 100, 30)))
