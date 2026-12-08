@@ -186,6 +186,10 @@ func (t *Tools) WaitFor(ctx context.Context, s sessions.Session, who Caller, in 
 			return "", err
 		}
 	}
+	if in.Text != "" && collapse(in.Text) == "" {
+		// Every page holds the empty string: such a wait would always be met.
+		return "", &Error{Status: 400, Msg: "text: say what to wait for, not only spaces"}
+	}
 	if len([]rune(in.Text)) > maxQuery {
 		return "", &Error{Status: 400, Msg: fmt.Sprintf("text: at most %d characters", maxQuery)}
 	}

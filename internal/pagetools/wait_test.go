@@ -422,6 +422,21 @@ func TestWaitForTextInAShadowRoot(t *testing.T) {
 	checkSent(t, f.fb)
 }
 
+// TestWaitForBlankTextIsRefused: text of only spaces would be found on
+// any page, so it is refused before anything connects.
+func TestWaitForBlankTextIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.fb.addTab("https://example.com/", el("#document", "RootWebArea", "", box(0, 0, 1280, 800)), true)
+	for _, text := range []string{" ", "   ", "\t\n", "\u00a0"} {
+		if _, err := f.waitIn(WaitIn{Text: text, TimeoutMS: 100}); !isStatus(err, 400) {
+			t.Errorf("%q: %v", text, err)
+		}
+	}
+	if n := len(f.fb.Received()); n != 0 {
+		t.Errorf("a blank text sent %d messages", n)
+	}
+}
+
 // TestWaitForTextAppearingInAShadowRoot: text a script puts in a shadow
 // root during the wait is seen, with a DOM snapshot at most every four
 // polls while innerText is read on each.
