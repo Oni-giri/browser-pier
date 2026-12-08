@@ -27,6 +27,7 @@ Returns the active tab in the requested format. `screenshot` works in both API m
 ### Response
 
 - `outline`, `markdown`, `readability`: `200 OK` with `{"text": "…"}`, fenced in the [page envelope](#the-page-envelope).
+- `markdown` and `readability` render iframes in the page's process (same origin, `srcdoc`) in place, by the same rules as the page. Other iframes are one `[iframe: origin]` line. `outline` lists every iframe as one line.
 - `screenshot`: `200 OK` with `image/png` from the X display.
 - `pdf`: `200 OK` with `application/pdf` as a sandboxed attachment.
 

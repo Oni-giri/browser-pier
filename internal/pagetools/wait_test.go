@@ -459,3 +459,19 @@ func TestWaitForTextOutsideShadowsReadsNoSnapshot(t *testing.T) {
 		t.Errorf("%d DOM snapshots for text innerText sees", n)
 	}
 }
+
+// TestWaitForTextInASameProcessFrame: text in a shown iframe in the
+// page's process is found in the DOM snapshot; a hidden iframe's isn't.
+func TestWaitForTextInASameProcessFrame(t *testing.T) {
+	f := newFixture(t)
+	f.fb.addTab("https://news.example/", framedPage(), true)
+	if out, err := f.waitIn(WaitIn{Text: "inner-frame-text"}); err != nil || !strings.HasPrefix(out, "already true") {
+		t.Fatalf("%v %q", err, out)
+	}
+	for _, gone := range []string{"hidden-frame-text", "frame-hidden", "can't be reached"} {
+		if out, err := f.waitIn(WaitIn{Text: gone, TimeoutMS: 50}); err != nil || !strings.HasPrefix(out, "timed out") {
+			t.Errorf("%s: %v %q", gone, err, out)
+		}
+	}
+	checkSent(t, f.fb)
+}

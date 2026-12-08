@@ -356,8 +356,8 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 var textStyles = []string{"display", "visibility"}
 
 // deepText reports whether the page's shown text, shadow roots (open and
-// closed) included, holds the awaited text, ignoring case and runs of
-// spaces. It reads the DOM snapshot's text as find does on a page too
+// closed) and shown iframes in the page's process included (shownFrames),
+// holds the awaited text, ignoring case and runs of spaces. It reads the DOM snapshot's text as find does on a page too
 // large for the accessibility tree (textOnly): text that is laid out, not
 // hidden and not zero-size, joined by block. It takes a read slot, waiting
 // no later than the deadline; busy, a page between documents, or one past
@@ -385,14 +385,20 @@ func (c *call) deepText(ctx context.Context, w *waiter) (bool, error) {
 	case len(s.Documents) == 0 || len(s.Documents[0].Nodes.BackendNodeID) == 0 || len(s.Documents[0].Nodes.BackendNodeID) > maxContentNodes:
 		return false, nil
 	}
-	items, _, err := textOnly(ctx, indexDOM(&s), [4]float64{})
+	docs, err := shownFrames(ctx, &s, maxContentNodes)
 	if err != nil {
 		return false, err
 	}
 	want := fold(collapse(w.in.Text))
-	for _, it := range items {
-		if strings.Contains(fold(it.text), want) {
-			return true, nil
+	for _, d := range docs {
+		items, _, err := textOnly(ctx, d, [4]float64{})
+		if err != nil {
+			return false, err
+		}
+		for _, it := range items {
+			if strings.Contains(fold(it.text), want) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil

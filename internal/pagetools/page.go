@@ -117,42 +117,48 @@ type rareInts struct {
 }
 
 type domSnapshot struct {
-	Documents []struct {
-		DocumentURL int `json:"documentURL"`
-		BaseURL     int `json:"baseURL"`
-		Title       int `json:"title"`
-		FrameID     int `json:"frameId"`
-		Nodes       struct {
-			ParentIndex          []int       `json:"parentIndex"`
-			NodeType             []int       `json:"nodeType"`
-			NodeName             []int       `json:"nodeName"`
-			NodeValue            []int       `json:"nodeValue"`
-			BackendNodeID        []int64     `json:"backendNodeId"`
-			Attributes           [][]int     `json:"attributes"`
-			InputValue           rareStrings `json:"inputValue"`
-			TextValue            rareStrings `json:"textValue"`
-			InputChecked         rareBools   `json:"inputChecked"`
-			OptionSelected       rareBools   `json:"optionSelected"`
-			ContentDocumentIndex rareInts    `json:"contentDocumentIndex"`
-		} `json:"nodes"`
-		Layout struct {
-			NodeIndex []int        `json:"nodeIndex"`
-			Styles    [][]int      `json:"styles"`
-			Bounds    [][4]float64 `json:"bounds"`
-			// PaintOrders is each layout node's paint layer, in the order
-			// layers are painted (includePaintOrder): nodes of one layer
-			// share it.
-			PaintOrders []int `json:"paintOrders"`
-		} `json:"layout"`
-		ScrollOffsetX float64 `json:"scrollOffsetX"`
-		ScrollOffsetY float64 `json:"scrollOffsetY"`
-	} `json:"documents"`
-	Strings []string `json:"strings"`
+	Documents []snapDoc `json:"documents"`
+	Strings   []string  `json:"strings"`
 }
 
-// dom is the top document of a DOM snapshot, indexed.
+// snapDoc is one document of a DOM snapshot: the top document first, then
+// those of the iframes in the page's process (contentDocumentIndex).
+type snapDoc struct {
+	DocumentURL int `json:"documentURL"`
+	BaseURL     int `json:"baseURL"`
+	Title       int `json:"title"`
+	FrameID     int `json:"frameId"`
+	Nodes       struct {
+		ParentIndex          []int       `json:"parentIndex"`
+		NodeType             []int       `json:"nodeType"`
+		NodeName             []int       `json:"nodeName"`
+		NodeValue            []int       `json:"nodeValue"`
+		BackendNodeID        []int64     `json:"backendNodeId"`
+		Attributes           [][]int     `json:"attributes"`
+		InputValue           rareStrings `json:"inputValue"`
+		TextValue            rareStrings `json:"textValue"`
+		InputChecked         rareBools   `json:"inputChecked"`
+		OptionSelected       rareBools   `json:"optionSelected"`
+		ContentDocumentIndex rareInts    `json:"contentDocumentIndex"`
+	} `json:"nodes"`
+	Layout struct {
+		NodeIndex []int        `json:"nodeIndex"`
+		Styles    [][]int      `json:"styles"`
+		Bounds    [][4]float64 `json:"bounds"`
+		// PaintOrders is each layout node's paint layer, in the order
+		// layers are painted (includePaintOrder): nodes of one layer
+		// share it.
+		PaintOrders []int `json:"paintOrders"`
+	} `json:"layout"`
+	ScrollOffsetX float64 `json:"scrollOffsetX"`
+	ScrollOffsetY float64 `json:"scrollOffsetY"`
+}
+
+// dom is one document of a DOM snapshot, indexed: the top document
+// (indexDOM) or a same-process iframe's (indexDoc).
 type dom struct {
 	s      *domSnapshot
+	di     int           // the document's index in s.Documents
 	byBack map[int64]int // backend node ID → node index
 	layout map[int]int   // node index → layout index
 	values map[int]string
@@ -240,9 +246,15 @@ func (d *dom) str(i int) string {
 	return d.s.Strings[i]
 }
 
-func indexDOM(s *domSnapshot) *dom {
-	doc := &s.Documents[0]
-	d := &dom{s: s, byBack: map[int64]int{}, layout: map[int]int{}, values: map[int]string{},
+// doc is the document d indexes.
+func (d *dom) doc() *snapDoc { return &d.s.Documents[d.di] }
+
+func indexDOM(s *domSnapshot) *dom { return indexDoc(s, 0) }
+
+// indexDoc indexes document di of a snapshot.
+func indexDoc(s *domSnapshot, di int) *dom {
+	doc := &s.Documents[di]
+	d := &dom{s: s, di: di, byBack: map[int64]int{}, layout: map[int]int{}, values: map[int]string{},
 		texts: map[int]string{}, check: map[int]bool{}, sel: map[int]bool{}, sub: map[int]int{},
 		valueIdx: map[int]int{}, text: map[int]string{}, blocks: make([]int32, len(doc.Nodes.ParentIndex)),
 		secrets: map[[6]int]bool{}, secretPart: map[[2]int]bool{}}
@@ -274,7 +286,7 @@ func indexDOM(s *domSnapshot) *dom {
 	return d
 }
 
-func (d *dom) name(i int) string { return d.str(d.s.Documents[0].Nodes.NodeName[i]) }
+func (d *dom) name(i int) string { return d.str(d.doc().Nodes.NodeName[i]) }
 
 func (d *dom) attr(i int, key string) (string, bool) {
 	idx := d.attrIdx(i, key)
@@ -283,7 +295,7 @@ func (d *dom) attr(i int, key string) (string, bool) {
 
 // attrIdx is the string index of node i's attribute key, -1 if it has none.
 func (d *dom) attrIdx(i int, key string) int {
-	attrs := d.s.Documents[0].Nodes.Attributes
+	attrs := d.doc().Nodes.Attributes
 	if i >= len(attrs) {
 		return -1
 	}
@@ -296,7 +308,7 @@ func (d *dom) attrIdx(i int, key string) int {
 	return -1
 }
 
-func (d *dom) parent(i int) int { return d.s.Documents[0].Nodes.ParentIndex[i] }
+func (d *dom) parent(i int) int { return d.doc().Nodes.ParentIndex[i] }
 
 // shown reports whether node i is laid out, not display:none or
 // visibility:hidden, with a non-zero box; and its bounds if so.
@@ -305,7 +317,7 @@ func (d *dom) shown(i int) (box [4]float64, ok bool) {
 	if !ok {
 		return box, false // display:none, or under it
 	}
-	l := d.s.Documents[0].Layout
+	l := d.doc().Layout
 	if li < len(l.Styles) {
 		st := l.Styles[li]
 		if len(st) > 0 && d.str(st[0]) == "none" {
@@ -333,7 +345,7 @@ func (d *dom) display(i int) string {
 	if !ok {
 		return ""
 	}
-	if st := d.s.Documents[0].Layout.Styles; li < len(st) && len(st[li]) > 0 {
+	if st := d.doc().Layout.Styles; li < len(st) && len(st[li]) > 0 {
 		return d.str(st[li][0])
 	}
 	return ""
@@ -358,7 +370,7 @@ func (d *dom) blockOf(i int) int {
 			found = int(d.blocks[p]) - 1
 			break
 		}
-		if d.s.Documents[0].Nodes.NodeType[p] == 1 {
+		if d.doc().Nodes.NodeType[p] == 1 {
 			if disp := d.display(p); disp != "" && disp != "inline" && disp != "contents" {
 				found = p
 				break
@@ -611,7 +623,7 @@ func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 	}
 	p := &page{url: pi.URL, title: pi.Title, frame: c.frame, loader: c.loader, cf: pi.CF}
 	view := [4]float64{pi.X, pi.Y, pi.W, pi.H}
-	if len(d.s.Documents[0].Nodes.BackendNodeID) > maxDOMNodes {
+	if len(d.doc().Nodes.BackendNodeID) > maxDOMNodes {
 		if needAX {
 			return nil, errTooLarge
 		}
@@ -745,7 +757,7 @@ const (
 // inside <header>, <nav> or an element whose role is banner or navigation
 // is in a box, whatever its position. position:sticky isn't fixed.
 func overlayBoxes(d *dom) []int32 {
-	nodes := d.s.Documents[0].Nodes
+	nodes := d.doc().Nodes
 	in := make([]int32, len(nodes.ParentIndex))
 	for i, p := range nodes.ParentIndex {
 		if p >= 0 && p < i {
@@ -916,7 +928,7 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 				if o := gs.prunedOwner(ni); o >= 0 {
 					if _, isGen := gs.names[o]; isGen {
 						if in = prunedAt[o]; in == 0 {
-							in = addGeneric(o, d.s.Documents[0].Nodes.BackendNodeID[o])
+							in = addGeneric(o, d.doc().Nodes.BackendNodeID[o])
 							prunedAt[o] = in
 						}
 					}
@@ -938,7 +950,7 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 			if label != 0 {
 				key, ref = -int(label), label
 			} else {
-				ref = d.s.Documents[0].Nodes.BackendNodeID[key]
+				ref = d.doc().Nodes.BackendNodeID[key]
 			}
 			r := runs[runKey{in, key}]
 			if r == nil || out[r.at].tier != tierOf(box) {
@@ -1004,7 +1016,7 @@ const (
 // can't see (a control out of view that a fixed banner will cover once
 // scrolled to) act still finds when it hit-tests.
 func markCovered(items []item, d *dom) {
-	l := d.s.Documents[0].Layout
+	l := d.doc().Layout
 	if len(l.PaintOrders) == 0 {
 		return
 	}
@@ -1173,6 +1185,55 @@ func control(n *axNode, role string, d *dom, ni int, tier int) item {
 	return it
 }
 
+// errorDoc reports whether document di is the browser's error page (an
+// iframe that failed to load), whose text isn't the page's.
+func errorDoc(s *domSnapshot, di int) bool {
+	d := dom{s: s}
+	return strings.HasPrefix(d.str(s.Documents[di].DocumentURL), "chrome-error:")
+}
+
+// shownFrames is the snapshot's top document, then, depth first, the
+// document of each shown iframe in the page's process (not an error
+// page), indexed, while they have at most maxNodes nodes together. The
+// snapshot holds them all; a hidden iframe's document isn't the page's.
+func shownFrames(ctx context.Context, s *domSnapshot, maxNodes int) ([]*dom, error) {
+	var out []*dom
+	seen := map[int]bool{}
+	nodes := 0
+	var visit func(di int) error
+	visit = func(di int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := len(s.Documents[di].Nodes.ParentIndex)
+		if seen[di] || n == 0 || nodes+n > maxNodes || di > 0 && errorDoc(s, di) {
+			return nil
+		}
+		seen[di], nodes = true, nodes+n
+		d := indexDoc(s, di)
+		out = append(out, d)
+		kids := make([]int, 0, len(d.sub))
+		for ni := range d.sub {
+			kids = append(kids, ni)
+		}
+		slices.Sort(kids) // document order
+		for _, ni := range kids {
+			if sub := d.sub[ni]; sub > 0 && sub < len(s.Documents) {
+				if _, ok := d.shown(ni); ok {
+					if err := visit(sub); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if len(s.Documents) == 0 {
+		return nil, nil
+	}
+	return out, visit(0)
+}
+
 // docFrameOrigin is an in-process iframe's document origin from the DOM
 // snapshot, or "" when its document isn't in d.sub (out of process or
 // unknown).
@@ -1188,7 +1249,7 @@ func docFrameOrigin(d *dom, ni int) string {
 // zero-size, grouped by block. Without the AX tree there are no controls
 // or ARIA names, and aria-hidden text isn't known.
 func textOnly(ctx context.Context, d *dom, view [4]float64) ([]item, bool, error) {
-	doc := d.s.Documents[0]
+	doc := d.doc()
 	var out []item
 	runs := map[int]*run{}
 	var all []*run

@@ -109,13 +109,15 @@ func TestContent(t *testing.T) {
 		"| Day | Hours |", "| Monday | 9–18 |", "- Free cards for residents",
 		"```sh\ncurl https://library.example/api\n```", "## Opening hours",
 		"Text in a closed shadow root.", "OPACITY-ZERO-TEXT", "[World](" + site.URL + "/world)",
-		"We use cookies.", "[iframe: " + site.URL + "]",
+		// The same-origin iframe (/login) is in the page's process: its
+		// document is rendered in its place.
+		"We use cookies.", "# Sign in",
 	} {
 		if !inFence(md, want) {
 			t.Errorf("markdown: %q isn't in the fence:\n%s", want, md)
 		}
 	}
-	for _, gone := range []string{"DISPLAY-NONE-TEXT", "VISIBILITY-HIDDEN-TEXT", "PAGE-FILLED-SECRET", "attachShadow"} {
+	for _, gone := range []string{"DISPLAY-NONE-TEXT", "VISIBILITY-HIDDEN-TEXT", "PAGE-FILLED-SECRET", "attachShadow", "[iframe: " + site.URL + "]"} {
 		if strings.Contains(md, gone) {
 			t.Errorf("markdown has %s:\n%s", gone, md)
 		}
