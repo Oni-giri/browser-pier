@@ -120,6 +120,8 @@ type fakeBrowser struct {
 	fails    map[string]string
 	// eval answers isolated-world scripts the fake doesn't know.
 	eval func(tab *ftab, expr string) (any, error)
+	// extract answers extract's page function, given its arguments.
+	extract func(tab *ftab, args []any) (any, error)
 	// challenge is what jsPageInfo reports of a Cloudflare challenge
 	// widget on a page, by URL (PROJ-120); none: null.
 	challenge map[string]map[string]any
@@ -426,7 +428,23 @@ func (fb *fakeBrowser) onGlobal(tb *ftab, p map[string]any) (any, error) {
 		fb.mainRuns++
 	}
 	fn := p["functionDeclaration"].(string)
+	if strings.Contains(fn, "/*bp:extract*/") && fb.extract != nil {
+		var args []any
+		raw, _ := p["arguments"].([]any)
+		for _, a := range raw {
+			args = append(args, a.(map[string]any)["value"])
+		}
+		v, err := fb.extract(tb, args)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": map[string]any{"type": "object", "value": v}}, nil
+	}
 	expr := strings.TrimSuffix(strings.TrimPrefix(fn, "function() { return (\n"), "\n); }")
+	if expr == "globalThis" {
+		// A handle on the world's global, as EvalObject gets it.
+		return map[string]any{"result": map[string]any{"type": "object", "objectId": id}}, nil
+	}
 	v, err := fb.evaluate(tb, expr)
 	if err != nil {
 		return nil, err

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
+	"github.com/Oni-giri/browser-pier/internal/fence/fencetest"
 	"github.com/Oni-giri/browser-pier/internal/screenshot"
 )
 
@@ -584,5 +585,111 @@ setTimeout(() => { r.innerHTML += '<p>Shadow <b>arrived</b> now</p>'; }, 800);
 	}
 	if out := a.mustTool(s.ID, "wait", map[string]any{"text": "shadow-hidden", "timeout_ms": 1000}); !strings.HasPrefix(out, "timed out") {
 		t.Errorf("hidden shadow text: %q", out)
+	}
+}
+
+// extractPage is a page of results for extract: nested lists, a missing
+// field, hidden and secret fields, hidden elements, a script and a style,
+// a shadow root and an iframe it doesn't enter, and links it must refuse.
+const extractPage = `<!doctype html><title>Results</title>
+<h1>Kettles</h1>
+<form><input type="hidden" name="csrf" value="CSRF-TOKEN-42" title="CSRF-TITLE"><input type="password" value="PASSWORD-SECRET" title="PW-TITLE"></form>
+<ul>
+<li class="r"><h3>Steel kettle</h3><a href="/steel">more</a><span class="price">€25</span><ul class="tags"><li>steel</li><li>1.7 l</li></ul></li>
+<li class="r"><h3>Glass kettle</h3><a href="javascript:alert(1)">more</a><ul class="tags"><li>glass</li></ul></li>
+<li class="r" style="display:none"><h3>HIDDEN-ITEM</h3></li>
+<li class="r"><h3>Plastic kettle</h3><a href="http://user:pw@shop.example/p">more</a><ul class="tags"></ul></li>
+</ul>
+<p class="none" style="display:none">DISPLAY-NONE</p><p class="vis" style="visibility:hidden">VISIBILITY-HIDDEN</p>
+<script class="js">var SCRIPT_TEXT = 1;</script><style class="css">.STYLE-TEXT {}</style>
+<div id="host"></div><iframe srcdoc="<p class='inframe'>IN-FRAME</p>"></iframe>
+<time datetime="2026-12-08T10:00:00Z">today</time>
+<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<p class="inshadow">IN-SHADOW</p>';</script>`
+
+// TestExtract is extract on a real browser: nested lists by the schema,
+// null for what is missing or hidden, no form field values, addresses
+// made absolute or refused, shadow roots and iframes not entered, the
+// item cap, and bad schemas refused.
+func TestExtract(t *testing.T) {
+	a := newRealAPI(t)
+	var many strings.Builder
+	many.WriteString(`<!doctype html><title>Many</title><ul>`)
+	for i := range 10000 {
+		fmt.Fprintf(&many, "<li>item %d</li>", i)
+	}
+	many.WriteString(`</ul>`)
+	base := servePages(t, map[string]string{"/results": extractPage, "/many": many.String()})
+	s := a.startAPIBrowser(t, "x")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/results"})
+	schema := map[string]any{
+		"heading": "h1",
+		"items":   []any{"li.r", map[string]any{"name": "h3", "url": "a@href", "price": ".price", "tags": []any{".tags li"}}},
+		"csrf":    "input[name=csrf]@title", "password": "input[type=password]@title", "field": "input",
+		"none": ".none", "vis": ".vis", "script": ".js", "style": ".css",
+		"shadow": ".inshadow", "frame": ".inframe", "when": "time@datetime",
+	}
+	out := a.mustTool(s.ID, "extract", map[string]any{"schema": schema})
+	e, err := fencetest.Page(out)
+	if err != nil {
+		t.Fatalf("%v:\n%s", err, out)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(e.Content), &got); err != nil || e.Format != "json" {
+		t.Fatalf("%v: %s", err, out)
+	}
+	want := map[string]any{
+		"heading": "Kettles",
+		"items": []any{
+			map[string]any{"name": "Steel kettle", "url": base + "/steel", "price": "€25", "tags": []any{"steel", "1.7 l"}},
+			map[string]any{"name": "Glass kettle", "url": nil, "price": nil, "tags": []any{"glass"}},
+			map[string]any{"name": "Plastic kettle", "url": nil, "price": nil, "tags": []any{}},
+		},
+		"csrf": nil, "password": nil, "field": nil, "none": nil, "vis": nil, "script": nil, "style": nil,
+		"shadow": nil, "frame": nil, "when": "2026-12-08T10:00:00Z",
+	}
+	gotJSON, _ := json.Marshal(got)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("got  %s\nwant %s", gotJSON, wantJSON)
+	}
+	for _, leak := range []string{"CSRF", "PASSWORD-SECRET", "PW-TITLE", "HIDDEN-ITEM", "DISPLAY-NONE", "VISIBILITY-HIDDEN", "SCRIPT_TEXT", "STYLE-TEXT", "javascript:", "user:pw"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%s leaked:\n%s", leak, out)
+		}
+	}
+	// The schema's order is the answer's.
+	if i, j := strings.Index(e.Content, `"heading"`), strings.Index(e.Content, `"items"`); i < 0 || j < i {
+		t.Errorf("order: %s", e.Content)
+	}
+	for _, act := range a.m.Activity(s.ID) {
+		if strings.Contains(act.What, "kettle") || strings.Contains(act.What, "Kettles") {
+			t.Errorf("the activity log has page text: %q", act.What)
+		}
+	}
+	if acts := a.m.Activity(s.ID); len(acts) == 0 || acts[0].What != "Extracted 3 items" {
+		t.Errorf("activity: %+v", acts)
+	}
+
+	// Bad schemas: 400, the invalid selector found by the page.
+	for _, bad := range []map[string]any{
+		{"x": "li:nope("}, {"x": "input@value"}, {"x": "a@onclick"}, {"x": "div@data-id"}, {"x": "//li"}, {"x": ""},
+	} {
+		if code, msg := a.tool(s.ID, "extract", map[string]any{"schema": bad}); code != http.StatusBadRequest {
+			t.Errorf("%v: %d %s", bad, code, msg)
+		}
+	}
+
+	// 10,000 matches: 500 items, and the rest said after the fence.
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/many"})
+	out = a.mustTool(s.ID, "extract", map[string]any{"schema": map[string]any{"items": []any{"li"}}})
+	if e, err = fencetest.Page(out); err != nil {
+		t.Fatal(err)
+	}
+	var list struct{ Items []string }
+	if err := json.Unmarshal([]byte(e.Content), &list); err != nil || len(list.Items) != 500 || list.Items[499] != "item 499" {
+		t.Errorf("%v: %d items", err, len(list.Items))
+	}
+	if !strings.HasSuffix(out, "Lists stop at 500 items in all: 9,500 more matches weren't read.") {
+		t.Errorf("no note: %s", out[max(0, len(out)-200):])
 	}
 }
