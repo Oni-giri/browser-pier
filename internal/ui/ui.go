@@ -235,6 +235,7 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("GET /profiles/{name}/login", u.noAgents(noVault, admin(u.profileLogin)))
 	mux.Handle("POST /profiles/{name}/login", u.noAgents(noVault, admin(u.linkLogin)))
 	mux.Handle("POST /profiles/{name}/login/unlink", u.noAgents(noVault, admin(u.unlinkLogin)))
+	mux.Handle("POST /profiles/{name}/vault-approvals/{id}/revoke", u.noAgents(noVault, admin(u.revokeStanding)))
 }
 
 // The 401s noAgents gives an agent's token on admin-only routes.
@@ -498,6 +499,17 @@ var funcs = template.FuncMap{
 	"pct":     func(part, whole int64) float64 { return percent(part, whole) },
 	"dayName": dayName,
 	"logLine": func(a sessions.Activity, link string) logLine { return logLine{a, link} },
+	// The vault's fields and modes in words, and an origin as the log
+	// shows it (ASCII, cut), for standing approvals and the fill history.
+	"fieldWords": handoff.FieldWords,
+	"modeWords": func(m profiles.Mode) string {
+		return map[profiles.Mode]string{profiles.ModeAPI: "API", profiles.ModeVisual: "Visual"}[m]
+	},
+	"shownOrigin": sessions.ShownOrigin,
+	"outcomeWords": func(s handoff.Status) string {
+		return map[handoff.Status]string{handoff.Filled: "Filled", handoff.FillFailed: "Fill failed", handoff.Refused: "Nothing filled",
+			handoff.Done: "Done", handoff.Cant: "Couldn't do it"}[s]
+	},
 	"plural": func(n int, one, many string) string {
 		if n == 1 {
 			return one
