@@ -11,6 +11,13 @@
 // nothing. In API mode only the text is read over CDP, with a connection
 // and an allow-list of its own, in an isolated world.
 //
+// Sound is the container's /audio/level, file choosers its /chooser, and
+// downloads the profile's folder, read through os.Root (internal/files).
+// Element watches and snapshots in events read the page's whole tree: the
+// accessibility bus in Visual mode (internal/visualtree), and in API mode
+// the page tools' reads (internal/pagetools), on a connection of their
+// own that sends only what a read needs, never waiting for a read slot.
+//
 // The browser's container isn't trusted: every answer is capped and
 // checked, and nothing read is logged or kept beyond what a watch needs.
 package watch
@@ -28,9 +35,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Oni-giri/browser-pier/internal/cdp"
+	"github.com/Oni-giri/browser-pier/internal/fence"
+	"github.com/Oni-giri/browser-pier/internal/files"
+	"github.com/Oni-giri/browser-pier/internal/pagetools"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/visualtree"
@@ -43,6 +57,10 @@ const (
 	// decoded.
 	maxShot   = 64 << 20
 	maxPixels = 1 << 25
+	// maxSmall caps the answers of /audio/level and /chooser.
+	maxSmall = 256 << 10
+	// maxFileName caps a download's name in an event, in bytes.
+	maxFileName = 240
 )
 
 // allowList is what a text look may send in API mode: attach to a tab
@@ -57,12 +75,27 @@ func AllowedMethods() []string { return allowList.Methods() }
 type Sources struct {
 	// sock finds a profile's control socket.
 	sock func(profile string) string
+	// pages, tree and files read API-mode pages, Visual-mode trees and
+	// downloads (With); nil: those watches never fire.
+	pages *pagetools.Tools
+	tree  *visualtree.Tools
+	files *files.Store
 }
 
 // New makes the sources for m's browsers; m.SetWatchSources takes them.
 func New(m *sessions.Manager) *Sources {
 	return &Sources{sock: func(profile string) string { return m.Layout().ControlSocket(profile) }}
 }
+
+// With gives the sources what element watches, snapshots and downloads
+// read, and returns them.
+func (s *Sources) With(pages *pagetools.Tools, tree *visualtree.Tools, fs *files.Store) *Sources {
+	s.pages, s.tree, s.files = pages, tree, fs
+	return s
+}
+
+// errNoReader: the sources weren't given what a watch reads (With).
+var errNoReader = errors.New("this watch can't be read here")
 
 var _ sessions.WatchSources = (*Sources)(nil)
 
@@ -297,4 +330,132 @@ func crop(img image.Image, box image.Rectangle, width int) image.Image {
 		}
 	}
 	return out
+}
+
+// Sound listens to the browser's sound for window (the entrypoint's GET
+// /audio/level) and says its loudest peak, in dBFS. The sound server's
+// monitor gives no samples while nothing plays, so a window whose
+// pipeline played and measured nothing heard silence; one whose pipeline
+// never played heard nothing it can vouch for: an error, not silence.
+func (s *Sources) Sound(ctx context.Context, sess sessions.Session, window time.Duration) (float64, error) {
+	body, err := s.get(ctx, sess.Profile, "/audio/level?ms="+strconv.FormatInt(window.Milliseconds(), 10), maxSmall)
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		PeakDB  *float64 `json:"peak_db"`
+		Levels  int      `json:"levels"`
+		Playing bool     `json:"playing"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || out.PeakDB == nil {
+		return 0, errors.New("the browser's sound level couldn't be read")
+	}
+	switch {
+	case out.Levels > 0:
+		return *out.PeakDB, nil
+	case out.Playing:
+		return silentDB, nil
+	}
+	return 0, errors.New("the browser couldn't listen to its sound")
+}
+
+// silentDB is a window that heard no sample: silence.
+const silentDB = -200.0
+
+// chooserID is a chooser's id as the browser names them: never page text.
+var chooserID = regexp.MustCompile(`^c[0-9]{1,9}$`)
+
+// Choosers lists the ids of the page's open file choosers (the
+// entrypoint's GET /chooser), as list_files does. What they accept is
+// page text, and isn't read.
+func (s *Sources) Choosers(ctx context.Context, sess sessions.Session) ([]string, error) {
+	body, err := s.get(ctx, sess.Profile, "/chooser", maxSmall)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Choosers []struct {
+			ID string `json:"id"`
+		} `json:"choosers"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		return nil, errors.New("the browser's file choosers couldn't be read")
+	}
+	ids := []string{}
+	for _, c := range in.Choosers {
+		if chooserID.MatchString(c.ID) {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids, nil
+}
+
+// Downloads lists the profile's finished downloads through os.Root
+// (files.Store.List): no download under way, nor a link. Names are page
+// text: what a reader wouldn't see is taken out, each is one line, and
+// capped.
+func (s *Sources) Downloads(_ context.Context, sess sessions.Session) ([]sessions.DownloadFile, error) {
+	if s.files == nil {
+		return nil, errNoReader
+	}
+	list, err := s.files.List(sess.Profile)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]sessions.DownloadFile, 0, len(list))
+	for _, f := range list {
+		out = append(out, sessions.DownloadFile{Name: cleanName(f.Name), Size: f.Size, Modified: f.Modified})
+	}
+	return out, nil
+}
+
+// cleanName is a download's name on one line, without what a reader
+// wouldn't see, at most maxFileName bytes, a cut one's "…" included.
+func cleanName(name string) string {
+	name = strings.Join(strings.Fields(fence.Clean(name)), " ")
+	if len(name) <= maxFileName {
+		return name
+	}
+	cut := maxFileName - len("…")
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + "…"
+}
+
+// Elements looks for targets in the page in front: in Visual mode from
+// the accessibility tree, in API mode as act resolves targets.
+func (s *Sources) Elements(ctx context.Context, sess sessions.Session, targets []string) (sessions.ElementsSeen, error) {
+	if sess.Mode == profiles.ModeVisual {
+		return visualtree.Elements(ctx, s.sock(sess.Profile), targets)
+	}
+	if s.pages == nil {
+		return sessions.ElementsSeen{}, errNoReader
+	}
+	return s.pages.WatchElements(ctx, sess, targets)
+}
+
+// Snapshot reads the page's elements as text with refs for an event, as
+// visual_snapshot or snapshot do, the refs made for lease generation gen.
+func (s *Sources) Snapshot(ctx context.Context, sess sessions.Session, gen uint64) (string, error) {
+	if sess.Mode == profiles.ModeVisual {
+		if s.tree == nil {
+			return "", errNoReader
+		}
+		return s.tree.WatchSnapshot(ctx, sess, gen)
+	}
+	if s.pages == nil {
+		return "", errNoReader
+	}
+	return s.pages.WatchSnapshot(ctx, sess, gen)
+}
+
+// CheckElement checks an element watch's target for a session in mode:
+// Visual mode reads only roles and names, never role=generic; API mode
+// takes act's targets.
+func (s *Sources) CheckElement(mode profiles.Mode, target string) error {
+	if mode == profiles.ModeVisual {
+		return visualtree.CheckElement(mode, target)
+	}
+	return pagetools.CheckWatchTarget(target)
 }

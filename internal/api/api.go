@@ -61,7 +61,7 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 	tree.SetLogger(log)
 	a := &API{m: m, web: web, files: fs, log: log, public: strings.TrimRight(publicURL, "/"), tools: tools, tree: tree}
 	m.OnEnd(a.choosers.forget)
-	m.SetWatchSources(watch.New(m))
+	m.SetWatchSources(watch.New(m).With(tools, tree, fs))
 	if web != nil {
 		m.SetTokenCheck(a.checkToken)
 	}

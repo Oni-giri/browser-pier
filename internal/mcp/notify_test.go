@@ -45,7 +45,9 @@ func TestHandoffSaysTheAdminWasNotified(t *testing.T) {
 	}
 }
 
-// TestNoToolIsAboutTheWebhook: no MCP tool reads or sets it.
+// TestNoToolIsAboutTheWebhook: no MCP tool reads or sets it. A watch may
+// ask to ring it (webhook), and is told only whether the admin's switch
+// for watches is on: never its address, secret or events.
 func TestNoToolIsAboutTheWebhook(t *testing.T) {
 	f := newFixture(t)
 	cs := f.connect(f.all, versions[0], nil)
@@ -58,6 +60,9 @@ func TestNoToolIsAboutTheWebhook(t *testing.T) {
 	}
 	for _, tool := range list.Tools {
 		l := strings.ToLower(tool.Name + " " + tool.Description)
+		if tool.Name == "watch" {
+			l = strings.ReplaceAll(l, "webhook also rings the admin's webhook, if they turned that on (the answer says webhook_active)", "")
+		}
 		if strings.Contains(l, "webhook") || strings.Contains(l, "notif") || strings.Contains(l, "setting") {
 			t.Errorf("tool %s: %s", tool.Name, tool.Description)
 		}

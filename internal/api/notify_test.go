@@ -147,7 +147,8 @@ func TestTheAgentsHostNeverReachesTheWebhook(t *testing.T) {
 // TestNoAgentRouteTouchesTheWebhook: nothing under /api/ or in MCP can
 // read or set the webhook, its secret or its events. Neither package
 // imports internal/notify or names its settings keys, and no route or
-// tool is about it.
+// tool is about it. A watch may ask to ring it, and is told only whether
+// the admin's switch for watches is on (webhook_active).
 func TestNoAgentRouteTouchesTheWebhook(t *testing.T) {
 	f := newFixture(t)
 	routes := routeRecorder{}
@@ -168,7 +169,8 @@ func TestNoAgentRouteTouchesTheWebhook(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(src), `"notify.`) || strings.Contains(strings.ToLower(string(src)), "webhook_") {
+			lower := strings.ReplaceAll(strings.ToLower(string(src)), "webhook_active", "")
+			if strings.Contains(string(src), `"notify.`) || strings.Contains(lower, "webhook_") {
 				t.Errorf("%s names the webhook's settings", name)
 			}
 			file, err := parser.ParseFile(token.NewFileSet(), name, src, parser.ImportsOnly)

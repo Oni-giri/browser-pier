@@ -28,14 +28,29 @@ type fakeSources struct {
 	textErr  error
 	shot     []byte
 	shotErr  error
-	reads    map[string]int
+	// Phase 2's sources (watch_phase2_test.go).
+	peak         float64
+	soundErr     error
+	window       time.Duration
+	choosers     []string
+	chooserErr   error
+	downloads    []DownloadFile
+	downloadErr  error
+	visible      map[string]bool // by target
+	elemComplete bool
+	elemErr      error
+	snap         string
+	snapErr      error
+	snapGen      uint64
+	reads        map[string]int
 	// during, if set, runs as each read is made, with its context.
 	during func(what string, ctx context.Context)
 }
 
 func newFakeSources() *fakeSources {
 	return &fakeSources{grid: gridOf(100), tabs: []Tab{{ID: "a", URL: "https://x.example/", Title: "X"}},
-		complete: true, doc: "doc-1", shot: []byte("png"), reads: map[string]int{}}
+		complete: true, doc: "doc-1", shot: []byte("png"), reads: map[string]int{},
+		peak: -90, visible: map[string]bool{}, elemComplete: true, snap: "snap"}
 }
 
 func (f *fakeSources) read(ctx context.Context, what string) {
@@ -200,7 +215,7 @@ func (f *watchFixture) wantBytes() {
 		n := 0
 		for _, q := range l.queues {
 			for _, e := range q.events {
-				n += eventOverhead + len(e.before) + len(e.cond) + len(e.after) + len(e.shot)
+				n += e.size()
 			}
 		}
 		if n != l.watchBytes {
@@ -261,7 +276,7 @@ func TestWatchSpecs(t *testing.T) {
 		{"session with an interval", WatchSpec{Kind: WatchSession, Interval: seconds(5)}, false, ""},
 		{"too long", WatchSpec{Kind: WatchTabs, Life: MaxWatchLife + 1}, false, ""},
 		{"a long cooldown", WatchSpec{Kind: WatchTabs, Cooldown: cool(2 * time.Hour)}, false, ""},
-		{"nothing known", WatchSpec{Kind: "sound"}, false, ""},
+		{"nothing known", WatchSpec{Kind: "smell"}, false, ""},
 	} {
 		if c.mode == "" {
 			c.mode = profiles.ModeAPI

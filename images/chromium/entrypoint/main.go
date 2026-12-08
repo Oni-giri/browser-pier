@@ -234,6 +234,7 @@ func run(log *slog.Logger) error {
 				contentType: "video/mp4", wait: 2 * time.Second},
 			newAudioStreamer(audio),
 			newVideoStreamer(cfg.Width, cfg.Height, audio),
+			&leveler{command: func() *exec.Cmd { return levelCommand(audio) }},
 			vis, fwd, where, portal, "the file chooser portal isn't running in this browser"),
 		ReadHeaderTimeout: 10 * time.Second,
 	}

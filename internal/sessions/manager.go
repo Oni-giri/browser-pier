@@ -169,6 +169,9 @@ type Manager struct {
 	keptEnds     map[keptKey]*keptEnd
 	watchBytes   int
 	watchByHand  bool
+	// doorbell rings the admin's webhook as a watch set with webhook
+	// fires (SetWatchDoorbell); nil for none.
+	doorbell WatchDoorbell
 
 	// rec records screens and recStore keeps the recordings
 	// (SetRecorder); nil for none.
