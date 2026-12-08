@@ -82,7 +82,7 @@ Click into the field first. BrowserPier checks the page before it asks anyone: o
 
 `202 Accepted` with `{"handoff": {…}, "prompt": "Fill the password for https://accounts.example.com"}`. The handoff is a [handoff object](#the-handoff-object) with `reason` `credential` and `field`. Send its `url` to the person, then [wait for it](#wait-for-the-hand-back) as for any handoff. The person answers **No**, **Allow once**, **Always** or **I'll do it myself**; the statuses below say which.
 
-`200 OK` when the person chose **Always** for this request before: BrowserPier fills the field at once, and no handoff opens. Send `require` to have a person asked all the same.
+`200 OK` when the person chose **Always** for this request before: BrowserPier fills the field at once, and no handoff opens. Send `require` as `pin` or `signin` to have a person asked all the same; `link` raises nothing, so a standing approval still answers.
 
 ```json
 {"status": "filled", "standing": true, "field": "password", "origin": "https://accounts.example.com", "message": "BrowserPier filled the password for https://accounts.example.com at once: …"}
@@ -115,6 +115,7 @@ curl -X POST https://pier.example.com/api/sessions/$ID/credential \
 | 409 | `restart the browser to use this login: …` | Stop the session and start it again. |
 | 409 | `no page has the keyboard: …`, `the field with the focus doesn't look like a password field: …` | Click into the field, then ask again. |
 | 409 | `the profile's login isn't for https://…`, `the field's form posts to https://…, which the profile's login isn't for` | The page isn't the login's site. Don't ask again here. |
+| 409 | `the browser is busy: try again in a moment` | Another fill has the browser. Ask again in a few seconds. |
 | 409 | `fills are stopped in this browser: …` | Ask for a handoff: a person must have the browser before fills go on. |
 | 409 | `the profile has no login from the vault…`, `the profile's login has no 2FA code` | The admin links one, or sets the field, in the vault. |
 | 503 | `the vault couldn't be reached: …` | Try later. The admin sees why in Settings → Vault. |
