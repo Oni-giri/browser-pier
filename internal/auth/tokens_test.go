@@ -156,3 +156,37 @@ func TestTokensMadeInTheSameMillisecondListInOrder(t *testing.T) {
 		t.Fatalf("List order\n got %v\nwant %v", got, want)
 	}
 }
+
+func TestVaultFillsAreOffUntilTurnedOn(t *testing.T) {
+	ctx := context.Background()
+	s := NewTokens(openDB(t))
+	plain, secret, err := s.Create(ctx, "claude", true, nil)
+	if err != nil || plain.VaultFills {
+		t.Fatalf("Create = %+v, %v; want vault fills off", plain, err)
+	}
+	if got, err := s.Authenticate(ctx, secret); err != nil || got.VaultFills {
+		t.Fatalf("Authenticate = %+v, %v; want vault fills off", got, err)
+	}
+	on, _, err := s.CreateToken(ctx, NewToken{Name: "filler", All: true, VaultFills: true})
+	if err != nil || !on.VaultFills {
+		t.Fatalf("CreateToken = %+v, %v", on, err)
+	}
+	if got, err := s.Get(ctx, on.ID); err != nil || !got.VaultFills {
+		t.Fatalf("Get = %+v, %v; want vault fills on", got, err)
+	}
+	if err := s.SetVaultFills(ctx, on.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(ctx, on.ID); got.VaultFills {
+		t.Fatal("still on after SetVaultFills(false)")
+	}
+	if err := s.SetVaultFills(ctx, plain.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(ctx, plain.ID); !got.VaultFills {
+		t.Fatal("still off after SetVaultFills(true)")
+	}
+	if err := s.SetVaultFills(ctx, "t_missing", true); !errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("SetVaultFills(missing) = %v", err)
+	}
+}

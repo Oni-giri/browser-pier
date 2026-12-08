@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/cdp/cdptest"
+	"github.com/Oni-giri/browser-pier/internal/fence"
 )
 
 // browser fakes a browser whose pages answer with states (see pages).
@@ -267,4 +268,101 @@ func TestInsertReleasesOnCancel(t *testing.T) {
 	if len(input) != 2 || !strings.Contains(input[0], `"rawKeyDown"`) || !strings.Contains(input[1], `"keyUp"`) {
 		t.Errorf("input sent: %q", input)
 	}
+}
+
+func TestPick(t *testing.T) {
+	tab := func(id string, focused, visible bool) Page {
+		return Page{TargetID: id, Focused: focused, Visible: visible}
+	}
+	for _, c := range []struct {
+		name   string
+		pages  []Page
+		visual bool
+		want   string
+		err    error
+	}{
+		{"visual: the page with the keyboard", []Page{tab("a", false, true), tab("b", true, true)}, true, "b", nil},
+		{"visual: the address bar has it", []Page{tab("a", false, true)}, true, "", ErrNoKeyboard},
+		// hasFocus means nothing in API mode: the visible tab is the one.
+		{"api: the visible tab", []Page{tab("a", false, true), tab("b", true, false)}, false, "a", nil},
+		{"api: two visible tabs", []Page{tab("a", false, true), tab("b", false, true)}, false, "", ErrNoTab},
+		{"api: none visible", []Page{tab("a", true, false)}, false, "", ErrNoTab},
+		{"api: a page unread", []Page{tab("a", false, true), {TargetID: "b", Err: "deadline"}}, false, "", ErrUnread},
+	} {
+		p, err := Pick(c.pages, c.visual)
+		if p.TargetID != c.want || !errors.Is(err, c.err) {
+			t.Errorf("%s: %q %v, want %q %v", c.name, p.TargetID, err, c.want, c.err)
+		}
+	}
+}
+
+func TestReadSeesTheFieldNeverItsValue(t *testing.T) {
+	active := map[string]any{"tag": "input", "type": "password", "autocomplete": "current-password", "editable": true,
+		"name": "pw", "id": "password", "label": "Password", "placeholder": "", "max_length": -1, "rendered": true,
+		"form_origin": "https://a.example", "value_length": 3}
+	b, sock := browser(t, map[string]map[string]any{
+		"tab1": {"doc": "https://a.example/login", "origin": "https://a.example", "path": "/login", "visible": true, "focused": true, "active": active},
+		"tab2": {"doc": "about:blank", "origin": "null", "visible": false, "active": map[string]any{"tag": "body", "max_length": -1}},
+	})
+	pages, err := Read(context.Background(), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pages[0]
+	if p.Origin != "https://a.example" || p.Path != "/login" || p.Active.FormOrigin != "https://a.example" || p.Active.ValueLength != 3 ||
+		p.Active.Label != "Password" || !p.Active.Rendered || p.Active.MaxLength != -1 {
+		t.Errorf("tab1: %+v", p)
+	}
+	if got := fence.ClassifyCredentialField(p.Active.Field()); got != fence.CredentialPassword {
+		t.Errorf("classified %q", got)
+	}
+	if pages[1].Origin != "null" {
+		t.Errorf("tab2: %+v", pages[1])
+	}
+	for _, m := range b.Received() {
+		if m.Method == "Runtime.callFunctionOn" && !strings.Contains(string(m.Params), "value.length") {
+			t.Errorf("a read without the value's length: %s", m.Params)
+		}
+	}
+	clean(t, b)
+	// The scripts read a value's length and type only.
+	for i := strings.Index(activeElement, ".value"); i >= 0; {
+		rest := activeElement[i+len(".value"):]
+		if !strings.HasPrefix(rest, ".length") && !strings.HasPrefix(rest, " === 'string'") && !strings.HasPrefix(rest, "_length") {
+			t.Errorf("the script reads a value: …%s", activeElement[max(0, i-20):min(len(activeElement), i+30)])
+		}
+		next := strings.Index(rest, ".value")
+		if next < 0 {
+			break
+		}
+		i += len(".value") + next
+	}
+}
+
+func TestCheckAfter(t *testing.T) {
+	b, sock := browser(t, map[string]map[string]any{
+		"tab1": {"origin": "https://a.example", "doc": "https://a.example/login", "active": map[string]any{"editable": true, "value_length": 12}},
+	})
+	got, err := CheckAfter(context.Background(), sock, "tab1")
+	if err != nil || got != (After{Origin: "https://a.example", URL: "https://a.example/login", Editable: true, ValueLength: 12}) {
+		t.Fatalf("CheckAfter = %+v, %v", got, err)
+	}
+	for _, m := range b.Received() {
+		if strings.HasSuffix(m.Method, ".enable") || !readList.Allows(m.Method) || m.Method == "Target.getTargets" {
+			t.Errorf("sent %s", m.Method)
+		}
+	}
+	if in := clean(t, b); len(in) != 0 {
+		t.Errorf("sent input: %q", in)
+	}
+
+	// A page that never answers (a dialog) fails within the timeout and
+	// still detaches.
+	pageTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { pageTimeout = 2 * time.Second })
+	b, sock = browser(t, nil)
+	if _, err := CheckAfter(context.Background(), sock, "tab1"); err == nil {
+		t.Error("an unanswered read: no error")
+	}
+	clean(t, b)
 }

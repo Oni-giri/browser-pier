@@ -95,8 +95,10 @@ const (
 // network namespace of its own with no route out, so a compromised
 // browser process can't reach the container's network, and widens the
 // sandbox check to that nested shape: a browser from an older image would
-// keep Chromium on the container's network.
-const Spec = "21"
+// keep Chromium on the container's network; 22 adds the entrypoint's
+// POST /input/secret, which types a vault fill's value read from xdotool's
+// stdin (Visual mode): an older one answers 404, so no fill could type.
+const Spec = "22"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker

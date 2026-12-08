@@ -514,6 +514,7 @@ body.full-open{overflow:hidden}
 .refusal-sum p{margin:0}
 .log+.refusal-sum{margin-top:2px;padding-top:10px;border-top:1px solid var(--line-soft)}
 .log-title{color:var(--ink);overflow-wrap:anywhere;quotes:"“" "”"}
+.log-origin{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;font-size:12px;color:var(--ink-2)}
 
 /* Activity log page (PROJ-158) */
 .log-page{display:grid;gap:14px;max-width:880px}
@@ -644,6 +645,14 @@ body.handoff{background:radial-gradient(280px 190px at 50% -10px,rgba(47,107,255
 textarea.input{height:auto;padding:10px 12px;resize:vertical}
 .ho-row{display:flex;gap:8px;margin-top:12px}
 .ho-row .btn{flex:1;min-height:44px}
+/* A credential approval: what is asked, then Allow once, No, and I'll do it myself apart. */
+.ho-facts{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:14px 0 0;font-size:14px}
+.ho-facts dt{color:var(--ink-3)}
+.ho-facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.ho-origin{font-size:13px;overflow-wrap:anywhere}
+.ho-warn{margin:12px 0 0}
+.ho-approve .ho-row{margin-top:0}
+.ho-self{width:100%;min-height:44px;margin-top:16px}
 .ho-end{text-align:center;padding:32px 20px}
 .ho-end h1{margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-.4px}
 .ho-end p{margin:0 0 16px;color:var(--ink-2)}

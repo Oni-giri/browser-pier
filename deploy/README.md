@@ -58,7 +58,7 @@ The code keeps a stranger who reaches a fresh server first from claiming it.
 
 Next:
 - **Settings:** set a **handoff PIN**. Handoff links ask for it by default, and agents can't open one while it's unset.
-- **Agents:** create a token per agent. Tokens can also be managed from the command line: `docker compose exec browserpier browserpier token create NAME`.
+- **Agents:** create a token per agent. Tokens can also be managed from the command line: `docker compose exec browserpier browserpier token create NAME [-profiles a,b] [-vault-fills]`, `token list`, `token revoke ID`. `-vault-fills` lets the agent ask you to fill passwords and 2FA codes from the vault (Settings → Vault), each use approved by you; it is off by default, and `token set ID -vault-fills=true|false` changes it later. Turning it off cancels the token's open approvals within seconds.
 - **On a public server:** turn on [two-step sign-in](#two-step-sign-in).
 
 ## Two-step sign-in

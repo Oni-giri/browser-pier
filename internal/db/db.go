@@ -197,6 +197,17 @@ var migrations = []string{
 		UNIQUE (profile_name, label COLLATE NOCASE)
 	);
 	ALTER TABLE sessions ADD COLUMN password_manager_disabled INTEGER NOT NULL DEFAULT 0;`,
+
+	// Vault fills: whether an agent token may ask for a login to be
+	// filled from the vault (off until the admin turns it on), and, for a
+	// credential approval, the token that asked, the field, the vault
+	// item checked and the person's choice ('' until they make one: allow,
+	// no or self). Never a value.
+	`ALTER TABLE agent_tokens ADD COLUMN vault_fills INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE handoffs ADD COLUMN token_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE handoffs ADD COLUMN field TEXT NOT NULL DEFAULT '';
+	ALTER TABLE handoffs ADD COLUMN item_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE handoffs ADD COLUMN choice TEXT NOT NULL DEFAULT '';`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

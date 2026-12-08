@@ -14,9 +14,10 @@ import (
 
 // RegisterSecret records a value BrowserPier itself typed into a live
 // session's page, one the agent must never see, so that every answer to
-// agents and the activity log hide it (PROJ-125, internal/scrub). PROJ-57's
-// vault fills will call it; until then only tests do. There is no REST or
-// MCP way to reach it: an agent knows what it typed itself.
+// agents and the activity log hide it (PROJ-125, internal/scrub). A
+// credential fill calls it through TypeSecret, before the first keystroke.
+// There is no REST or MCP way to reach it: an agent knows what it typed
+// itself.
 //
 // The value is kept in memory only, never logged or stored, and goes when
 // the session ends. It stays through a handoff or a person taking control:

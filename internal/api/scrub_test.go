@@ -25,8 +25,8 @@ func (r routeRecorder) Handle(pattern string, h http.Handler) { r[pattern] = h }
 
 // unscrubbedExempt are the routes allowed past the scrub, and why.
 var unscrubbedExempt = map[string]string{
-	"GET /cdp/{profile}":           "raw CDP is full control of the browser: it can read any field (SPEC §11)",
-	"GET /cdp/{profile}/{path...}": "the same CDP proxy's /json endpoints",
+	"GET /cdp/{profile}":           "the CDP relay scrubs the browser's messages itself (relayCDP)",
+	"GET /cdp/{profile}/{path...}": "the same CDP proxy's /json endpoints, scrubbed by cdpJSON",
 }
 
 // unscrubbed lists the routes that aren't agent routes and aren't exempt,

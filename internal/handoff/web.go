@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/picker"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
@@ -147,6 +148,7 @@ func (w *Web) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /h/{token}/offer", w.offer)
 	mux.HandleFunc("GET /h/{token}/status", w.status)
 	mux.HandleFunc("POST /h/{token}/finish", w.finish)
+	mux.HandleFunc("POST /h/{token}/approve", w.approve)
 	mux.HandleFunc("GET /h/{token}/chooser", w.chooser(func(p *picker.Picker) chooserRoute { return p.Show }))
 	mux.HandleFunc("POST /h/{token}/chooser", w.chooser(func(p *picker.Picker) chooserRoute { return p.Answer }))
 	mux.HandleFunc("POST /h/{token}/chooser/upload", w.chooser(func(p *picker.Picker) chooserRoute { return p.Upload }))
@@ -158,7 +160,7 @@ func (w *Web) Register(mux *http.ServeMux) {
 }
 
 type view struct {
-	Step        string // pin, control, ending, other, ended
+	Step        string // pin, approve, control, ending, other, ended
 	H           Handoff
 	Token       string
 	Reason      string
@@ -174,6 +176,51 @@ type view struct {
 	// Records: the profile records agents' sessions (PROJ-23); the page
 	// says recording is paused while the person has control.
 	Records bool
+	// Approval is what a credential approval's page shows before the
+	// person answers.
+	Approval *approval
+}
+
+// approval is what a credential approval asks the person about: never a
+// value, nor the page's path or text.
+type approval struct {
+	// Label is the login's label, and Item the vault item's name, if
+	// the vault answers.
+	Label, Item string
+	Field       string // in words
+	// API: the session is in API mode, where the agent's own CDP client
+	// could read what is typed. Short: the value is a short numeric code.
+	API, Short bool
+}
+
+// approvalOf reads what h's page shows.
+func (w *Web) approvalOf(ctx context.Context, h Handoff) *approval {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	a := &approval{Field: FieldWords(h.Field), Short: h.Field == fence.CredentialTOTP}
+	if logins, err := w.m.Profiles().Logins(ctx, h.Profile); err == nil {
+		for _, l := range logins {
+			if l.ItemID == h.ItemID {
+				a.Label = l.Label
+			}
+		}
+	}
+	if w.svc.vault != nil {
+		if item, err := w.svc.vault.Summary(ctx, h.ItemID); err == nil {
+			a.Item = item.Name
+		}
+	}
+	if sess, err := w.m.Get(ctx, h.SessionID); err == nil {
+		a.API = sess.Mode == profiles.ModeAPI
+	}
+	return a
+}
+
+// controllable reports whether h's page may give its holder the browser:
+// always, but for a credential approval, only once the person chose to do
+// it themselves. Opening its link gives nothing but the question.
+func controllable(h Handoff) bool {
+	return h.Reason != Credential || h.Choice == ChoiceSelf
 }
 
 func (w *Web) render(rw http.ResponseWriter, r *http.Request, status int, v view) {
@@ -321,6 +368,15 @@ func (w *Web) show(rw http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if isHolder && !controllable(h) {
+		if h.Choice != "" {
+			// Allowed or refused: its end is a moment away.
+			w.renderEnding(rw, r, http.StatusOK, h, token)
+			return
+		}
+		w.render(rw, r, http.StatusOK, view{Step: "approve", H: h, Token: token, Approval: w.approvalOf(r.Context(), h)})
+		return
+	}
 	if isHolder {
 		v := view{Step: "control", H: h, Token: token, Width: 16, Height: 10}
 		if p, err := w.m.Profiles().Get(r.Context(), h.Profile); err == nil {
@@ -466,7 +522,7 @@ func (w *Web) ice(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
 		return
 	}
-	if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) {
+	if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) || !controllable(h) {
 		http.Error(rw, "this link isn't open here", http.StatusForbidden)
 		return
 	}
@@ -488,7 +544,7 @@ func (w *Web) offer(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
 		return
 	}
-	if err != nil || h.Status.Final() {
+	if err != nil || h.Status.Final() || !controllable(h) {
 		http.Error(rw, "this link isn't open here", http.StatusForbidden)
 		return
 	}
@@ -564,7 +620,7 @@ func (w *Web) chooser(route func(*picker.Picker) chooserRoute) http.HandlerFunc 
 			http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
 			return
 		}
-		if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) {
+		if err != nil || h.Status.Final() || w.svc.isEnding(h.ID) || !controllable(h) {
 			http.Error(rw, "This link isn't open here.", http.StatusForbidden)
 			return
 		}
@@ -637,6 +693,11 @@ func (w *Web) finish(rw http.ResponseWriter, r *http.Request) {
 		w.render(rw, r, http.StatusForbidden, view{Step: "other", H: h})
 		return
 	}
+	if !controllable(h) {
+		// A credential approval is answered (approve), not handed back.
+		http.Redirect(rw, r, "/h/"+url.PathEscape(r.PathValue("token")), http.StatusSeeOther)
+		return
+	}
 	r.Body = http.MaxBytesReader(rw, r.Body, 8<<10)
 	status := Done
 	if r.PostFormValue("status") == string(Cant) {
@@ -660,6 +721,61 @@ func (w *Web) finish(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.render(rw, r, http.StatusOK, view{Step: "ended", Ended: ended(h), H: h})
+}
+
+// approve records the person's answer to a credential approval: Allow
+// once (BrowserPier fills the field, then the approval ends), No, or I'll
+// do it myself, after which the page gives them control as any handoff's
+// does. Only the browser holding the link answers; the first answer
+// counts.
+func (w *Web) approve(rw http.ResponseWriter, r *http.Request) {
+	h, token, ok := w.load(rw, r)
+	if !ok {
+		return
+	}
+	if h.Reason != Credential {
+		http.Error(rw, "this link doesn't ask for an answer", http.StatusNotFound)
+		return
+	}
+	isHolder, ok := w.checkHolder(rw, r, h)
+	if !ok {
+		return
+	}
+	if !isHolder {
+		w.render(rw, r, http.StatusForbidden, view{Step: "other", H: h})
+		return
+	}
+	r.Body = http.MaxBytesReader(rw, r.Body, 1<<10)
+	var err error
+	switch Choice(r.PostFormValue("choice")) {
+	case ChoiceSelf:
+		if err = w.svc.DoItMyself(r.Context(), h); err == nil {
+			http.Redirect(rw, r, "/h/"+url.PathEscape(token), http.StatusSeeOther)
+			return
+		}
+	case ChoiceNo:
+		h, err = w.svc.Decline(r.Context(), h)
+	case ChoiceAllow:
+		h, err = w.svc.AllowOnce(r.Context(), h)
+	default:
+		http.Error(rw, "choice: want allow, no or self", http.StatusBadRequest)
+		return
+	}
+	switch {
+	case errors.Is(err, ErrChosen):
+		// Answered already, here or by the token losing its right to ask.
+		http.Redirect(rw, r, "/h/"+url.PathEscape(token), http.StatusSeeOther)
+	case errors.Is(err, ErrClosing) || ShuttingDown(r.Context()):
+		http.Error(rw, "BrowserPier is shutting down. Reload in a moment.", http.StatusServiceUnavailable)
+	case errors.Is(err, ErrHandingBack) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		if r.Context().Err() == nil {
+			w.renderEnding(rw, r, http.StatusServiceUnavailable, h, token)
+		}
+	case err != nil:
+		http.Error(rw, "something went wrong", http.StatusInternalServerError)
+	default:
+		w.render(rw, r, http.StatusOK, view{Step: "ended", Ended: ended(h), H: h})
+	}
 }
 
 // attempts ends several lockout attempts the same way.

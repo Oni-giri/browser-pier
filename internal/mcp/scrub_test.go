@@ -54,6 +54,7 @@ var toolArgs = map[string]map[string]any{
 	"request_handoff":  {"session_id": "s1", "reason": "captcha", "detail": "Solve it"},
 	"wait_for_handoff": {"handoff_id": "h1", "seconds": 1},
 	"cancel_handoff":   {"handoff_id": "h1"},
+	"fill_credential":  {"session_id": "s1", "field": "password"},
 	"call_status":      {"session_id": "s1", "call_id": "c1"},
 	"session_status":   {"session_id": "s1"},
 	"read_docs":        {"query": "handoff"},
@@ -106,7 +107,8 @@ func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"text": text, "error": s, "name": s, "id": s, "profile": s, "mode": "api", "state": s, "status": s,
 		"cdp_url": s, "live_view_url": s, "url": s, "path": s, "note": s, "message": s, "origin": s, "reason": s,
-		"in_use_by": []string{s}, "profiles": []map[string]any{{"name": s, "status": s, "default_mode": s, "session_id": s}},
+		"in_use_by": []string{s}, "profiles": []map[string]any{{"name": s, "status": s, "default_mode": s, "session_id": s, "login": []map[string]any{{"label": s, "password": true}}}},
+		"handoff": map[string]any{"id": s, "status": s, "url": s, "origin": s, "message": s}, "prompt": s,
 		"files": []map[string]any{{"name": s, "size": 3}}, "kind": s,
 		"watches": []map[string]any{{"id": s, "kind": s, "text": s}},
 		"events":  []map[string]any{{"cursor": 2, "watch_id": s, "kind": s, "event": s, "what": s, "screenshot_missing": s}}, "cursor": 2,

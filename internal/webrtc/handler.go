@@ -196,6 +196,8 @@ func (h *Handler) Offer(w http.ResponseWriter, r *http.Request, profile string, 
 				msg = "Control was handed back meanwhile. Try again."
 			case errors.Is(err, sessions.ErrHandoffEnded):
 				msg = "This request for help has ended."
+			case errors.Is(err, sessions.ErrFillHeld):
+				msg = "BrowserPier is filling a login. Try again in a moment."
 			case errors.Is(err, sessions.ErrNoHolder):
 				h.log.Error("a live view offered control with no holder", "profile", profile)
 				msg, code = "Couldn't take control: this live view says nobody's taking it.", http.StatusInternalServerError
@@ -401,6 +403,8 @@ func (v *viewer) message(msg []byte, reply func(string)) {
 			say(map[string]any{"type": "error", "msg": "Control was handed back meanwhile. Try again."})
 		case errors.Is(err, sessions.ErrHandoffEnded):
 			say(map[string]any{"type": "error", "msg": "This request for help has ended."})
+		case errors.Is(err, sessions.ErrFillHeld):
+			say(map[string]any{"type": "error", "msg": "BrowserPier is filling a login. Try again in a moment."})
 		case errors.Is(err, sessions.ErrNoHolder):
 			v.h.log.Error("a live view took control with no holder", "session", v.session)
 			say(map[string]any{"type": "error", "msg": "Couldn't take control: this live view says nobody's taking it."})

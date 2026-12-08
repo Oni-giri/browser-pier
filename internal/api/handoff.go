@@ -16,12 +16,14 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
-// SetHandoffs enables the handoff routes.
+// SetHandoffs enables the handoff routes. Call it before the API serves
+// or WatchRevocations starts.
 func (a *API) SetHandoffs(svc *handoff.Service) { a.handoffs = svc }
 
 func (a *API) registerHandoffs(mux Router) {
 	t := a.agent
 	mux.Handle("POST /api/sessions/{id}/handoff", t(a.createHandoff))
+	mux.Handle("POST /api/sessions/{id}/credential", t(a.fillCredential))
 	mux.Handle("GET /api/handoffs/{id}", t(a.getHandoff))
 	mux.Handle("DELETE /api/handoffs/{id}", t(a.withdrawHandoff))
 }
@@ -30,8 +32,9 @@ type handoffJSON struct {
 	ID        string    `json:"id"`
 	Session   string    `json:"session_id"`
 	Profile   string    `json:"profile"`
-	Status    string    `json:"status"` // pending, done, cant, cancelled, expired
+	Status    string    `json:"status"` // pending, done, cant, cancelled, expired; filled, refused, fill_failed
 	Reason    string    `json:"reason"`
+	Field     string    `json:"field,omitempty"` // a credential approval's
 	Policy    string    `json:"policy"`
 	Origin    string    `json:"origin,omitempty"`
 	URL       string    `json:"url,omitempty"` // only when created
@@ -50,9 +53,18 @@ type handoffJSON struct {
 }
 
 func handoffOut(h handoff.Handoff) handoffJSON {
-	out := handoffJSON{ID: h.ID, Session: h.SessionID, Profile: h.Profile, Status: string(h.Status), Reason: string(h.Reason),
+	out := handoffJSON{ID: h.ID, Session: h.SessionID, Profile: h.Profile, Status: string(h.Status), Reason: string(h.Reason), Field: string(h.Field),
 		Policy: string(h.Policy), Origin: h.Origin, ExpiresAt: h.ExpiresAt, Note: h.Note, UntilURL: h.UntilURL, Reached: h.Auto, Notified: h.Notified}
+	field := handoff.FieldWords(h.Field)
 	switch {
+	case h.Reason == handoff.Credential && h.Status == handoff.Pending:
+		out.Message = "Send the URL to the person through your own channel, then wait on GET /api/handoffs/{id}?wait=900. They allow the fill once, say no, or do it themselves; you are paused meanwhile and never see the " + field + "."
+	case h.Status == handoff.Filled:
+		out.Message = "BrowserPier filled the " + field + " for " + h.Origin + "; you can't read it, and it is hidden from what you read. The page may have changed: re-read it before acting."
+	case h.Status == handoff.Refused:
+		out.Message = "The person said no: nothing was filled. Don't ask again for this; carry on without it, or stop and report back."
+	case h.Status == handoff.FillFailed:
+		out.Message = "The fill failed (" + h.Note + "). The page may have changed: re-read it before acting."
 	case h.Status == handoff.Done && h.Auto:
 		out.Message = "The tab in front reached the address you gave in until_url, so the handoff ended without the person tapping Done. The page may have changed: re-read it before acting."
 	case h.Status == handoff.Pending && h.Notified:

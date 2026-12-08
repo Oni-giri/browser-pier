@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/notify"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
@@ -38,10 +39,16 @@ const (
 	FileUpload     Reason = "file_upload"
 	Review         Reason = "review" // check before the agent continues
 	ManualStep     Reason = "manual_step"
+	// Credential asks the person to approve a login from the vault being
+	// filled (credential.go). Only BrowserPier opens one: an agent asks
+	// with RequestCredential, never with this reason.
+	Credential Reason = "credential"
 )
 
+//nolint:gosec // reasons' labels, not credentials
 var reasons = map[Reason]string{
 	SensitiveInput: "Sign-in or payment", Captcha: "CAPTCHA", FileUpload: "File upload", Review: "Review", ManualStep: "Manual step",
+	Credential: "Login from the vault",
 }
 
 // Label is the reason in words.
@@ -56,6 +63,11 @@ const (
 	Cant      Status = "cant"      // the person couldn't do it
 	Cancelled Status = "cancelled" // five wrong PINs, or the browser stopped
 	Expired   Status = "expired"   // nobody came within 15 minutes
+	// A credential approval's ends besides those (credential.go): filled
+	// once allowed, refused by the person, or allowed and the fill failed.
+	Filled     Status = "filled"
+	Refused    Status = "refused"
+	FillFailed Status = "fill_failed"
 )
 
 // Final reports whether the handoff is over.
@@ -105,6 +117,13 @@ type Handoff struct {
 	// Notified, set by Open only, says a handoff.requested event was
 	// queued for the admin's webhook: queued, not delivered.
 	Notified bool
+	// A credential approval's (credential.go): the token that asked, the
+	// field, the vault item checked and the person's choice ("" until
+	// they make one). Origin is then the origin the field was checked on.
+	TokenID string
+	Field   fence.CredentialKind
+	ItemID  string
+	Choice  Choice
 }
 
 // Service creates and tracks handoffs.
@@ -132,6 +151,14 @@ type Service struct {
 	// waits for the browser's hand-back (sessions.HandBackWait; tests
 	// shorten it).
 	handBackWait time.Duration
+	// vault reads the logins credential approvals fill, and tokenFills
+	// says whether a token may still ask for one (SetCredentials); nil
+	// refuses them. fills are each profile's recent fill requests, under
+	// fillsMu (credential.go).
+	vault      Vault
+	tokenFills func(ctx context.Context, tokenID string) (bool, error)
+	fillsMu    sync.Mutex
+	fills      map[string][]time.Time
 
 	mu      sync.Mutex
 	waiters map[string][]chan struct{}
@@ -256,8 +283,26 @@ func (s *Service) Create(ctx context.Context, sessionID, agent string, reason Re
 
 // Open opens a handoff for a running session and pauses the agent
 // (Needs help closes its connections). It returns the handoff and the
-// link's token, which is not stored.
+// link's token, which is not stored. An agent can't ask for a credential
+// approval this way (ErrBadReason): RequestCredential opens those.
 func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) {
+	if r.Reason == Credential {
+		return Handoff{}, "", ErrBadReason
+	}
+	return s.open(ctx, r, nil)
+}
+
+// credentialOpen is what a credential approval stores besides a
+// handoff's own (RequestCredential).
+type credentialOpen struct {
+	tokenID string
+	field   fence.CredentialKind
+	itemID  string
+	origin  string
+}
+
+// open is Open, and RequestCredential's with cred.
+func (s *Service) open(ctx context.Context, r Request, cred *credentialOpen) (Handoff, string, error) {
 	sessionID, agent, reason, detail, require := r.SessionID, r.Agent, r.Reason, r.Detail, r.Require
 	if _, ok := reasons[reason]; !ok {
 		return Handoff{}, "", ErrBadReason
@@ -295,8 +340,13 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 	now := s.now().Truncate(time.Millisecond)
 	h := Handoff{
 		ID: "h_" + randomToken()[:16], SessionID: sessionID, Profile: sess.Profile, Agent: agent,
-		Reason: reason, Detail: detail, Origin: s.pageOrigin(ctx, sess.Profile),
+		Reason: reason, Detail: detail,
 		Policy: Stricter(p.HandoffPolicy, require), Status: Pending, UntilURL: until, CreatedAt: now, ExpiresAt: now.Add(Lifetime),
+	}
+	if cred != nil {
+		h.TokenID, h.Field, h.ItemID, h.Origin = cred.tokenID, cred.field, cred.itemID, cred.origin
+	} else {
+		h.Origin = s.pageOrigin(ctx, sess.Profile)
 	}
 	token := randomToken()
 	// The browser goes to Needs help for this handoff alone first: it
@@ -316,10 +366,10 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 	// (runEnd), which frees the browser for the next handoff: agents are
 	// told of them in order.
 	s.mu.Lock()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch, token_id, field, item_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.ID, h.SessionID, h.Profile, h.Agent, h.Reason, h.Detail, h.Origin, h.Policy, h.Status, hash(token),
-		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch)
+		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch, h.TokenID, h.Field, h.ItemID)
 	if err == nil {
 		s.m.TellHandoff(sessionID, sessions.HandoffOpened)
 	} else {
@@ -416,14 +466,14 @@ func Origin(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-const columns = `id, session_id, profile, agent, reason, detail, origin, policy, status, note, pin_failures, created_at, expires_at, browser_hash, until_url, auto_done, help_epoch`
+const columns = `id, session_id, profile, agent, reason, detail, origin, policy, status, note, pin_failures, created_at, expires_at, browser_hash, until_url, auto_done, help_epoch, token_id, field, item_id, choice`
 
 func scan(row interface{ Scan(...any) error }) (Handoff, error) {
 	var h Handoff
 	var created, expires int64
 	var browser string
 	err := row.Scan(&h.ID, &h.SessionID, &h.Profile, &h.Agent, &h.Reason, &h.Detail, &h.Origin, &h.Policy, &h.Status, &h.Note,
-		&h.PINFailures, &created, &expires, &browser, &h.UntilURL, &h.Auto, &h.helpEpoch)
+		&h.PINFailures, &created, &expires, &browser, &h.UntilURL, &h.Auto, &h.helpEpoch, &h.TokenID, &h.Field, &h.ItemID, &h.Choice)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Handoff{}, ErrNotFound
 	}
@@ -489,7 +539,8 @@ func (s *Service) Pending(ctx context.Context) ([]Handoff, error) {
 }
 
 // Stats counts the handoffs asked for since a time, and the median time
-// people took to answer the ones they did (done or can't).
+// people took to answer the ones they did: done or can't, or a credential
+// approval allowed (filled or fill_failed) or refused.
 func (s *Service) Stats(ctx context.Context, since time.Time) (count int, median time.Duration, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT status, finished_at - created_at FROM handoffs WHERE created_at >= ?`, since.UnixMilli())
 	if err != nil {
@@ -504,7 +555,8 @@ func (s *Service) Stats(ctx context.Context, since time.Time) (count int, median
 			return 0, 0, err
 		}
 		count++
-		if status == Done || status == Cant { // a person answered
+		switch status {
+		case Done, Cant, Filled, FillFailed, Refused: // a person answered
 			took = append(took, ms)
 		}
 	}
@@ -730,7 +782,12 @@ func (s *Service) endSaying(ctx context.Context, h Handoff, status Status, note 
 // waits for that, no longer than ctx: if ctx ends first it returns
 // ErrHandingBack, and the end goes on without it.
 func (s *Service) endWith(ctx context.Context, h Handoff, status Status, note string, how endHow, logLine string, tell notify.Kind) (Handoff, error) {
-	e, cur, err := s.startEnd(h, endAs{status: status, note: note, how: how, logLine: logLine, tell: tell})
+	return s.end(ctx, h, endAs{status: status, note: note, how: how, logLine: logLine, tell: tell})
+}
+
+// end is endWith, as as says.
+func (s *Service) end(ctx context.Context, h Handoff, as endAs) (Handoff, error) {
+	e, cur, err := s.startEnd(h, as)
 	if e == nil || err != nil {
 		return cur, err
 	}
@@ -757,6 +814,11 @@ type endAs struct {
 	logLine string
 	tell    notify.Kind
 	stopped bool
+	// origin, if set, goes with logLine as the entry's own field
+	// (sessions.NoteFill), and attention marks the entry: a credential
+	// approval's end.
+	origin    string
+	attention bool
 }
 
 // ending is a handoff's end under way: done closes once it is over, with
@@ -893,7 +955,11 @@ func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
 		// A handoff cancelled because its browser stopped ends after the
 		// session, where this does nothing: the session's own end says so
 		// (sessions, "Help request cancelled: the browser stopped").
-		s.m.NoteHandoff(h.SessionID, logNote)
+		if as.origin != "" {
+			s.m.NoteFill(h.SessionID, h.Agent, logNote, as.origin, as.attention)
+		} else {
+			s.m.NoteHandoff(h.SessionID, logNote)
+		}
 		s.log.Info("handoff finished", "handoff", h.ID, "profile", h.Profile, "status", as.status, "until_url_reached", h.Auto)
 	}
 	// Only the end whose update ended the handoff tells the webhook,
@@ -956,10 +1022,13 @@ const (
 
 // finishedNotes are what the agent log says when a handoff ends.
 var finishedNotes = map[Status]string{
-	Done:      "Handed back: done",
-	Cant:      "Handed back: couldn't do it",
-	Cancelled: "Help request cancelled",
-	Expired:   "Help request expired",
+	Done:       "Handed back: done",
+	Cant:       "Handed back: couldn't do it",
+	Cancelled:  "Help request cancelled",
+	Expired:    "Help request expired",
+	Filled:     "Filled from the vault",
+	Refused:    "Refused credential fill",
+	FillFailed: "Fill failed",
 }
 
 func (s *Service) wake(id string) {

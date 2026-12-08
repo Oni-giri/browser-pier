@@ -17,12 +17,13 @@ Work is tracked in GitHub Issues on `Oni-giri/browser-pier` (`v1.1`, `later`, `o
 ## Rules every change must keep
 
 - Browser containers publish **no ports**. CDP, the stream and the visual endpoints go only through the orchestrator, behind token checks.
-- **In Visual mode, no CDP client stays attached to the page.** Input goes through xdotool, and the stream comes from the X display.
+- **In Visual mode, no CDP client stays attached to the page.** Input goes through xdotool, and the stream comes from the X display. The one narrow exception is a vault fill's own check: read-only, attached only for the couple of seconds it reads, and only for a fill a person is asked to approve (SPEC §3).
 - **No fingerprint spoofing.** Each profile keeps one real, stable browser.
 - Chromium keeps its sandbox. Never use `--no-sandbox`.
 - Chromium runs with `--password-store=basic` and is closed **gracefully** before its container stops, so logins aren't lost.
 - One running session per profile. A second request attaches to the existing one.
-- Agents can **raise** a handoff's security level but never lower it. Handoff links are single-use, last 15 minutes and give control of one browser only.
+- Agents can **raise** a handoff's security level but never lower it. Handoff links are single-use, last 15 minutes and give control of one browser only. A credential approval's link is never link-only and gives no control until the person chooses "I'll do it myself".
+- **Vault secrets never reach an agent, a log, a URL or a command line.** A value is read from the vault per use, registered as the session's secret (`sessions.Manager.RegisterSecret`) before the first keystroke, typed from xdotool's stdin or `Input.insertText`, and never put in an error, the database, an export or the activity log.
 - Every piece of page-derived text returned to an agent goes through the untrusted-content fence (`internal/fence`).
 - Tokens, the PIN and the admin password are hashed at rest and never logged. The exception is the webhook secret (and its URL), which must stay usable: stored as it is, like proxy passwords, and never logged.
 - The orchestrator only starts containers from BrowserPier's own browser image.

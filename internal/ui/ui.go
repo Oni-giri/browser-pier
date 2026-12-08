@@ -215,6 +215,7 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("GET /agents", admin(u.agentsPage))
 	mux.Handle("POST /agents/tokens", admin(u.createToken))
 	mux.Handle("POST /agents/tokens/{id}/revoke", admin(u.revokeToken))
+	mux.Handle("POST /agents/tokens/{id}/edit", admin(u.editToken))
 	mux.Handle("GET /settings", admin(u.settingsPage))
 	mux.Handle("POST /settings", admin(u.saveSettings))
 	mux.Handle("POST /settings/pin", admin(u.savePIN))
