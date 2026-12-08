@@ -58,6 +58,16 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/content" \
 | 404 | `no such session` | Start the browser first. |
 | 409 | `Markdown, readability text and PDF read the page over CDP, which nothing may attach to in Visual mode. Use format screenshot, or restart the browser with mode api` | Use `"format": "screenshot"`, or restart the browser in API mode (`outline` answers `the page tools are for API-mode sessions; this one is in Visual mode…`). |
 
+### Outline order
+
+`outline` (and `snapshot`) spends its `max_chars` budget in this order, controls before text in each:
+
+1. `-- in the open dialog --`: an open modal.
+2. `-- on top of the page --`: controls in a `position: fixed` box, such as a cookie bar, or in an open popover. Fixed headers and navigation (`<header>`, `<nav>`, role `banner` or `navigation`) and `position: sticky` bars don't count. At most 8 controls per box and 16 in all; the rest appear in the next tiers.
+3. `-- in view --`: what is in the viewport.
+4. `-- in the main content --`: the `main` landmark.
+5. `-- elsewhere --`: the rest.
+
 ## The page envelope
 
 *Since 0.7.* Page-reading responses (`snapshot`, `page_content` with `outline`, `markdown` or `readability`, `find`, `act` snapshots and outline diffs) wrap page metadata and content in XML tags inside the untrusted-content fence:

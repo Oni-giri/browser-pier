@@ -1,6 +1,7 @@
 package pagetools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -40,11 +41,13 @@ type fnode struct {
 	paint   int
 	// cursor is the node's own cursor ("" inherits its parent's, as the
 	// computed style does; auto at the top).
-	cursor  string
-	value   *string // the DOM snapshot's inputValue
-	kids    []*fnode
-	backend int64
-	parent  *fnode
+	cursor string
+	// position is the computed position ("" for static).
+	position string
+	value    *string // the DOM snapshot's inputValue
+	kids     []*fnode
+	backend  int64
+	parent   *fnode
 
 	// An iframe's document: docURL if it is in the page's process,
 	// remoteURL if out of it (a target of its own, as from another site).
@@ -536,7 +539,7 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 			var st []int
 		styles:
 			for _, name := range names {
-				v := map[string]string{"display": n.display, "visibility": n.visib, "pointer-events": n.pointer, "z-index": n.zIndex, "cursor": cursor}
+				v := map[string]string{"display": n.display, "visibility": n.visib, "pointer-events": n.pointer, "z-index": n.zIndex, "cursor": cursor, "position": cmp.Or(n.position, "static")}
 				val, ok := v[name.(string)]
 				switch {
 				case !ok:

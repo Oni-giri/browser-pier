@@ -23,14 +23,15 @@ const maxDOMNodes = 60000
 
 // Tiers, in the order the snapshot's budget is spent.
 const (
-	tierModal = iota // inside an open modal
+	tierModal   = iota // inside an open modal
+	tierOverlay        // in a position:fixed box or an open popover (overlayBoxes)
 	tierViewport
 	tierMain
 	tierRest
 	nTiers
 )
 
-var tierNames = [nTiers]string{"in the open dialog", "in view", "in the main content", "elsewhere"}
+var tierNames = [nTiers]string{"in the open dialog", "on top of the page", "in view", "in the main content", "elsewhere"}
 
 // item is one line of a page read: a control, an iframe marker or a run
 // of text.
@@ -94,8 +95,12 @@ var controlRoles = map[string]bool{
 // snapshotStyles are the computed styles asked of DOMSnapshot.captureSnapshot, in order:
 // display and visibility first, as dom.shown expects; pointer-events and
 // z-index tell an iframe that clicks would land on (see markCovered);
-// cursor tells a control built from a div (styleCursor, findGenerics).
-var snapshotStyles = []string{"display", "visibility", "pointer-events", "z-index", "cursor"}
+// cursor tells a control built from a div (styleCursor, findGenerics);
+// position finds a box fixed on top of the page (overlayBoxes).
+var snapshotStyles = []string{"display", "visibility", "pointer-events", "z-index", "cursor", "position"}
+
+// stylePosition is position's place in snapshotStyles.
+const stylePosition = 5
 
 type rareStrings struct {
 	Index []int `json:"index"`
@@ -721,6 +726,61 @@ func (c *call) resolveFrames(ctx context.Context, frames []frameRef) {
 	}
 }
 
+// Caps on the overlay tier, so a page whose CSS fixes everything in place
+// can't take the budget ahead of what is in view: a box's first few
+// controls, and so many in all. Past them, a control is in the tier it
+// would be in otherwise, listed once all the same.
+const (
+	maxOverlayPerBox = 8
+	maxOverlay       = 16
+)
+
+// overlayBoxes finds, in one pass over the DOM snapshot (a parent comes
+// before its children), the box on top of the page that each node is in:
+// an element with position:fixed, or an open popover (a closed one isn't
+// laid out). A node's entry is its box's index + 1; 0 or less for none.
+// A cookie bar or a chat prompt is such a box, often at the end of the
+// document, where a long page's budget would never reach it. A fixed
+// header or navigation isn't (it would come first on every page): nothing
+// inside <header>, <nav> or an element whose role is banner or navigation
+// is in a box, whatever its position. position:sticky isn't fixed.
+func overlayBoxes(d *dom) []int32 {
+	nodes := d.s.Documents[0].Nodes
+	in := make([]int32, len(nodes.ParentIndex))
+	for i, p := range nodes.ParentIndex {
+		if p >= 0 && p < i {
+			in[i] = in[p]
+		}
+		if in[i] < 0 || i >= len(nodes.NodeType) || nodes.NodeType[i] != 1 {
+			continue
+		}
+		tag := localName(d.name(i))
+		role, _ := d.attr(i, "role")
+		switch {
+		case tag == "header" || tag == "nav" || barRole(firstToken(cutBytes(role, 64))):
+			in[i] = -1
+		case in[i] == 0 && (d.style(i, stylePosition) == "fixed" || d.attrIdx(i, "popover") >= 0):
+			if _, ok := d.shown(i); ok {
+				in[i] = int32(i) + 1
+			}
+		}
+	}
+	return in
+}
+
+// barRole reports whether an element with role r is a page's banner or
+// navigation, which the overlay tier leaves out.
+func barRole(r string) bool { return r == "banner" || r == "navigation" }
+
+// firstToken is a role attribute's first token, in lower case: the role
+// the browser uses when it knows it.
+func firstToken(s string) string {
+	if f := strings.Fields(s); len(f) > 0 {
+		return strings.ToLower(f[0])
+	}
+	return ""
+}
+
 func intersects(box, view [4]float64) bool {
 	return box[0] < view[0]+view[2] && box[0]+box[2] > view[0] && box[1] < view[1]+view[3] && box[1]+box[3] > view[1]
 }
@@ -757,10 +817,12 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 	budget := textBudget{left: maxPageText}
 	groups := map[int]*group{}
 	prunedAt := map[int]int{} // a generic the AX tree leaves out: its item's index + 1
+	boxes := overlayBoxes(d)
+	perBox, overlays := map[int32]int{}, 0
 	visited := 0
 	var stop error
-	var walk func(n *axNode, tier int, inMain, inControl bool, grp int, label int64, gen int)
-	walk = func(n *axNode, tier int, inMain, inControl bool, grp int, label int64, gen int) {
+	var walk func(n *axNode, tier int, inMain, inControl, inBar bool, grp int, label int64, gen int)
+	walk = func(n *axNode, tier int, inMain, inControl, inBar bool, grp int, label int64, gen int) {
 		if visited++; visited%checkEvery == 0 && stop == nil {
 			stop = ctx.Err()
 		}
@@ -787,6 +849,9 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 		if !n.Ignored && role == "main" {
 			inMain = true
 		}
+		if !n.Ignored && barRole(role) {
+			inBar = true
+		}
 		tierOf := func(box [4]float64) int {
 			switch {
 			case tier == tierModal:
@@ -798,9 +863,24 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 			}
 			return tierRest
 		}
+		// lineTier is a control's or an iframe's tier: the overlay's while
+		// its box and the tier have room (maxOverlayPerBox, maxOverlay),
+		// unless it is in the open modal.
+		lineTier := func(ni int, box [4]float64) int {
+			t := tierOf(box)
+			if t == tierModal || inBar || ni < 0 || ni >= len(boxes) || boxes[ni] <= 0 {
+				return t
+			}
+			if b := boxes[ni]; perBox[b] < maxOverlayPerBox && overlays < maxOverlay {
+				perBox[b]++
+				overlays++
+				return tierOverlay
+			}
+			return t
+		}
 		addGeneric := func(gi int, backend int64) int {
 			box, _ := d.shown(gi)
-			it := item{control: true, backend: backend, role: "generic", name: gs.names[gi], tier: tierOf(box)}
+			it := item{control: true, backend: backend, role: "generic", name: gs.names[gi], tier: lineTier(gi, box)}
 			if grp != 0 {
 				it.group = grp
 				groups[grp].controls++
@@ -815,12 +895,12 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 		case n.Ignored || !hasDOM:
 		case role == "Iframe" || role == "iframe":
 			if box, ok := d.shown(ni); ok {
-				out = append(out, item{iframe: true, backend: n.Backend, role: "iframe", name: docFrameOrigin(d, ni), tier: tierOf(box)})
+				out = append(out, item{iframe: true, backend: n.Backend, role: "iframe", name: docFrameOrigin(d, ni), tier: lineTier(ni, box)})
 			}
 			return // its document isn't read
 		case controlRoles[role] && !inControl:
 			if box, ok := d.shown(ni); ok {
-				it := control(n, role, d, ni, tierOf(box))
+				it := control(n, role, d, ni, lineTier(ni, box))
 				if grp != 0 {
 					it.group = grp
 					groups[grp].controls++
@@ -871,13 +951,13 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 		}
 		for _, id := range n.ChildIDs {
 			if c := byID[id]; c != nil {
-				walk(c, tier, inMain, inControl, grp, label, gen)
+				walk(c, tier, inMain, inControl, inBar, grp, label, gen)
 			}
 		}
 	}
 	for i := range nodes {
 		if nodes[i].ParentID == "" {
-			walk(&nodes[i], tierRest, false, false, 0, 0, 0)
+			walk(&nodes[i], tierRest, false, false, false, 0, 0, 0)
 		}
 	}
 	if stop != nil {
