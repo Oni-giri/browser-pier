@@ -208,6 +208,48 @@ var migrations = []string{
 	ALTER TABLE handoffs ADD COLUMN field TEXT NOT NULL DEFAULT '';
 	ALTER TABLE handoffs ADD COLUMN item_id TEXT NOT NULL DEFAULT '';
 	ALTER TABLE handoffs ADD COLUMN choice TEXT NOT NULL DEFAULT '';`,
+
+	// Vault fills' standing approvals ("Always") and their history, never
+	// a value. A standing approval lets one token have one field of one
+	// vault item filled, without asking, on one page (origin and path,
+	// never a query) in one mode; it goes with its token and its profile,
+	// and the code deletes it when the token's vault fills go off or the
+	// profile's login changes. The history is the one lasting record of
+	// what agents did: each credential fill and approval's answer, kept 30
+	// days, the token's and the item's names as they were then. And the
+	// vault item's name a credential approval was asked for, for that
+	// history.
+	`CREATE TABLE vault_standing_approvals (
+		id           TEXT PRIMARY KEY,
+		token_id     TEXT NOT NULL REFERENCES agent_tokens(id) ON DELETE CASCADE,
+		profile      TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
+		item_id      TEXT NOT NULL,
+		origin       TEXT NOT NULL,
+		path         TEXT NOT NULL,
+		field        TEXT NOT NULL CHECK (field IN ('username', 'password', 'totp')),
+		mode         TEXT NOT NULL CHECK (mode IN ('api', 'visual')),
+		created_at   INTEGER NOT NULL,
+		last_used_at INTEGER NOT NULL,
+		UNIQUE (token_id, profile, item_id, origin, path, field, mode)
+	);
+	CREATE INDEX vault_standing_approvals_profile ON vault_standing_approvals(profile);
+	CREATE INDEX vault_standing_approvals_token ON vault_standing_approvals(token_id);
+	CREATE INDEX vault_standing_approvals_last_used ON vault_standing_approvals(last_used_at);
+	CREATE TABLE vault_fill_history (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		created_at INTEGER NOT NULL,
+		profile    TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
+		token_name TEXT NOT NULL,
+		item_name  TEXT NOT NULL,
+		origin     TEXT NOT NULL,
+		field      TEXT NOT NULL CHECK (field IN ('username', 'password', 'totp')),
+		mode       TEXT NOT NULL CHECK (mode IN ('api', 'visual')),
+		approval   TEXT NOT NULL CHECK (approval IN ('allow_once', 'always', 'standing', 'refused', 'self')),
+		outcome    TEXT NOT NULL CHECK (outcome IN ('filled', 'refused', 'fill_failed', 'done', 'cant'))
+	);
+	CREATE INDEX vault_fill_history_profile ON vault_fill_history(profile, created_at);
+	CREATE INDEX vault_fill_history_created ON vault_fill_history(created_at);
+	ALTER TABLE handoffs ADD COLUMN item_name TEXT NOT NULL DEFAULT '';`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

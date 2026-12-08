@@ -378,3 +378,126 @@ func TestProfileLogins(t *testing.T) {
 		t.Fatalf("the other profile's login: %d, %v", n, err)
 	}
 }
+
+// TestVaultStandingApprovalsAndFillHistory: migration 22's tables hold
+// what a standing approval and a fill are for, never a value; they take
+// one standing approval per scope, only known fields, modes, approvals
+// and outcomes, and go with their token and profile.
+func TestVaultStandingApprovalsAndFillHistory(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = d.Close()
+	if d, err = Open(ctx, path); err != nil {
+		t.Fatalf("reopening: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	columns := func(table string) []string {
+		rows, err := d.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) ORDER BY cid`, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out []string
+		for rows.Next() {
+			var c string
+			_ = rows.Scan(&c)
+			out = append(out, c)
+		}
+		return out
+	}
+	if got := strings.Join(columns("vault_standing_approvals"), ","); got != "id,token_id,profile,item_id,origin,path,field,mode,created_at,last_used_at" {
+		t.Errorf("vault_standing_approvals: %s", got)
+	}
+	if got := strings.Join(columns("vault_fill_history"), ","); got != "id,created_at,profile,token_name,item_name,origin,field,mode,approval,outcome" {
+		t.Errorf("vault_fill_history: %s", got)
+	}
+	if !slices.Contains(columns("handoffs"), "item_name") {
+		t.Error("handoffs has no item_name")
+	}
+	for _, ix := range []string{"vault_standing_approvals_profile", "vault_standing_approvals_token", "vault_standing_approvals_last_used",
+		"vault_fill_history_profile", "vault_fill_history_created"} {
+		var n int
+		if err := d.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, ix).Scan(&n); err != nil || n != 1 {
+			t.Errorf("index %s: %d, %v", ix, n, err)
+		}
+	}
+
+	if _, err := d.ExecContext(ctx, `INSERT INTO profiles (name, default_mode, auto_stop_minutes, screen_width, screen_height, proxy, handoff_policy, created_at, updated_at)
+		VALUES ('mail', 'visual', 15, 1440, 900, '', 'pin', 0, 0), ('bank', 'visual', 15, 1440, 900, '', 'pin', 0, 0);
+		INSERT INTO agent_tokens (id, name, hash, hint, all_profiles, created_at) VALUES ('t1', 'a', 'h1', 'xxxx', 1, 0), ('t2', 'b', 'h2', 'yyyy', 1, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	standing := func(id, token, profile, path, field, mode string) error {
+		_, err := d.ExecContext(ctx, `INSERT INTO vault_standing_approvals (id, token_id, profile, item_id, origin, path, field, mode, created_at, last_used_at)
+			VALUES (?, ?, ?, 'item', 'https://mail.example.com', ?, ?, ?, 0, 0)`, id, token, profile, path, field, mode)
+		return err
+	}
+	if err := standing("a1", "t1", "mail", "/login", "password", "visual"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+	}{
+		{"the same scope twice", standing("a2", "t1", "mail", "/login", "password", "visual")},
+		{"an unknown field", standing("a3", "t1", "mail", "/login", "pin", "visual")},
+		{"an unknown mode", standing("a4", "t1", "mail", "/login", "password", "headless")},
+		{"no such token", standing("a5", "t9", "mail", "/login", "password", "visual")},
+		{"no such profile", standing("a6", "t1", "nobody", "/login", "password", "visual")},
+	} {
+		if c.err == nil {
+			t.Errorf("%s: stored", c.name)
+		}
+	}
+	for _, ok := range [][]string{{"b1", "t1", "mail", "/confirm-password", "password", "visual"}, {"b2", "t1", "mail", "/login", "password", "api"},
+		{"b3", "t2", "mail", "/login", "password", "visual"}, {"b4", "t1", "bank", "/login", "totp", "visual"}} {
+		if err := standing(ok[0], ok[1], ok[2], ok[3], ok[4], ok[5]); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	history := func(profile, approval, outcome string) error {
+		_, err := d.ExecContext(ctx, `INSERT INTO vault_fill_history (created_at, profile, token_name, item_name, origin, field, mode, approval, outcome)
+			VALUES (0, ?, 'a', 'Mail', 'https://mail.example.com', 'password', 'visual', ?, ?)`, profile, approval, outcome)
+		return err
+	}
+	for _, a := range []string{"allow_once", "always", "standing", "refused", "self"} {
+		if err := history("mail", a, "filled"); err != nil {
+			t.Errorf("approval %s: %v", a, err)
+		}
+	}
+	for _, o := range []string{"filled", "refused", "fill_failed", "done", "cant"} {
+		if err := history("bank", "allow_once", o); err != nil {
+			t.Errorf("outcome %s: %v", o, err)
+		}
+	}
+	if history("mail", "maybe", "filled") == nil || history("mail", "allow_once", "expired") == nil {
+		t.Error("an unknown approval or outcome was stored")
+	}
+
+	count := func(q string) int {
+		var n int
+		if err := d.QueryRowContext(ctx, q).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if _, err := d.ExecContext(ctx, `DELETE FROM agent_tokens WHERE id = 't2'`); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM vault_standing_approvals WHERE token_id = 't2'`); n != 0 {
+		t.Errorf("a deleted token's standing approvals: %d", n)
+	}
+	if _, err := d.ExecContext(ctx, `DELETE FROM profiles WHERE name = 'mail'`); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM vault_standing_approvals WHERE profile = 'mail'`) + count(`SELECT count(*) FROM vault_fill_history WHERE profile = 'mail'`); n != 0 {
+		t.Errorf("a deleted profile's standing approvals and history: %d", n)
+	}
+	if count(`SELECT count(*) FROM vault_standing_approvals`) != 1 || count(`SELECT count(*) FROM vault_fill_history`) != 5 {
+		t.Error("another profile's rows went too")
+	}
+}
