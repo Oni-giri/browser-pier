@@ -82,11 +82,15 @@ func ParseTOTP(field string) (TOTP, error) {
 		return TOTP{}, fmt.Errorf("the TOTP algorithm %.10q isn't supported: want SHA1, SHA256 or SHA512", t.algorithm)
 	case t.digits < 6 || t.digits > 8:
 		return TOTP{}, fmt.Errorf("TOTP codes of %d digits aren't supported: want 6 to 8", t.digits)
-	case t.period <= 0:
-		return TOTP{}, errors.New("the TOTP period must be a positive number of seconds")
+	case t.period <= 0 || t.period > maxTOTPPeriod:
+		return TOTP{}, errors.New("the TOTP period must be 1 second to 1 day")
 	}
 	return t, nil
 }
+
+// maxTOTPPeriod is the longest period taken, in seconds: a day, far over
+// any real one and far under what a time.Duration holds.
+const maxTOTPPeriod = 86400
 
 func decodeBase32(s string) ([]byte, error) {
 	s = strings.ToUpper(strings.TrimRight(strings.ReplaceAll(s, " ", ""), "="))

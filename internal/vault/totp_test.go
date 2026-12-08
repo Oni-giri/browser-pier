@@ -67,6 +67,10 @@ func TestTOTPRawSecrets(t *testing.T) {
 	if err != nil || len(tp.Code(time.Unix(59, 0))) != 7 || tp.Period() != time.Minute {
 		t.Fatalf("7 digits, 60 s: %v", err)
 	}
+	// The longest period taken: a day.
+	if tp, err := ParseTOTP("otpauth://totp/x?secret=" + seed + "&period=86400"); err != nil || tp.Period() != 24*time.Hour {
+		t.Fatalf("a day: %v", err)
+	}
 }
 
 func TestTOTPRefusals(t *testing.T) {
@@ -79,6 +83,8 @@ func TestTOTPRefusals(t *testing.T) {
 		"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=9",
 		"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0",
 		"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=-30",
+		"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=86401",
+		"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=10000000000",
 		"otpauth://totp/x",
 		"otpauth://totp/x?secret=not*base32",
 		"https://example.com/?secret=JBSWY3DPEHPK3PXP",
