@@ -49,8 +49,36 @@
     for (let k = 0; k < cur; k++) n += segs[k].end - segs[k].start;
     return n + (cur < 0 ? 0 : Math.min(video.currentTime * 1000, segs[cur].end - segs[cur].start));
   };
+  // The session's log beside the player, oldest first: the entry for the
+  // moment playing is marked (the newest at or before it) and kept in
+  // view, scrolling the log alone, never the page.
+  const log = $('rec-log');
+  const entries = log ? [...log.querySelectorAll('li')]
+    .map((li) => ({ li, at: Date.parse(li.querySelector('time')?.getAttribute('datetime') || '') }))
+    .filter((e) => !Number.isNaN(e.at))
+    .sort((a, b) => a.at - b.at) : [];
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  let marked = null;
+  const follow = (p) => {
+    let now = null;
+    for (const e of entries) {
+      if (e.at > p + 1) break; // a seek to an entry can read back a hair short
+      now = e.li;
+    }
+    if (now === marked) return;
+    if (marked) { marked.classList.remove('now'); marked.removeAttribute('aria-current'); }
+    marked = now;
+    if (!now) return;
+    now.classList.add('now');
+    now.setAttribute('aria-current', 'true');
+    const top = now.offsetTop, bottom = top + now.offsetHeight;
+    if (top < log.scrollTop || bottom > log.scrollTop + log.clientHeight) {
+      log.scrollTo({ top: Math.max(0, top - log.clientHeight / 3), behavior: calm.matches ? 'auto' : 'smooth' });
+    }
+  };
   const update = () => {
     const p = position();
+    follow(p);
     head.style.left = pct(p) + '%';
     bar.setAttribute('aria-valuenow', String(Math.round(pct(p))));
     time.textContent = clock(p) + ' · ' + mmss(played()) + ' of ' + mmss(total);
@@ -119,6 +147,17 @@
     seek(t0 + ((e.clientX - box.left) / box.width) * span);
   };
   bar.addEventListener('click', seekAtPointer);
+  // A linked time in the log seeks here, without loading the page again.
+  log?.addEventListener('click', (e) => {
+    const a = e.target.closest('a.at');
+    if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; // a new tab opens the link
+    const to = new URL(a.href);
+    const t = Number(to.searchParams.get('t'));
+    if (to.pathname !== location.pathname || !(t > 0)) return;
+    e.preventDefault();
+    history.replaceState(null, '', to.pathname + to.search);
+    seek(t);
+  });
   bar.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();

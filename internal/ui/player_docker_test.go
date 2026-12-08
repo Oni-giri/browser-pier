@@ -98,3 +98,79 @@ func TestPlayerJS(t *testing.T) {
 	}
 	untilFor(t, p, 10*time.Second, "playback didn't go on after the gap", `document.querySelector("#rec-video").src.endsWith("000002.mp4")`)
 }
+
+// TestPlayerFollowsTheLog plays a stopped session's recording beside its
+// kept log: a click on an entry's time seeks to that moment without
+// loading the page again, and the entry for the moment playing is marked
+// as the recording plays.
+func TestPlayerFollowsTheLog(t *testing.T) {
+	image := os.Getenv("BROWSERPIER_TEST_IMAGE")
+	if image == "" {
+		t.Skip("BROWSERPIER_TEST_IMAGE not set; run `make test-docker`")
+	}
+	f := newFixture(t)
+	f.profile("google")
+	var opened, clicked time.Time
+	s := f.stopRun("research-bot", func(id string) {
+		f.m.Note(id, "research-bot", "Opened the inbox")
+		opened = f.m.Activity(id)[0].At
+		time.Sleep(2500 * time.Millisecond)
+		f.m.Note(id, "research-bot", "Clicked at 10, 20")
+		clicked = f.m.Activity(id)[0].At
+		time.Sleep(2500 * time.Millisecond) // the stop, after the recording
+	})
+	// One 5 s segment from half a second before the first entry: it ends
+	// 2 s after the second, before the stop.
+	start := opened.Add(-500 * time.Millisecond)
+	seg := testSegment(t, image, 25)
+	dir := filepath.Join(f.m.Layout().DataDir, "recordings", "google", s.ID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ix := recording.Index{Profile: "google", Session: s.ID,
+		Segments: []recording.Segment{{File: "000001.mp4", Start: start, End: start.Add(5 * time.Second)}}}
+	b, _ := json.Marshal(ix)
+	for name, body := range map[string][]byte{"index.json": b, "000001.mp4": seg} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.recordings.Reconcile([]string{"google"}); err != nil {
+		t.Fatal(err)
+	}
+	base := serveToBrowser(t, f.srv.Config.Handler)
+	p := newPhone(t, image)
+	p.Call("Emulation.setDeviceMetricsOverride", map[string]any{"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": false})
+	p.Navigate(base + "/login")
+	p.Eval(`document.querySelector("#password").value = "the-admin-password"; document.querySelector("#password").form.requestSubmit()`)
+	until(t, p, "signing in didn't leave the login page", `location.pathname === "/"`)
+	p.Navigate(base + "/profiles/google/recordings/" + s.ID)
+	until(t, p, "the segment didn't load", `document.querySelector("#rec-video").videoWidth === 320`)
+	p.Eval(`window.samePage = true`)
+	// The stop, after the recording, is in the log without a link.
+	is(t, p, `[...document.querySelectorAll("#rec-log li")].some((li) => li.textContent.startsWith("Stopped by research-bot") && !li.querySelector("a.at"))`, true)
+
+	video := `document.querySelector("#rec-video")`
+	marked := `(document.querySelector("#rec-log li.now") || {textContent: ""}).textContent`
+	link := func(at time.Time) string {
+		return fmt.Sprintf(`document.querySelector('#rec-log a.at[href$="?t=%d"]')`, at.UnixMilli())
+	}
+	// The second entry's time: 3 s in, the entry marked.
+	p.Eval(link(clicked) + `.click()`)
+	until(t, p, "a click on the entry didn't seek to it", video+`.currentTime > 2.5 && `+marked+`.includes("Clicked at 10, 20")`)
+	wantAt := clicked.Sub(start).Seconds()
+	if got, _ := p.Eval(video + `.currentTime`).(float64); got < wantAt-0.3 || got > wantAt+0.3 {
+		t.Errorf("seeked to %.2f s, want %.2f", got, wantAt)
+	}
+	is(t, p, `window.samePage === true && location.search === "?t=`+fmt.Sprint(clicked.UnixMilli())+`"`, true)
+	is(t, p, `document.querySelectorAll("#rec-log li.now").length`, float64(1))
+
+	// Back to the first entry, then play: the mark moves on with it.
+	p.Eval(link(opened) + `.click()`)
+	until(t, p, "a click on the first entry didn't seek back", video+`.currentTime < 1 && `+marked+`.includes("Opened the inbox")`)
+	p.Eval(`document.querySelector("input[name=speed][value='2']").click()`)
+	p.Eval(`document.querySelector("#rec-play").click()`)
+	untilFor(t, p, 10*time.Second, "playing didn't mark the entry for the moment playing", video+`.currentTime > 3 && `+marked+`.includes("Clicked at 10, 20")`)
+	is(t, p, `document.querySelector("#rec-log li.now").getAttribute("aria-current")`, "true")
+	is(t, p, `window.samePage`, true)
+}
