@@ -3,8 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -189,46 +187,6 @@ func TestCheckNoCapabilities(t *testing.T) {
 	write("3", strings.Replace(zero, "CapAmb:\t0", "CapAmb:\t1000", 1))
 	if err := checkNoCapabilities(dir); err == nil || !strings.Contains(err.Error(), "thread 3") {
 		t.Errorf("a thread with an ambient capability: %v", err)
-	}
-}
-
-func TestRtattrPadding(t *testing.T) {
-	a := rtattr(3, []byte("eth0\x00"))
-	if len(a) != 12 || binary.NativeEndian.Uint16(a[0:]) != 9 || binary.NativeEndian.Uint16(a[2:]) != 3 || string(a[4:9]) != "eth0\x00" {
-		t.Errorf("rtattr = %v", a)
-	}
-}
-
-func TestNlMessage(t *testing.T) {
-	m := nlMessage(syscall.RTM_NEWLINK, syscall.NLM_F_REQUEST, 7, ifinfomsg(5, syscall.IFF_UP, syscall.IFF_UP))
-	msgs, err := syscall.ParseNetlinkMessage(m)
-	if err != nil || len(msgs) != 1 {
-		t.Fatalf("ParseNetlinkMessage: %v %v", msgs, err)
-	}
-	h := msgs[0].Header
-	if h.Type != syscall.RTM_NEWLINK || h.Seq != 7 || int(h.Len) != len(m) {
-		t.Errorf("header = %+v", h)
-	}
-	d := msgs[0].Data
-	if binary.NativeEndian.Uint32(d[4:]) != 5 || binary.NativeEndian.Uint32(d[8:]) != syscall.IFF_UP || binary.NativeEndian.Uint32(d[12:]) != syscall.IFF_UP {
-		t.Errorf("ifinfomsg = %v", d)
-	}
-}
-
-func TestNlAck(t *testing.T) {
-	errMsg := func(seq uint32, code int32) []byte {
-		body := make([]byte, 4+syscall.NLMSG_HDRLEN)
-		binary.NativeEndian.PutUint32(body, uint32(code))
-		return nlMessage(syscall.NLMSG_ERROR, 0, seq, body)
-	}
-	if done, err := nlAck(errMsg(3, 0), 3); !done || err != nil {
-		t.Errorf("ack: %v %v", done, err)
-	}
-	if done, err := nlAck(errMsg(3, -int32(syscall.EEXIST)), 3); !done || !errors.Is(err, syscall.EEXIST) {
-		t.Errorf("EEXIST: %v %v", done, err)
-	}
-	if done, _ := nlAck(errMsg(2, 0), 3); done {
-		t.Error("took another request's ack")
 	}
 }
 

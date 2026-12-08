@@ -53,12 +53,16 @@ func (r *rtnl) do(typ, flags uint16, body []byte) error {
 	}
 	buf := make([]byte, 1<<16)
 	for {
-		n, _, err := syscall.Recvfrom(r.fd, buf, 0)
+		n, from, err := syscall.Recvfrom(r.fd, buf, 0)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if err != nil {
 			return err
+		}
+		// Only the kernel's replies (port 0) count.
+		if sa, ok := from.(*syscall.SockaddrNetlink); !ok || sa.Pid != 0 {
+			continue
 		}
 		done, err := nlAck(buf[:n], r.seq)
 		if done {
@@ -81,8 +85,11 @@ func nlAck(b []byte, seq uint32) (done bool, err error) {
 		if len(m.Data) < 4 {
 			return true, errors.New("rtnetlink: short error message")
 		}
-		if code := int32(binary.NativeEndian.Uint32(m.Data[:4])); code != 0 { //nolint:gosec // the kernel's errno, negated
+		switch code := int32(binary.NativeEndian.Uint32(m.Data[:4])); { //nolint:gosec // the kernel's errno, negated
+		case code < 0:
 			return true, syscall.Errno(-code) //nolint:gosec // a negated errno, small and positive
+		case code > 0:
+			return true, fmt.Errorf("rtnetlink: unexpected error code %d", code)
 		}
 		return true, nil
 	}
@@ -120,15 +127,21 @@ func cstring(s string) []byte { return append([]byte(s), 0) }
 
 // addVeth creates the veth pair name and peer, both in this namespace.
 func (r *rtnl) addVeth(name, peer string) error {
-	peerMsg := append(ifinfomsg(0, 0, 0), rtattr(syscall.IFLA_IFNAME, cstring(peer))...)
-	info := append(rtattr(iflaInfoKind, []byte("veth")),
-		rtattr(iflaInfoData|nlaFNested, rtattr(vethInfoPeer|nlaFNested, peerMsg))...)
-	body := append(ifinfomsg(0, 0, 0), rtattr(syscall.IFLA_IFNAME, cstring(name))...)
-	body = append(body, rtattr(syscall.IFLA_LINKINFO|nlaFNested, info)...)
-	if err := r.do(syscall.RTM_NEWLINK, syscall.NLM_F_CREATE|syscall.NLM_F_EXCL, body); err != nil {
+	if err := r.do(syscall.RTM_NEWLINK, syscall.NLM_F_CREATE|syscall.NLM_F_EXCL, vethBody(name, peer)); err != nil {
 		return fmt.Errorf("create veth %s/%s: %w", name, peer, err)
 	}
 	return nil
+}
+
+// vethBody is RTM_NEWLINK's body for a veth pair. VETH_INFO_PEER isn't
+// marked nested: the kernel's policy has it as an ifinfomsg followed by
+// attributes, not as a nested attribute.
+func vethBody(name, peer string) []byte {
+	peerMsg := append(ifinfomsg(0, 0, 0), rtattr(syscall.IFLA_IFNAME, cstring(peer))...)
+	info := append(rtattr(iflaInfoKind, []byte("veth")),
+		rtattr(iflaInfoData|nlaFNested, rtattr(vethInfoPeer, peerMsg))...)
+	body := append(ifinfomsg(0, 0, 0), rtattr(syscall.IFLA_IFNAME, cstring(name))...)
+	return append(body, rtattr(syscall.IFLA_LINKINFO|nlaFNested, info)...)
 }
 
 // setUp brings the link up.
