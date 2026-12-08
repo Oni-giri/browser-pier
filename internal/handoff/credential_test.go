@@ -889,3 +889,36 @@ func (f *credFixture) dump(table string) string {
 	}
 	return b.String()
 }
+
+// TestTheApprovalShowsTheOriginAsTheLogDoes: the approval page and the
+// 2FA code's Always step show the origin as the activity log does
+// (sessions.ShownOrigin): ASCII, printable, cut, so no direction mark or
+// look-alike host reads as another site.
+func TestTheApprovalShowsTheOriginAsTheLogDoes(t *testing.T) {
+	f := newCredFixture(t, profiles.ModeVisual)
+	f.vault.item.HasTOTP = true
+	f.page.set(func(s, _ map[string]any) {
+		s["active"] = map[string]any{"tag": "input", "type": "text", "autocomplete": "one-time-code", "editable": true, "max_length": 6, "rendered": true}
+	})
+	h, token, err := f.request(fence.CredentialTOTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := "https://exämple.com\u202emoc.live" + strings.Repeat("x", 120)
+	if _, err := f.svc.db.Exec(`UPDATE handoffs SET origin = ? WHERE id = ?`, raw, h.ID); err != nil {
+		t.Fatal(err)
+	}
+	shown := sessions.ShownOrigin(raw)
+	if shown == raw || strings.ContainsRune(shown, '\u202e') {
+		t.Fatalf("ShownOrigin(%q) = %q", raw, shown)
+	}
+	c := f.unlocked(token)
+	for name, r := range map[string]reply{
+		"the approval":    f.do(c, http.MethodGet, "/h/"+token, nil, nil),
+		"the Always step": f.answer(c, token, ChoiceAlways),
+	} {
+		if !strings.Contains(r.body, `<code class="ho-origin">`+shown+`</code>`) || strings.Contains(r.body, "\u202e") || strings.Contains(r.body, "exämple") {
+			t.Errorf("%s: %d %s", name, r.code, r.body)
+		}
+	}
+}

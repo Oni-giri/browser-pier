@@ -33,7 +33,7 @@ var pageJS []byte
 
 var pageJSTag = static.Tag(pageJS)
 
-var page = template.Must(template.New("handoff").Funcs(template.FuncMap{"initials": initials, "shorten": shorten}).Parse(pageHTML))
+var page = template.Must(template.New("handoff").Funcs(template.FuncMap{"initials": initials, "shorten": shorten, "shownOrigin": sessions.ShownOrigin}).Parse(pageHTML))
 
 // maxShownUntil is how much of an agent's until_url pattern the page
 // shows, in characters: it is the agent's text, and a phone is narrow.
