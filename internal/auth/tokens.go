@@ -31,8 +31,12 @@ type Token struct {
 	// AllProfiles, or else only Profiles.
 	AllProfiles bool
 	Profiles    []string
-	CreatedAt   time.Time
-	LastUsedAt  time.Time // zero if never used
+	// VaultFills: the agent may ask for a login from the admin's vault to
+	// be filled into its browser, each fill still approved by a person.
+	// Off unless the admin turns it on.
+	VaultFills bool
+	CreatedAt  time.Time
+	LastUsedAt time.Time // zero if never used
 }
 
 // Allows reports whether the token may use the profile.
@@ -83,10 +87,24 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Create makes a token. It returns the token itself, which can't be
-// recovered later. profiles is ignored when all is true.
+// NewToken is what a token is made with.
+type NewToken struct {
+	Name string
+	// All profiles, or else only Profiles.
+	All        bool
+	Profiles   []string
+	VaultFills bool
+}
+
+// Create makes a token without vault fills; see CreateToken.
 func (s *Tokens) Create(ctx context.Context, name string, all bool, profiles []string) (Token, string, error) {
-	name = strings.TrimSpace(name)
+	return s.CreateToken(ctx, NewToken{Name: name, All: all, Profiles: profiles})
+}
+
+// CreateToken makes a token. It returns the token itself, which can't be
+// recovered later. Profiles is ignored when All is true.
+func (s *Tokens) CreateToken(ctx context.Context, n NewToken) (Token, string, error) {
+	name, all, profiles := strings.TrimSpace(n.Name), n.All, n.Profiles
 	if name == "" || len(name) > 64 {
 		return Token{}, "", errors.New("name: give 1 to 64 characters")
 	}
@@ -103,6 +121,7 @@ func (s *Tokens) Create(ctx context.Context, name string, all bool, profiles []s
 		Hint:        secret[len(secret)-4:],
 		AllProfiles: all,
 		Profiles:    profiles,
+		VaultFills:  n.VaultFills,
 		CreatedAt:   s.now().Truncate(time.Millisecond),
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -110,8 +129,8 @@ func (s *Tokens) Create(ctx context.Context, name string, all bool, profiles []s
 		return Token{}, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_tokens (id, name, hash, hint, all_profiles, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Name, hashToken(secret), t.Hint, t.AllProfiles, t.CreatedAt.UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_tokens (id, name, hash, hint, all_profiles, vault_fills, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Name, hashToken(secret), t.Hint, t.AllProfiles, t.VaultFills, t.CreatedAt.UnixMilli()); err != nil {
 		return Token{}, "", err
 	}
 	for _, p := range profiles {
@@ -162,7 +181,7 @@ func (s *Tokens) Authenticate(ctx context.Context, secret string) (Token, error)
 
 // Get returns one token's record.
 func (s *Tokens) Get(ctx context.Context, id string) (Token, error) {
-	t, err := s.scanOne(ctx, s.db.QueryRowContext(ctx, `SELECT id, name, hint, all_profiles, created_at, last_used_at FROM agent_tokens WHERE id = ?`, id))
+	t, err := s.scanOne(ctx, s.db.QueryRowContext(ctx, `SELECT id, name, hint, all_profiles, vault_fills, created_at, last_used_at FROM agent_tokens WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Token{}, ErrTokenNotFound
 	}
@@ -203,6 +222,21 @@ func (s *Tokens) List(ctx context.Context) ([]Token, error) {
 	return out, nil
 }
 
+// SetVaultFills turns a token's vault fills on or off. Turning them off
+// doesn't end a credential approval already open: its caller does that
+// (handoff.Service.CancelCredentials), and the approval checks the token
+// again before it fills anything.
+func (s *Tokens) SetVaultFills(ctx context.Context, id string, on bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE agent_tokens SET vault_fills = ? WHERE id = ?`, on, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrTokenNotFound
+	}
+	return nil
+}
+
 // Revoke deletes a token; it stops working at once.
 func (s *Tokens) Revoke(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE id = ?`, id)
@@ -218,7 +252,7 @@ func (s *Tokens) Revoke(ctx context.Context, id string) error {
 func (s *Tokens) scanOne(ctx context.Context, row *sql.Row) (Token, error) {
 	var t Token
 	var created, lastUsed int64
-	if err := row.Scan(&t.ID, &t.Name, &t.Hint, &t.AllProfiles, &created, &lastUsed); err != nil {
+	if err := row.Scan(&t.ID, &t.Name, &t.Hint, &t.AllProfiles, &t.VaultFills, &created, &lastUsed); err != nil {
 		return Token{}, err
 	}
 	t.CreatedAt = time.UnixMilli(created)
