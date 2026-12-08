@@ -709,3 +709,35 @@ func TestExtract(t *testing.T) {
 		t.Errorf("no note: %s", out[max(0, len(out)-200):])
 	}
 }
+
+// TestSnapshotFixedConsentBarOnALongPage: on a page whose links alone
+// fill a default snapshot, a fixed consent bar at the end of the DOM still
+// shows its buttons, on top of the page, and act clicks one by its ref.
+func TestSnapshotFixedConsentBarOnALongPage(t *testing.T) {
+	a := newRealAPI(t)
+	var page strings.Builder
+	page.WriteString(`<!doctype html><title>Long page</title><main><h1>Archive</h1><ul>`)
+	for i := range 600 {
+		fmt.Fprintf(&page, `<li><a href="/post/%d">Post number %d of the archive</a></li>`, i, i)
+	}
+	page.WriteString(`</ul></main>
+<div id="consent" style="position:fixed;left:0;right:0;bottom:0;padding:12px;background:#fff;border-top:1px solid #ccc">
+<p>We use cookies.</p><button onclick="document.title='Accepted';document.getElementById('consent').remove()">Accept all</button><button>Reject all</button>
+</div>`)
+	base := servePages(t, map[string]string{"/long": page.String()})
+	s := a.startAPIBrowser(t, "cb")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/long"})
+	snap := a.mustTool(s.ID, "snapshot", nil)
+	top, view := strings.Index(snap, "-- on top of the page --"), strings.Index(snap, "-- in view --")
+	accept, reject := strings.Index(snap, `button "Accept all"`), strings.Index(snap, `button "Reject all"`)
+	if top < 0 || view < top || accept < top || accept > view || reject < top || reject > view {
+		t.Fatalf("the consent bar's buttons aren't on top of the page:\n%s", snap)
+	}
+	if strings.Contains(snap, "Post number 599 of") {
+		t.Fatalf("the links don't fill the budget, so the bar would show anyway:\n%s", snap)
+	}
+	out := a.mustTool(s.ID, "act", map[string]any{"steps": []map[string]any{{"action": "click", "ref": refFor(t, snap, `button "Accept all"`)}}, "changes": false})
+	if after := a.mustTool(s.ID, "snapshot", nil); !strings.Contains(after, "<title>Accepted</title>") || strings.Contains(after, "Accept all") {
+		t.Errorf("the click didn't land: %s\n%s", out, after)
+	}
+}
