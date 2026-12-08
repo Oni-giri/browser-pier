@@ -44,6 +44,9 @@ func (f profileForm) Summary() string {
 	if f.Profile.AllowSoundCapture {
 		s += " · sound capture"
 	}
+	if f.Profile.Pace == profiles.PaceInstant {
+		s += " · instant input"
+	}
 	return s
 }
 
@@ -195,6 +198,9 @@ func readProfileForm(r *http.Request, p *profiles.Profile, keepProxy string) str
 	}
 	if v := r.PostFormValue("mode"); v != "" {
 		p.DefaultMode = profiles.Mode(v)
+	}
+	if v := r.PostFormValue("pace"); v != "" {
+		p.Pace = profiles.Pace(v)
 	}
 	if v := r.PostFormValue("auto_stop"); v != "" {
 		n, err := strconv.Atoi(v)

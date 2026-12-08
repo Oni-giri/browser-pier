@@ -178,6 +178,10 @@ var migrations = []string{
 	// Whether agents may capture a profile's sound: off by default until
 	// the admin turns it on.
 	`ALTER TABLE profiles ADD COLUMN allow_sound_capture INTEGER NOT NULL DEFAULT 0;`,
+
+	// The pace agents' input takes when a call doesn't say: human for the
+	// profiles that exist, as every call was before.
+	`ALTER TABLE profiles ADD COLUMN pace TEXT NOT NULL DEFAULT 'human';`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

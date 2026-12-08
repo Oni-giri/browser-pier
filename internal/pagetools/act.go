@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/fence"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/motion"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
@@ -213,6 +215,7 @@ func checkUploadName(name string) error {
 // An error from before any step ran (a bad request, the call refused, the
 // browser out of reach) is marked NothingRan, and comes with no notice.
 func (t *Tools) Act(ctx context.Context, s sessions.Session, who Caller, in ActIn) (string, error) {
+	in.Steps = t.withDefaultPace(ctx, s.Profile, in.Steps)
 	ran := false
 	out, err := t.actNoticed(ctx, s, who, in, &ran)
 	var e *Error
@@ -222,6 +225,22 @@ func (t *Tools) Act(ctx context.Context, s sessions.Session, who Caller, in ActI
 		return "", &nothing
 	}
 	return out, err
+}
+
+// withDefaultPace gives the steps that don't set a pace the profile's
+// default, when that is instant (human is act's own default); a step's
+// own pace always wins. The steps are copied, not changed in place.
+func (t *Tools) withDefaultPace(ctx context.Context, profile string, steps []Step) []Step {
+	if p, err := t.m.Profiles().Get(ctx, profile); err != nil || p.Pace != profiles.PaceInstant {
+		return steps
+	}
+	out := slices.Clone(steps)
+	for i := range out {
+		if out[i].Pace == "" {
+			out[i].Pace = paceInstant
+		}
+	}
+	return out
 }
 
 // actNoticed is Act, before marking an error NothingRan: ran is set as

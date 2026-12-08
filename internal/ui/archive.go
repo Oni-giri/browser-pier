@@ -71,7 +71,7 @@ func (u *UI) exportProfile(w http.ResponseWriter, r *http.Request) {
 		Name: p.Name, DefaultMode: string(p.DefaultMode), AutoStopMinutes: int(p.AutoStop / time.Minute),
 		Width: p.Width, Height: p.Height, Proxy: p.Proxy, StickyToken: p.StickyToken, HandoffPolicy: string(p.HandoffPolicy),
 		TimeZone: p.TimeZone, Locale: p.Locale, LocalNetwork: p.LocalNetwork, BlockAds: p.BlockAds,
-		Site: p.Site, SiteInferred: p.SiteInferred, IconGlyph: p.IconGlyph, IconColor: p.IconColor,
+		Site: p.Site, SiteInferred: p.SiteInferred, IconGlyph: p.IconGlyph, IconColor: p.IconColor, Pace: string(p.Pace),
 	}}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+"-"+time.Now().Format("2006-01-02")+`.browserpier.age"`)
@@ -190,6 +190,7 @@ func (u *UI) importArchive(r io.Reader, name, pass string) (string, string) {
 	// later, say) falls back to the default rather than failing the import.
 	p.Site, p.SiteInferred = m.Profile.Site, m.Profile.SiteInferred
 	p.IconGlyph, p.IconColor = m.Profile.IconGlyph, m.Profile.IconColor
+	p.Pace = profiles.Pace(m.Profile.Pace)
 	p.DropInvalidIcon()
 	if err := p.Validate(); err != nil {
 		_ = os.RemoveAll(tmp)

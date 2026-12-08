@@ -67,6 +67,9 @@ type Profile struct {
 	SiteInferred string `json:"site_inferred,omitempty"`
 	IconGlyph    string `json:"icon_glyph,omitempty"`
 	IconColor    string `json:"icon_color,omitempty"`
+	// Pace is the profile's default input pace, human or instant.
+	// Archives made before it have none: Import reads that as human.
+	Pace string `json:"pace,omitempty"`
 	// Icon is the cached icon (favicon.FileName), a PNG. Export reads it
 	// from the folder and Import writes it back, drawn again: Export's
 	// caller needn't set it.
@@ -342,6 +345,9 @@ func Import(r io.Reader, passphrase, dest string, lim Limits) (Manifest, error) 
 	}
 	if m.Format == 0 {
 		return m, errors.New("not a BrowserPier export: empty")
+	}
+	if m.Profile.Pace == "" {
+		m.Profile.Pace = "human" // an archive from before the per-profile pace
 	}
 	// The icon is drawn again, as one read from the browser is; one that
 	// doesn't pass is dropped, and the profile falls back to its glyph.

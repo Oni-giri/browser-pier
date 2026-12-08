@@ -62,7 +62,7 @@ func profileDir(t *testing.T) string {
 func TestRoundTrip(t *testing.T) {
 	src := profileDir(t)
 	var buf bytes.Buffer
-	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{Name: "google", DefaultMode: "visual", Width: 1440, Height: 900, Proxy: "http://u-{sticky}:p@proxy:1", StickyToken: "k3y9x2m1"}}
+	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{Name: "google", DefaultMode: "visual", Width: 1440, Height: 900, Proxy: "http://u-{sticky}:p@proxy:1", StickyToken: "k3y9x2m1", Pace: "instant"}}
 	if err := Export(&buf, src, m, pass); err != nil {
 		t.Fatal(err)
 	}
@@ -330,6 +330,7 @@ func TestImportRefusesDeepPaths(t *testing.T) {
 
 // TestImportAnArchiveWithoutAStickyToken: an archive from before
 // PROJ-153 has a proxy but no sticky_token; it still imports, with none.
+// Nor has it a pace, which imports as human.
 func TestImportAnArchiveWithoutAStickyToken(t *testing.T) {
 	old := []byte(`{"format": 1, "browserpier_version": "1.0.0", "exported_at": "2026-01-02T03:04:05Z",
 		"profile": {"name": "google", "default_mode": "visual", "auto_stop_minutes": 15, "width": 1440, "height": 900,
@@ -353,6 +354,10 @@ func TestImportAnArchiveWithoutAStickyToken(t *testing.T) {
 	}
 	if got.Profile.Proxy != "http://u:p@proxy:1" || got.Profile.StickyToken != "" {
 		t.Fatalf("profile %+v", got.Profile)
+	}
+	// Nor a pace: its profile keeps the human pace it had.
+	if got.Profile.Pace != "human" {
+		t.Fatalf("pace %q, want human", got.Profile.Pace)
 	}
 }
 

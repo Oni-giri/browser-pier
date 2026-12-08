@@ -172,6 +172,7 @@ type profileJSON struct {
 	Locale        string `json:"locale,omitempty"`    // set by hand
 	LocalNetwork  bool   `json:"local_network"`       // pages may reach private addresses
 	BlockAds      bool   `json:"block_ads"`           // the browser blocks ad and tracker domains
+	Pace          string `json:"pace"`                // input's pace when a call doesn't say: human or instant
 	// Site is the main site as set, whose favicon is the profile's icon in
 	// the web UI. The one BrowserPier infers from the history isn't shown:
 	// it is read from pages.
@@ -209,6 +210,7 @@ func (a *API) profileOut(p profiles.Profile) profileJSON {
 		Locale:          p.Locale,
 		LocalNetwork:    p.LocalNetwork,
 		BlockAds:        p.BlockAds,
+		Pace:            string(p.Pace),
 		Site:            p.Site,
 		IconGlyph:       p.IconGlyph,
 		IconColor:       p.IconColor,
@@ -251,6 +253,7 @@ type createProfileJSON struct {
 	Proxy           *string     `json:"proxy"`
 	LocalNetwork    *bool       `json:"local_network"`
 	BlockAds        *bool       `json:"block_ads"`
+	Pace            *string     `json:"pace"`
 	Site            *string     `json:"site"`
 	IconGlyph       *string     `json:"icon_glyph"`
 	IconColor       *string     `json:"icon_color"`
@@ -321,6 +324,10 @@ func (a *API) createProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.BlockAds = true
+	}
+	if in.Pace != nil {
+		// How input looks, not a security setting: an agent may choose.
+		p.Pace = profiles.Pace(*in.Pace)
 	}
 	if in.Site != nil {
 		p.Site = profiles.NormalizeSite(*in.Site)
@@ -756,6 +763,34 @@ func checkInput(path string, body []byte) error {
 	return fmt.Errorf("pace %q: want human or instant", pace)
 }
 
+// withDefaultPace gives an input body that doesn't set a pace the
+// profile's default, when that is instant (human is the browser's own
+// default). A call's own pace always wins. The pace is looked for as the
+// browser decodes it, in any case; a body that isn't a JSON object, or
+// a profile that can't be read, goes on as it was.
+func (a *API) withDefaultPace(ctx context.Context, profile string, body []byte) []byte {
+	p, err := a.m.Profiles().Get(ctx, profile)
+	if err != nil || p.Pace != profiles.PaceInstant {
+		return body
+	}
+	var given struct{ Pace string }
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &given) != nil || given.Pace != "" || json.Unmarshal(body, &fields) != nil || fields == nil {
+		return body
+	}
+	for k := range fields {
+		if strings.EqualFold(k, "pace") {
+			delete(fields, k) // an empty one
+		}
+	}
+	fields["pace"] = json.RawMessage(`"instant"`)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // takeDownloadWait takes download_wait_ms out of a click's JSON body,
 // leaving the rest as it was. A body that isn't a JSON object goes on
 // unchanged, for the browser to refuse.
@@ -808,6 +843,7 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 	if first != nil {
 		first(ctx)
 	}
+	body = a.withDefaultPace(r.Context(), s.Profile, body)
 	resp, err := a.control(ctx, s.Profile, http.MethodPost, path, body)
 	if err != nil {
 		if ctx.Err() != nil && r.Context().Err() == nil {

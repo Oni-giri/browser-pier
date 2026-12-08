@@ -169,6 +169,42 @@ func TestActInstantPaceIsAsBefore(t *testing.T) {
 	}
 }
 
+// A profile set to instant gives its pace to the steps that don't say;
+// a step's own human pace still glides.
+func TestActTakesTheProfilesPace(t *testing.T) {
+	f := newFixture(t)
+	p := newActPage(f.fb)
+	tb := f.fb.addTab("https://example.com/", p.doc, true)
+	ctx := context.Background()
+	prof, _ := f.m.Profiles().Get(ctx, f.session().Profile)
+	prof.Pace = "instant"
+	if _, err := f.m.Profiles().Update(ctx, prof); err != nil {
+		t.Fatal(err)
+	}
+	r := f.refs()
+	f.takePauses()
+	if _, err := f.act(Step{Action: "click", Ref: r["Sign in"]}); err != nil {
+		t.Fatal(err)
+	}
+	if ev := f.mouse(tb); len(ev) != 3 || ev[0] != (mouseEvent{"mouseMoved", 60, 215}) {
+		t.Fatalf("click on an instant profile %v, want one move and a click", ev)
+	}
+	if ps := f.takePauses(); len(ps) != 0 {
+		t.Fatalf("an instant profile paused %v", ps)
+	}
+	if _, err := f.act(Step{Action: "click", Ref: r["Sign in"], Pace: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	if moves, _, _ := split(t, f.mouse(tb)); len(moves) < 10 {
+		t.Fatalf("pace human: %d moves, want a glide", len(moves))
+	}
+	// More than act's human cap types at once: it is at instant pace.
+	long := strings.Repeat("a", maxHumanType+1)
+	if _, err := f.act(Step{Action: "type", Ref: r["Email"], Text: &long}); err != nil {
+		t.Fatalf("a long type on an instant profile: %v", err)
+	}
+}
+
 func TestActTypesWithATypistsRhythm(t *testing.T) {
 	f := newFixture(t)
 	p := newActPage(f.fb)
