@@ -54,6 +54,12 @@ curl -X POST {{.Base}}/api/sessions/$ID/handoff -H "Authorization: Bearer $PIER_
 curl "{{.Base}}/api/handoffs/$HANDOFF?wait=900" -H "Authorization: Bearer $PIER_TOKEN"
 <span class="c"># → {"status": "done", "note": "used a backup code"}</span>
 
+<span class="c"># or, with "May request logins from the vault" ticked: fill the focused field,
+# once a person allows it on the link; the agent never sees the value</span>
+curl -X POST {{.Base}}/api/sessions/$ID/credential -H "Authorization: Bearer $PIER_TOKEN" \
+  -d '{"field": "password"}'
+<span class="s"># → 202 {"handoff": {"id": "…", "url": "{{.Base}}/h/…"}, "prompt": "Fill the password for https://…"}</span>
+
 <span class="c"># 3. done: free the memory, keep the cookies</span>
 curl -X DELETE {{.Base}}/api/sessions/$ID -H "Authorization: Bearer $PIER_TOKEN"</pre>
       <pre data-panel="Python" hidden><span class="c"># pip install playwright requests</span>
@@ -86,7 +92,7 @@ codex mcp add browserpier --url {{.Base}}/mcp \
   "headers": {"Authorization": "Bearer ${PIER_TOKEN}"}
 }}}
 
-<span class="c"># tools: start_browser, request_handoff, stop_browser, read_docs…
+<span class="c"># tools: start_browser, request_handoff, fill_credential, stop_browser, read_docs…
 # Visual mode: screenshot, visual_snapshot, click, type_text, press_keys, open_url, scroll, drag, wait, zoom
 # API mode: snapshot, find, act, wait_for, navigate, tabs, page_content
 # watches: watch, wait_for_event, list_watches, renew_watch, cancel_watch
