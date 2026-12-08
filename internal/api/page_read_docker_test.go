@@ -589,11 +589,15 @@ setTimeout(() => { r.innerHTML += '<p>Shadow <b>arrived</b> now</p>'; }, 800);
 }
 
 // extractPage is a page of results for extract: nested lists, a missing
-// field, hidden and secret fields, hidden elements, a script and a style,
-// a shadow root and an iframe it doesn't enter, and links it must refuse.
-const extractPage = `<!doctype html><title>Results</title>
+// field, hidden and secret fields, a form whose field shadows its
+// checkVisibility, a value past 1,000 characters, hidden elements, a
+// script and a style, a shadow root and an iframe it doesn't enter, and
+// links it must refuse.
+var extractPage = `<!doctype html><title>Results</title>
 <h1>Kettles</h1>
 <form><input type="hidden" name="csrf" value="CSRF-TOKEN-42" title="CSRF-TITLE"><input type="password" value="PASSWORD-SECRET" title="PW-TITLE"></form>
+<form class="clobber"><input name="checkVisibility"><span>FORM-TEXT</span></form>
+<p class="long">` + strings.Repeat("word ", 400) + `</p>
 <ul>
 <li class="r"><h3>Steel kettle</h3><a href="/steel">more</a><span class="price">€25</span><ul class="tags"><li>steel</li><li>1.7 l</li></ul></li>
 <li class="r"><h3>Glass kettle</h3><a href="javascript:alert(1)">more</a><ul class="tags"><li>glass</li></ul></li>
@@ -608,8 +612,9 @@ const extractPage = `<!doctype html><title>Results</title>
 
 // TestExtract is extract on a real browser: nested lists by the schema,
 // null for what is missing or hidden, no form field values, addresses
-// made absolute or refused, shadow roots and iframes not entered, the
-// item cap, and bad schemas refused.
+// made absolute or refused, shadow roots and iframes not entered, a long
+// value cut, the item cap counting nested lists' items, and bad schemas
+// refused.
 func TestExtract(t *testing.T) {
 	a := newRealAPI(t)
 	var many strings.Builder
@@ -627,6 +632,7 @@ func TestExtract(t *testing.T) {
 		"csrf":    "input[name=csrf]@title", "password": "input[type=password]@title", "field": "input",
 		"none": ".none", "vis": ".vis", "script": ".js", "style": ".css",
 		"shadow": ".inshadow", "frame": ".inframe", "when": "time@datetime",
+		"form": "form.clobber", "long": "p.long",
 	}
 	out := a.mustTool(s.ID, "extract", map[string]any{"schema": schema})
 	e, err := fencetest.Page(out)
@@ -637,6 +643,14 @@ func TestExtract(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.Content), &got); err != nil || e.Format != "json" {
 		t.Fatalf("%v: %s", err, out)
 	}
+	long, _ := got["long"].(string)
+	delete(got, "long")
+	if n := len([]rune(long)); n > 1000 || n < 990 || !strings.HasPrefix(long, "word word") || !strings.HasSuffix(long, "…") {
+		t.Errorf("the long value: %d characters, %q", n, long[max(0, len(long)-40):])
+	}
+	if !strings.HasSuffix(out, "Values longer than 1,000 characters were cut.") {
+		t.Errorf("no note for the cut: %s", out[max(0, len(out)-200):])
+	}
 	want := map[string]any{
 		"heading": "Kettles",
 		"items": []any{
@@ -645,7 +659,7 @@ func TestExtract(t *testing.T) {
 			map[string]any{"name": "Plastic kettle", "url": nil, "price": nil, "tags": []any{}},
 		},
 		"csrf": nil, "password": nil, "field": nil, "none": nil, "vis": nil, "script": nil, "style": nil,
-		"shadow": nil, "frame": nil, "when": "2026-12-08T10:00:00Z",
+		"shadow": nil, "frame": nil, "when": "2026-12-08T10:00:00Z", "form": "FORM-TEXT",
 	}
 	gotJSON, _ := json.Marshal(got)
 	wantJSON, _ := json.Marshal(want)
@@ -666,7 +680,9 @@ func TestExtract(t *testing.T) {
 			t.Errorf("the activity log has page text: %q", act.What)
 		}
 	}
-	if acts := a.m.Activity(s.ID); len(acts) == 0 || acts[0].What != "Extracted 3 items" {
+	// Three results and their three tags: every list item, as the cap
+	// counts them.
+	if acts := a.m.Activity(s.ID); len(acts) == 0 || acts[0].What != "Extracted 6 items" {
 		t.Errorf("activity: %+v", acts)
 	}
 

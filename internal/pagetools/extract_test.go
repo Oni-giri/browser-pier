@@ -18,6 +18,8 @@ func TestParseSchema(t *testing.T) {
 		`{"names": ["li"]}`:                                                             `{"k":"o","f":[{"k":"l","sel":"li","i":{"k":"v","sel":":scope"}}]}`,
 		`{"pics": ["figure", "img@SRC"]}`:                                               `{"k":"o","f":[{"k":"l","sel":"figure","i":{"k":"v","sel":"img","attr":"src"}}]}`,
 		`{"self": [".card", {"link": ":scope@href"}]}`:                                  `{"k":"o","f":[{"k":"l","sel":".card","i":{"k":"o","f":[{"k":"v","sel":":scope","attr":"href"}]}}]}`,
+		// Spaces around a field are the agent's, not the selector's.
+		`{"link": " a@href "}`: `{"k":"o","f":[{"k":"v","sel":"a","attr":"href"}]}`,
 		// An "@" inside the selector, not before an attribute name.
 		`{"mail": "a[href=\"mailto:x@y\"]"}`:   `{"k":"o","f":[{"k":"v","sel":"a[href=\"mailto:x@y\"]"}]}`,
 		`{"a": ["ul", ["li", ["span", "b"]]]}`: ``, // list of lists isn't a form: refused below
@@ -44,7 +46,7 @@ func TestParseSchema(t *testing.T) {
 	bad := []string{
 		``, `null`, `[]`, `"h1"`, `{}`, `{"a": 1}`, `{"a": null}`, `{"a": ""}`, `{"a": "  "}`,
 		`{"a": "@href"}`, `{"a": "a@value"}`, `{"a": "a@onclick"}`, `{"a": "a@data-id"}`, `{"a": "div@innerHTML"}`,
-		`{"a": "div@outerHTML"}`, `{"a": "div@textContent"}`, `{"a": "input@VALUE"}`,
+		`{"a": "div@outerHTML"}`, `{"a": "div@textContent"}`, `{"a": "input@VALUE"}`, `{"a": "a@value "}`, `{"a": ["a@value\t"]}`,
 		`{"a": "//div[@id='x']"}`, `{"a": "./p"}`, `{"a": "(//a)[1]"}`, `{"a": "xpath=//a"}`,
 		`{"a": "a { color: red }"}`, `{"a": "a;b"}`, `{"a": "a\u0000"}`,
 		`{"a": "` + strings.Repeat("a", maxSelector+1) + `"}`,
@@ -70,7 +72,7 @@ func extractPage(f *fixture, data any, extra map[string]any) *[][]any {
 	f.fb.addTab("https://shop.example/list", loginPage(), true)
 	f.fb.extract = func(tb *ftab, args []any) (any, error) {
 		got = append(got, args)
-		r := map[string]any{"url": tb.url, "title": "Shop <b>", "data": data, "kept": 0, "dropped": 0, "cut": false, "full": false}
+		r := map[string]any{"url": tb.url, "title": "Shop <b>", "data": data, "dropped": 0, "full": false}
 		for k, v := range extra {
 			r[k] = v
 		}
@@ -250,7 +252,75 @@ func TestExtractTotalCap(t *testing.T) {
 	if c := envelope(t, out).content; len(c) > maxExtractTotal+4096 || !strings.Contains(c, "null") {
 		t.Errorf("%d bytes", len(c))
 	}
-	if !strings.Contains(out, "The values reached 100 kB: the rest are null.") {
+	if !strings.Contains(out, "The values reached 100 kB in all: later values are null, and later list items weren't read.") {
 		t.Errorf("no note:\n%s", out[len(out)-300:])
+	}
+	if strings.Contains(out, "Lists stop") {
+		t.Errorf("the 100 kB cap isn't the item cap:\n%s", out[len(out)-300:])
+	}
+}
+
+// TestExtractFullPageIsntTheItemCap: when the page function stopped at
+// the 100 kB cap, the line after the fence says that alone, never that
+// the 500-item cap left matches unread, whatever count it sent.
+func TestExtractFullPageIsntTheItemCap(t *testing.T) {
+	for _, dropped := range []int{0, -3} {
+		f := newFixture(t)
+		extractPage(f, []any{[]any{"a", "b"}}, map[string]any{"full": true, "dropped": dropped})
+		out, err := f.extract(`{"rows": ["tr"]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "Lists stop") || !strings.Contains(out, "The values reached 100 kB in all") {
+			t.Errorf("dropped %d:\n%s", dropped, out)
+		}
+	}
+}
+
+// TestExtractScrubsBeforeTheCut: a filled secret across the 1,000th
+// character is hidden whole, not cut into a part that shows.
+func TestExtractScrubsBeforeTheCut(t *testing.T) {
+	f := newFixture(t)
+	const secret = "Hunter2-Correct-Horse-Battery"
+	if err := f.m.RegisterSecret(f.sess.ID, secret); err != nil {
+		t.Fatal(err)
+	}
+	extractPage(f, []any{strings.Repeat("v", maxExtractValue-10) + secret + " and more"}, nil)
+	out, err := f.extract(`{"long": "p"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ Long string }
+	if err := json.Unmarshal([]byte(envelope(t, out).content), &v); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, secret[:9]) || !strings.HasSuffix(v.Long, scrub.Hidden+"…") || len([]rune(v.Long)) > maxExtractValue {
+		t.Errorf("%d characters, ending %q", len([]rune(v.Long)), v.Long[max(0, len(v.Long)-40):])
+	}
+}
+
+// TestExtractScrubsOnlyItsProfile: a secret filled in another profile's
+// browser isn't hidden here, which would tell the agent that text on this
+// page is that profile's secret; this profile's is.
+func TestExtractScrubsOnlyItsProfile(t *testing.T) {
+	f := newFixture(t)
+	other, _, err := f.m.Start(context.Background(), "shot", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.RegisterSecret(other.ID, "Other-Profile-Secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.RegisterSecret(f.sess.ID, "This-Profile-Secret"); err != nil {
+		t.Fatal(err)
+	}
+	extractPage(f, []any{"Other-Profile-Secret", "This-Profile-Secret"}, nil)
+	out, err := f.extract(`{"a": "p", "b": "q"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ A, B string }
+	if err := json.Unmarshal([]byte(envelope(t, out).content), &v); err != nil || v.A != "Other-Profile-Secret" || v.B != scrub.Hidden {
+		t.Errorf("%v: %+v", err, v)
 	}
 }

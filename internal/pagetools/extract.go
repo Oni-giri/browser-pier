@@ -41,6 +41,10 @@ const (
 	maxExtractValue = 1000
 	maxExtractTotal = 100 << 10
 	maxExtractURL   = 512
+	// maxExtractMargin is how much more of a value the page sends than
+	// is kept, so a filled secret across the cut is scrubbed whole before
+	// the value is cut: as long as the longest fill.
+	maxExtractMargin = maxText
 )
 
 // extractAttrs are the only attributes extract reads: ones a person sees
@@ -194,6 +198,7 @@ func (p *schemaParser) value(raw json.RawMessage, depth int) (*xnode, error) {
 
 // leaf reads "selector" or "selector@attr".
 func leaf(s string) (*xnode, error) {
+	s = strings.TrimSpace(s)
 	n := &xnode{K: "v"}
 	if at := strings.LastIndexByte(s, '@'); at >= 0 && bareAttr.MatchString(s[at+1:]) {
 		attr := strings.ToLower(s[at+1:])
@@ -239,29 +244,37 @@ func selector(s string) (string, error) {
 // form field (an input, a textarea, a select), a script, a style or a
 // template; a hidden or password input gives nothing at all. href and src
 // are absolute http(s) addresses (href also mailto) without a user name,
-// of at most caps.url characters. It stops reading items at caps.items and
-// values once caps.total is spent, before it keeps more. Shadow roots and
-// iframes aren't entered: querySelectorAll doesn't.
+// of at most caps.url characters. A value is sent with up to caps.margin
+// characters past caps.value, for Go to scrub before it cuts, but only
+// caps.value of it counts against caps.total. It stops reading items at
+// caps.items and values once caps.total is spent, before it keeps more.
+// Shadow roots and iframes aren't entered: querySelectorAll doesn't.
 const jsExtract = `/*bp:extract*/ function(tree, caps) {
   'use strict';
   const ATTRS = ['href', 'src', 'alt', 'title', 'datetime'];
   const NOTEXT = ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION'];
-  let left = caps.total, kept = 0, dropped = 0, cut = false, full = false;
+  const most = caps.value + caps.margin;
+  let left = caps.total, kept = 0, dropped = 0, full = false;
   const keep = s => {
-    if (s.length > caps.value) { s = s.slice(0, caps.value); cut = true; }
-    if (s.length + 8 > left) { full = true; return null; }
-    left -= s.length + 8;
+    s = s.slice(0, most);
+    const n = Math.min(s.length, caps.value) + 8;
+    if (n > left) { full = true; return null; }
+    left -= n;
     return s;
   };
-  const rendered = el => el.isConnected && (!el.checkVisibility || el.checkVisibility({checkVisibilityCSS: true, visibilityProperty: true}));
+  // Element.prototype's own: a form field named checkVisibility shadows
+  // the form's.
+  const visible = Element.prototype.checkVisibility;
+  const rendered = el => el.isConnected && (!visible || visible.call(el, {checkVisibilityCSS: true, visibilityProperty: true}));
   const value = (el, attr) => {
     if (!el || full || !rendered(el)) return null;
-    if (el.tagName === 'INPUT' && /^(hidden|password)$/i.test(el.type)) return null;
+    const tag = (el.tagName || '').toUpperCase(); // XHTML keeps the case
+    if (tag === 'INPUT' && /^(hidden|password)$/i.test(el.type)) return null;
     if (!attr) {
-      if (NOTEXT.includes(el.tagName)) return null;
+      if (NOTEXT.includes(tag)) return null;
       const t = el.innerText;
       if (typeof t !== 'string') return null;
-      return keep(t.slice(0, caps.value * 4).replace(/\s+/g, ' ').trim());
+      return keep(t.slice(0, most * 4).replace(/\s+/g, ' ').trim());
     }
     if (!ATTRS.includes(attr)) return null;
     const raw = el.getAttribute(attr);
@@ -273,7 +286,7 @@ const jsExtract = `/*bp:extract*/ function(tree, caps) {
       if (!ok || u.username || u.password || u.href.length > caps.url) return null;
       return keep(u.href);
     }
-    return keep(raw.slice(0, caps.value * 4).replace(/\s+/g, ' ').trim());
+    return keep(raw.slice(0, most * 4).replace(/\s+/g, ' ').trim());
   };
   const one = (scope, sel) => sel === ':scope' ? (scope.nodeType === 9 ? scope.documentElement : scope) : scope.querySelector(sel);
   const read = (n, scope) => {
@@ -281,7 +294,8 @@ const jsExtract = `/*bp:extract*/ function(tree, caps) {
     if (n.k === 'o') return n.f.map(f => read(f, scope));
     const all = scope.querySelectorAll(n.sel), out = [];
     for (let i = 0; i < all.length; i++) {
-      if (kept >= caps.items || full) { dropped += all.length - i; break; }
+      if (full) break;
+      if (kept >= caps.items) { dropped += all.length - i; break; }
       if (!rendered(all[i])) continue;
       kept++;
       out.push(read(n.i, all[i]));
@@ -295,7 +309,7 @@ const jsExtract = `/*bp:extract*/ function(tree, caps) {
   for (const s of sels) {
     try { probe.querySelector(s); } catch (e) { return {bad: s}; }
   }
-  return {url: location.href, title: document.title, data: read(tree, document), kept, dropped, cut, full};
+  return {url: location.href, title: document.title, data: read(tree, document), dropped, full};
 }`
 
 // extractResult is what jsExtract answers.
@@ -304,9 +318,7 @@ type extractResult struct {
 	URL     string          `json:"url"`
 	Title   string          `json:"title"`
 	Data    json.RawMessage `json:"data"`
-	Kept    int             `json:"kept"`
 	Dropped int             `json:"dropped"`
-	Cut     bool            `json:"cut"`
 	Full    bool            `json:"full"`
 }
 
@@ -326,25 +338,25 @@ func (t *Tools) Extract(ctx context.Context, s sessions.Session, who Caller, in 
 		}
 		defer release()
 		var r extractResult
-		if err := c.callGlobal(ctx, jsExtract, []any{tree, map[string]int{"items": maxExtractItems, "value": maxExtractValue, "total": maxExtractTotal, "url": maxExtractURL}}, &r); err != nil {
+		if err := c.callGlobal(ctx, jsExtract, []any{tree, map[string]int{"items": maxExtractItems, "value": maxExtractValue, "margin": maxExtractMargin, "total": maxExtractTotal, "url": maxExtractURL}}, &r); err != nil {
 			return "", err
 		}
 		if r.Bad != "" {
 			return "", schemaError("%s isn't a valid CSS selector", quote(capText(r.Bad, 60)))
 		}
-		w := extractWriter{scrub: c.scrubAll()}
+		w := extractWriter{scrub: c.scrubProfile()}
 		w.node(tree, r.Data)
 		c.noteTitle(r.Title)
 		c.note("Extracted " + plural(w.count(tree), "item"))
 		var notes []string
-		if dropped := r.Dropped + w.dropped; dropped > 0 || r.Kept > maxExtractItems {
+		if dropped := max(r.Dropped, 0) + w.dropped; dropped > 0 {
 			notes = append(notes, fmt.Sprintf("Lists stop at %d items in all: %s more matches weren't read.", maxExtractItems, thousands(dropped)))
 		}
-		if r.Cut || w.cut {
+		if w.cut {
 			notes = append(notes, fmt.Sprintf("Values longer than %s characters were cut.", thousands(maxExtractValue)))
 		}
 		if r.Full || w.full {
-			notes = append(notes, fmt.Sprintf("The values reached %d kB: the rest are null.", maxExtractTotal>>10))
+			notes = append(notes, fmt.Sprintf("The values reached %d kB in all: later values are null, and later list items weren't read.", maxExtractTotal>>10))
 		}
 		return c.pageResult("extracted data", r.URL, r.Title, "json", w.b.String(), strings.Join(notes, " "), true), nil
 	})
@@ -372,7 +384,10 @@ func (c *call) callGlobal(ctx context.Context, fn string, args []any, out any) e
 			}
 			err = cdp.WorldGone(c.renderer(ctx, c.t.slow, "Runtime.callFunctionOn", map[string]any{"objectId": g.ObjectID, "functionDeclaration": fn,
 				"arguments": as, "returnByValue": true, "silent": true}, &r))
-			_ = c.renderer(ctx, c.t.quick, "Runtime.releaseObject", map[string]any{"objectId": g.ObjectID}, nil)
+			if err == nil {
+				// A world that is gone took its objects with it.
+				_ = c.renderer(ctx, c.t.quick, "Runtime.releaseObject", map[string]any{"objectId": g.ObjectID}, nil)
+			}
 			switch {
 			case err == nil && r.ExceptionDetails != nil:
 				return fmt.Errorf("script error: %s", r.ExceptionDetails.Text)
@@ -388,15 +403,16 @@ func (c *call) callGlobal(ctx context.Context, fn string, args []any, out any) e
 	}
 }
 
-// scrubAll hides what BrowserPier filled into any live session's fields.
-// The API scrubs every answer too; scrubbing each value before it is
-// JSON-encoded also catches a secret whose characters the encoding
-// escapes.
-func (c *call) scrubAll() func(string) string {
+// scrubProfile hides what BrowserPier filled into this profile's
+// fields, and no other profile's: hiding those would tell the agent that
+// text on this page is a secret of a browser it may not see. The API
+// scrubs every answer too; scrubbing each value before it is JSON-encoded
+// also catches a secret whose characters the encoding escapes.
+func (c *call) scrubProfile() func(string) string {
 	if c.t.m == nil {
 		return func(s string) string { return s }
 	}
-	return c.t.m.Scrubber(func(string) bool { return true }).String
+	return c.t.m.Scrubber(func(p string) bool { return p == c.sess.Profile }).String
 }
 
 // extractWriter writes the page function's answer as JSON, by the
@@ -404,7 +420,8 @@ func (c *call) scrubAll() func(string) string {
 // the schema's fields, a list at most maxExtractItems items in all, every
 // value at most maxExtractValue characters and all of them maxExtractTotal
 // bytes. Anything else is null. Strings lose invisible characters, are
-// scrubbed, and are written with "<", ">" and "&" escaped, so no page
+// scrubbed and then cut (so a secret across the cut is hidden whole), and
+// are written with "<", ">" and "&" escaped, so no page
 // string can make a tag.
 type extractWriter struct {
 	b     strings.Builder
@@ -417,8 +434,9 @@ type extractWriter struct {
 	started                bool
 }
 
-// count is how many items the activity log says were extracted: the
-// list items, or with no list the values found.
+// count is how many items the activity log says were extracted: every
+// list item, nested ones too, as maxExtractItems counts them; with no
+// list, the values found.
 func (w *extractWriter) count(tree *xnode) int {
 	if hasList(tree) {
 		return w.items
@@ -488,17 +506,19 @@ func (w *extractWriter) value(n *xnode, raw json.RawMessage) {
 		w.b.WriteString("null")
 		return
 	}
-	v := fence.StripInvisible(strings.Join(strings.Fields(*s), " "))
+	v := strings.Join(strings.Fields(fence.StripInvisible(*s)), " ")
 	if n.Attr == "href" || n.Attr == "src" {
 		if v = safeAddress(v, n.Attr == "href"); v == "" {
 			w.b.WriteString("null")
 			return
 		}
-	} else if c := capText(v, maxExtractValue); c != v {
+	}
+	v = w.scrub(v)
+	if c := capText(v, maxExtractValue); c != v {
 		v, w.cut = c, true
 	}
-	out, _ := json.Marshal(w.scrub(v))
-	if len(out) > w.left {
+	out, _ := json.Marshal(v)
+	if w.full || len(out) > w.left {
 		w.full = true
 		w.b.WriteString("null")
 		return
