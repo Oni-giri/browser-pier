@@ -12,7 +12,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
-// Session recordings (PROJ-23), for the signed-in admin only: no agent
+// Session recordings, for the signed-in admin only: no agent
 // token reaches any of these routes, and no API or MCP route lists them.
 
 // noAgents answers 401 to a request that carries a token (an agent's)
@@ -125,11 +125,13 @@ func (u *UI) playerPage(w http.ResponseWriter, r *http.Request) {
 }
 
 // sessionLog is a session's activity log, newest first: the live one
-// while it runs, then its profile's kept run. kept is false when neither
-// has it any more.
+// while it runs, then its profile's kept run (also if it stops between
+// the two looks). kept is false when neither has it any more.
 func (u *UI) sessionLog(profile, id string) (entries []sessions.Activity, kept, live bool) {
 	if s, ok := u.m.Live(profile); ok && s.ID == id {
-		return u.m.Activity(id), true, true
+		if entries := u.m.Activity(id); entries != nil {
+			return entries, true, true
+		}
 	}
 	for _, run := range u.m.Runs(profile) {
 		if run.SessionID == id {

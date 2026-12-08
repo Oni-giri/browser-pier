@@ -192,6 +192,43 @@ func TestPlayerShowsTheSessionsLog(t *testing.T) {
 	want(t, f.get("/profiles/google/recordings/"+recSession), http.StatusOK, "This session's log isn't kept any more", keptSentence)
 }
 
+// A recording's player shows its own session's log, never a newer
+// session's, stopped or live; and the profile page links the last run's
+// recording only, not an older run's when the last has none.
+func TestPlayerShowsItsOwnSessionsLog(t *testing.T) {
+	f := newFixture(t)
+	f.profile("google")
+	older := f.stopRun("research-bot", func(id string) { f.m.Note(id, "research-bot", "Clicked the older button") })
+	now := time.Now()
+	f.writeRecording(recording.Index{Profile: "google", Session: older.ID,
+		Segments: []recording.Segment{{File: "000001.mp4", Start: now.Add(-time.Minute), End: now}}})
+	f.stopRun("research-bot", func(id string) { f.m.Note(id, "research-bot", "Clicked the newer button") })
+
+	home := f.get("/profiles/google")
+	want(t, home, http.StatusOK, "Last run ended")
+	if strings.Contains(home.body, "Play its recording") {
+		t.Error("the profile page links an older run's recording as the last run's")
+	}
+
+	player := "/profiles/google/recordings/" + older.ID
+	play := f.get(player)
+	want(t, play, http.StatusOK, "Clicked the older button")
+	if strings.Contains(play.body, "Clicked the newer button") {
+		t.Error("the older session's player shows the newer stopped session's log")
+	}
+
+	live, _, err := f.m.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Note(live.ID, "research-bot", "Clicked the live button")
+	play = f.get(player)
+	want(t, play, http.StatusOK, "Clicked the older button")
+	if strings.Contains(play.body, "Clicked the live button") || strings.Contains(play.body, "Clicked the newer button") {
+		t.Error("the older session's player shows another session's log while one is live")
+	}
+}
+
 func TestRecordingsAreTheAdminsAlone(t *testing.T) {
 	f := newFixture(t)
 	f.profile("google")
