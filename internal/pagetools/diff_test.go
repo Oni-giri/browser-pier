@@ -256,6 +256,31 @@ func TestDiffSaysAChangePastTheLine(t *testing.T) {
 	}
 }
 
+// A node of another document, though its backend ID is the same, isn't
+// a changed state of the old one: its lines are a removed one and an
+// added one, each in its place.
+func TestDiffPairsOnlyInTheSameDocument(t *testing.T) {
+	docA := &subDoc{id: "FR-1", loader: "FL-a"}
+	docB := &subDoc{id: "FR-1", loader: "FL-b"}
+	like := ctl(5, "button", "Like", 0)
+	inA, inB := like, like
+	inA.in, inB.in = docA, docB
+	menu := ctl(1, "button", "Menu", 0)
+	body, _ := renderDiff([]item{inA, menu}, []item{menu, inB})
+	want := "- e5 button \"Like\"\n+ e5 button \"Like\""
+	if body != want {
+		t.Errorf("got\n%s\nwant\n%s", body, want)
+	}
+	// In the same document, it is one node's change.
+	changed := inA
+	changed.states = []string{"pressed"}
+	body, _ = renderDiff([]item{inA, menu}, []item{menu, changed})
+	want = "- e5 button \"Like\"\n+ e5 button \"Like\" [pressed]"
+	if body != want {
+		t.Errorf("got\n%s\nwant\n%s", body, want)
+	}
+}
+
 // TestBaselineNotKeptOnceTheLeaseEnded: a call whose lease has ended (its
 // session's may have, and OnEnd dropped its lists) keeps nothing, so no
 // list outlives its session (PROJ-114).

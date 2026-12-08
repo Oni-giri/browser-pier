@@ -94,6 +94,20 @@ func itemKey(it item) uint64 {
 	return k
 }
 
+// nodeID is an item's node in its document (frame and loader "" for the
+// top document), as itemKey tells them apart.
+type nodeID struct {
+	frame, loader string
+	backend       int64
+}
+
+func nodeOf(it item) nodeID {
+	if it.in == nil {
+		return nodeID{backend: it.backend}
+	}
+	return nodeID{it.in.id, it.in.loader, it.backend}
+}
+
 // compact makes the copy of a page's items that is kept as a baseline:
 // each with its key worked out from its whole text, then its strings cut
 // to what a diff line shows and copied, so a kept list holds no part of
@@ -210,11 +224,13 @@ func diffItems(old, new []item) itemDiff {
 		}
 	}
 	// A removed item whose node is still there with another line (a
-	// changed state) goes just before its new line instead.
-	sameNode := map[int64][]int{}
+	// changed state) goes just before its new line instead. The node is
+	// the same only in the same document.
+	sameNode := map[nodeID][]int{}
 	for i := range old {
 		if matchOld[i] < 0 {
-			sameNode[old[i].backend] = append(sameNode[old[i].backend], i)
+			k := nodeOf(old[i])
+			sameNode[k] = append(sameNode[k], i)
 		}
 	}
 	pairOf := make([]int, len(new)) // the old index, or -1
@@ -224,9 +240,10 @@ func diffItems(old, new []item) itemDiff {
 		if matchNew[j] >= 0 {
 			continue
 		}
-		if is := sameNode[new[j].backend]; len(is) > 0 {
+		k := nodeOf(new[j])
+		if is := sameNode[k]; len(is) > 0 {
 			pairOf[j], paired[is[0]] = is[0], true
-			sameNode[new[j].backend] = is[1:]
+			sameNode[k] = is[1:]
 		}
 	}
 	// A removed item whose enclosing item was removed or changed too goes
