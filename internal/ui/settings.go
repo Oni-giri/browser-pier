@@ -324,6 +324,7 @@ func (u *UI) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	try.Succeed()
+	u.dropOtherCookieExports(r)
 	u.log.Info("admin password changed from the UI")
 	done(w, r, "/settings", "Password changed. Other devices are signed out", false)
 }
@@ -339,6 +340,7 @@ func (u *UI) signOutOthers(w http.ResponseWriter, r *http.Request) {
 		done(w, r, "/settings", "Couldn't sign out the other devices", true)
 		return
 	}
+	u.dropOtherCookieExports(r)
 	u.log.Info("other devices signed out from the UI")
 	done(w, r, "/settings", "Other devices signed out", false)
 }

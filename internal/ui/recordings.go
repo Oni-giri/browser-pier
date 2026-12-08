@@ -15,18 +15,6 @@ import (
 // Session recordings, for the signed-in admin only: no agent
 // token reaches any of these routes, and no API or MCP route lists them.
 
-// noAgents answers 401 to a request that carries a token (an agent's)
-// and no admin session.
-func (u *UI) noAgents(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" && !u.web.SignedIn(r) {
-			http.Error(w, "recordings are for the admin, signed in", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 // recordingRow is one recording in the profile page's list.
 type recordingRow struct {
 	recording.Index

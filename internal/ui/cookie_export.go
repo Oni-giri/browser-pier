@@ -23,11 +23,14 @@ import (
 // session that read it.
 const cookieExportTTL = 10 * time.Minute
 
-// cookieExportDraft is the one read export an admin session holds.
+// cookieExportDraft is the one read export an admin session holds. Its
+// timer drops it at cookieExportTTL even if nothing asks for it again.
 type cookieExportDraft struct {
 	profile string
 	exp     *seedimport.Export
 	made    time.Time
+	gen     uint64
+	timer   *time.Timer
 }
 
 type cookieExportForm struct {
@@ -49,13 +52,17 @@ func (u *UI) keepCookieExport(r *http.Request, profile string, exp *seedimport.E
 	}
 	u.cookieExportMu.Lock()
 	defer u.cookieExportMu.Unlock()
-	now := u.now()
-	for k, v := range u.cookieExports {
-		if now.Sub(v.made) >= cookieExportTTL {
-			delete(u.cookieExports, k)
-		}
-	}
-	u.cookieExports[id] = cookieExportDraft{profile: profile, exp: exp, made: now}
+	u.dropCookieExportLocked(id)
+	u.cookieExportGen++
+	gen := u.cookieExportGen
+	u.cookieExports[id] = cookieExportDraft{profile: profile, exp: exp, made: u.now(), gen: gen,
+		timer: time.AfterFunc(cookieExportTTL, func() {
+			u.cookieExportMu.Lock()
+			defer u.cookieExportMu.Unlock()
+			if d, ok := u.cookieExports[id]; ok && d.gen == gen {
+				delete(u.cookieExports, id)
+			}
+		})}
 	return true
 }
 
@@ -73,7 +80,7 @@ func (u *UI) getCookieExport(r *http.Request, profile string) (*seedimport.Expor
 		return nil, false
 	}
 	if u.now().Sub(d.made) >= cookieExportTTL {
-		delete(u.cookieExports, id)
+		u.dropCookieExportLocked(id)
 		return nil, false
 	}
 	if d.profile != profile {
@@ -83,13 +90,38 @@ func (u *UI) getCookieExport(r *http.Request, profile string) (*seedimport.Expor
 }
 
 func (u *UI) dropCookieExport(r *http.Request) {
-	id := u.sessionID(r)
-	if id == "" {
-		return
+	if id := u.sessionID(r); id != "" {
+		u.dropCookieExportOf(id)
 	}
+}
+
+// dropCookieExportOf drops the export an admin session holds, if any:
+// when it signs out, for one.
+func (u *UI) dropCookieExportOf(sessionID string) {
 	u.cookieExportMu.Lock()
 	defer u.cookieExportMu.Unlock()
-	delete(u.cookieExports, id)
+	u.dropCookieExportLocked(sessionID)
+}
+
+// dropOtherCookieExports drops every admin session's export but r's, once
+// the other sessions are signed out.
+func (u *UI) dropOtherCookieExports(r *http.Request) {
+	keep := u.sessionID(r)
+	u.cookieExportMu.Lock()
+	defer u.cookieExportMu.Unlock()
+	for id := range u.cookieExports {
+		if id != keep {
+			u.dropCookieExportLocked(id)
+		}
+	}
+}
+
+// dropCookieExportLocked needs cookieExportMu held.
+func (u *UI) dropCookieExportLocked(id string) {
+	if d, ok := u.cookieExports[id]; ok {
+		d.timer.Stop()
+		delete(u.cookieExports, id)
+	}
 }
 
 // openCookieExport reads a stopped profile's cookies and localStorage,
@@ -122,14 +154,18 @@ func (u *UI) openCookieExport(w http.ResponseWriter, r *http.Request) {
 		cookies, err = u.readCookies(ctx, sock)
 		return err
 	}, func(ctx context.Context, dir string) error {
-		storage, storageErr = seedimport.ReadLocalStorage(ctx, filepath.Join(dir, "chrome"), dir)
-		return nil
+		storage, storageErr = u.readLocalStorage(ctx, filepath.Join(dir, "chrome"), dir)
+		// localStorage that can't be read in time is left out, but a
+		// shutdown or a request gone away ends the export.
+		return ctx.Err()
 	})
 	if err != nil {
 		var noRoom *sessions.NoRoomError
 		switch {
 		case errors.Is(err, profiles.ErrNotFound):
 			http.NotFound(w, r)
+		case errors.Is(err, context.Canceled), errors.Is(err, sessions.ErrClosed):
+			done(w, r, back, "Reading "+name+"'s cookies was stopped. Try again in a moment.", true)
 		case errors.Is(err, sessions.ErrProfileBusy):
 			done(w, r, back, "Stop "+name+"'s browser before exporting its cookies.", true)
 		case errors.Is(err, sessions.ErrProfileHeld):
@@ -208,7 +244,7 @@ func (u *UI) downloadCookieExport(w http.ResponseWriter, r *http.Request) {
 	}
 	cookies, keys := exp.Counts(selected)
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+name+"-cookies-"+time.Now().Format("2006-01-02")+`.json.age"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+"-cookies-"+u.now().Format("2006-01-02")+`.json.age"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	u.log.Info("exporting cookies", "profile", name, "domains", len(selected), "cookies", cookies, "localStorage_keys", keys)

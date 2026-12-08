@@ -14,16 +14,6 @@ import (
 // Admin sound-capture controls and listing: signed-in admin only. Agent
 // tokens use the scoped REST API routes instead and are refused here.
 
-func (u *UI) noAgentsCapture(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" && !u.web.SignedIn(r) {
-			http.Error(w, "admin capture controls require admin sign-in", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 var captureGapLabels = map[capture.Reason]string{
 	capture.Person:  "A person had control",
 	capture.Handoff: "A handoff was open",

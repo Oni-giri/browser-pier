@@ -8,11 +8,13 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +94,26 @@ func openAge(t *testing.T, b []byte) []byte {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// otherAdmin is a client signed in as another admin session (another device).
+func (f *fixture) otherAdmin(device string) *http.Client {
+	f.t.Helper()
+	cookie, _, err := f.admin.NewSession(context.Background(), false, device)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	su, _ := url.Parse(f.srv.URL)
+	jar.SetCookies(su, []*http.Cookie{{Name: auth.CookieName, Value: cookie, Path: "/"}})
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// cookieExportDrafts are the exports held in memory, for every session.
+func (f *fixture) cookieExportDrafts() []cookieExportDraft {
+	f.app.cookieExportMu.Lock()
+	defer f.app.cookieExportMu.Unlock()
+	return slices.Collect(maps.Values(f.app.cookieExports))
 }
 
 func noLSCopies(t *testing.T, f *fixture, profile string) {
@@ -254,24 +276,9 @@ func TestCookieExportPendingPerSession(t *testing.T) {
 	want(t, f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK, "Export cookies from github")
 
 	// Another admin session (another device) can't download it.
-	cookie, _, err := f.admin.NewSession(context.Background(), false, "phone")
-	if err != nil {
-		t.Fatal(err)
-	}
-	jar, _ := cookiejar.New(nil)
-	su, _ := url.Parse(f.srv.URL)
-	jar.SetCookies(su, []*http.Cookie{{Name: auth.CookieName, Value: cookie, Path: "/"}})
-	other := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/profiles/github/export-cookies/download", strings.NewReader(downloadForm(exportPass, "example.com").Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := other.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Content-Disposition") != "" || bytes.Contains(body, []byte("age-encryption")) {
-		t.Fatalf("another session downloaded the export: %d", resp.StatusCode)
+	r := f.doWith(f.otherAdmin("phone"), http.MethodPost, "/profiles/github/export-cookies/download", downloadForm(exportPass, "example.com"))
+	if r.code != http.StatusSeeOther || r.header.Get("Content-Disposition") != "" || strings.Contains(r.body, "age-encryption") {
+		t.Fatalf("another session downloaded the export: %d", r.code)
 	}
 
 	// Not another profile's.
@@ -294,6 +301,106 @@ func TestCookieExportPendingPerSession(t *testing.T) {
 	now = now.Add(10 * time.Minute)
 	if r := f.post("/profiles/gitlab/export-cookies/download", downloadForm(exportPass, "example.com")); !strings.Contains(flashOf(r), "expired") {
 		t.Fatalf("download at 10 minutes = %d %q", r.code, flashOf(r))
+	}
+}
+
+// TestCookieExportEvictedWhenIdle: a kept export's timer drops it from
+// memory with no request to ask for it, and the timer of an export that
+// was replaced leaves the new one alone.
+func TestCookieExportEvictedWhenIdle(t *testing.T) {
+	f := newFixture(t)
+	f.profile("github")
+	f.app.readCookies = func(context.Context, string) ([]seedimport.ExportCookie, error) { return exportCookies(), nil }
+	fireNow := func(d cookieExportDraft) {
+		f.app.cookieExportMu.Lock()
+		defer f.app.cookieExportMu.Unlock()
+		d.timer.Reset(time.Nanosecond)
+	}
+
+	want(t, f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK, "Export cookies from github")
+	first := f.cookieExportDrafts()
+	if len(first) != 1 || first[0].timer == nil {
+		t.Fatalf("drafts = %+v, want one with a timer", first)
+	}
+	want(t, f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK, "Export cookies from github")
+	fireNow(first[0])
+	time.Sleep(50 * time.Millisecond)
+	second := f.cookieExportDrafts()
+	if len(second) != 1 || second[0].gen == first[0].gen {
+		t.Fatalf("the replaced export's timer dropped the new one: %+v", second)
+	}
+
+	fireNow(second[0])
+	for deadline := time.Now().Add(5 * time.Second); len(f.cookieExportDrafts()) > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the export stayed in memory after its timer fired")
+		}
+	}
+	if r := f.post("/profiles/github/export-cookies/download", downloadForm(exportPass, "example.com")); !strings.Contains(flashOf(r), "expired") {
+		t.Fatalf("download after eviction = %d %q", r.code, flashOf(r))
+	}
+}
+
+// TestCookieExportDroppedOnSignOut: signing out drops the session's
+// export at once, and signing out the other devices drops theirs.
+func TestCookieExportDroppedOnSignOut(t *testing.T) {
+	f := newFixture(t)
+	f.profile("github")
+	f.app.readCookies = func(context.Context, string) ([]seedimport.ExportCookie, error) { return exportCookies(), nil }
+	phone := f.otherAdmin("phone")
+	want(t, f.doWith(phone, http.MethodPost, "/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK, "Export cookies from github")
+	want(t, f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK, "Export cookies from github")
+	if n := len(f.cookieExportDrafts()); n != 2 {
+		t.Fatalf("%d exports held, want 2", n)
+	}
+
+	if r := f.post("/settings/sign-out-others", url.Values{}); r.code != http.StatusSeeOther {
+		t.Fatalf("sign out others = %d", r.code)
+	}
+	if n := len(f.cookieExportDrafts()); n != 1 {
+		t.Fatalf("%d exports held after signing out the other devices, want 1 (this one's)", n)
+	}
+	if r := f.post("/profiles/github/export-cookies/download", downloadForm(exportPass, "example.com")); r.code != http.StatusOK {
+		t.Fatalf("this device's download = %d %q", r.code, flashOf(r))
+	}
+
+	want(t, f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK, "Export cookies from github")
+	if r := f.post("/logout", url.Values{}); r.code != http.StatusSeeOther {
+		t.Fatalf("sign out = %d", r.code)
+	}
+	if d := f.cookieExportDrafts(); len(d) != 0 {
+		t.Fatalf("the export outlived signing out: %+v", d)
+	}
+}
+
+// TestCookieExportStopsOnShutdown: a shutdown while localStorage is read
+// ends the export, holding nothing, while a read that gives up on its own
+// (its time limit, an unreadable file) leaves localStorage out.
+func TestCookieExportStopsOnShutdown(t *testing.T) {
+	f := newFixture(t)
+	f.profile("github")
+	f.app.readCookies = func(context.Context, string) ([]seedimport.ExportCookie, error) { return exportCookies(), nil }
+	f.app.readLocalStorage = func(context.Context, string, string) ([]seedimport.OriginStorage, error) {
+		return nil, seedimport.ErrLocalStorageUnread
+	}
+	want(t, f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true"), http.StatusOK,
+		"localStorage was left out because it couldn", `value="example.com"`)
+
+	stopped := make(chan error, 1)
+	f.app.readLocalStorage = func(ctx context.Context, _, _ string) ([]seedimport.OriginStorage, error) {
+		go func() { stopped <- f.m.StopImports(context.Background()) }()
+		<-ctx.Done()
+		return nil, seedimport.ErrLocalStorageUnread
+	}
+	r := f.post("/profiles/github/export-cookies", url.Values{}, "HX-Request", "true")
+	if !strings.Contains(flashOf(r), "Reading github's cookies was stopped.") {
+		t.Fatalf("export during shutdown = %d %q", r.code, flashOf(r))
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if d := f.cookieExportDrafts(); len(d) != 0 {
+		t.Fatalf("an export was kept though shutdown stopped it: %+v", d)
 	}
 }
 
@@ -401,9 +508,13 @@ func TestCookieExportIsTheAdminsAlone(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Errorf("%s %s: %d, want 401", who, path, resp.StatusCode)
+			}
+			if who == "agent token" && (!bytes.Contains(body, []byte("cookie exports are for the admin")) || bytes.Contains(body, []byte("recordings"))) {
+				t.Errorf("%s %s: 401 says %q", who, path, body)
 			}
 		}
 		if r := f.post(path, url.Values{}, "Sec-Fetch-Site", "cross-site"); r.code != http.StatusForbidden {
