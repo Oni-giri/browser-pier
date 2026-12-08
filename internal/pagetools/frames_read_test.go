@@ -250,6 +250,7 @@ func TestDiffSeesChangesInFrames(t *testing.T) {
 	snap := f.mustSnapshot(new(MaxMaxChars))
 	_, frame := lineRefs(t, snap, "iframe about:srcdoc")
 	_, post := lineRefs(t, snap, `button "Post"`)
+	nested, like := lineRefs(t, snap, `button "Like"`)
 	f.fb.behave[p.post].onClick = func() {
 		p.posts++
 		p.note.kids[0].text, p.note.kids[0].name = "Thanks for your comment.", "Thanks for your comment."
@@ -272,21 +273,42 @@ func TestDiffSeesChangesInFrames(t *testing.T) {
 		t.Errorf("unchanged lines in the changes:\n%s", ch)
 	}
 	// A frame that navigates is its lines gone and new ones, the top
-	// document's untouched.
+	// document's untouched. A removed line keeps the ref it had, which
+	// is stale once the diff is out.
 	tb := f.fb.tabs[0]
+	f.fb.mu.Lock()
+	oldLoader := p.nested.frameLoader
+	f.fb.mu.Unlock()
 	f.navigateFrame(tb, p.nested, el("#document", "RootWebArea", "", box(0, 0, 100, 40),
 		el("button", "button", "Unlike", box(5, 5, 60, 20), txt("Unlike", box(5, 5, 60, 20)))), "FL-next")
 	diff, err := f.tools.Snapshot(context.Background(), f.session(), f.who, SnapshotIn{Diff: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`button "Like"`, `button "Unlike"`, "\n- ", "\n+ "} {
+	for _, want := range []string{
+		"\n-     [in " + nested + "] " + like + ` button "Like"`,
+		`button "Unlike"`, "\n+ ",
+	} {
 		if !strings.Contains("\n"+diff, want) {
 			t.Errorf("missing %q in the diff:\n%s", want, diff)
 		}
 	}
 	if strings.Contains(diff, "Menu") || strings.Contains(diff, "Article") {
 		t.Errorf("the top document's lines are in the diff:\n%s", diff)
+	}
+	if _, err := f.act(Step{Action: "click", Ref: like, Pace: paceInstant}); !isStatus(err, http.StatusConflict) || !strings.Contains(err.Error(), "stale ref "+like) {
+		t.Errorf("the removed line's ref after the diff: %v", err)
+	}
+	f.tools.mu.Lock()
+	st := f.tools.pages[f.sess.ID]
+	f.tools.mu.Unlock()
+	for _, d := range st.refs.docs {
+		if d.loader == oldLoader {
+			t.Errorf("the navigated frame's old document %s is still in the ref map", oldLoader)
+		}
+	}
+	if len(st.refs.perDoc[docKey{tb.id, oldLoader}]) > 0 {
+		t.Errorf("refs of the navigated frame's old document are kept: %v", st.refs.perDoc[docKey{tb.id, oldLoader}])
 	}
 	checkSent(t, f.fb)
 }

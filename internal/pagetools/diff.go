@@ -532,7 +532,10 @@ func (c *call) changes(ctx context.Context, keepWhole bool) (*page, diffResult, 
 		navigated.kind = diffMovedUnder
 		return p, navigated, nil
 	}
-	c.st.refs.dropStale(target, p.live...)
+	// Refs to documents gone since (a frame that navigated or went) are
+	// dropped once the diff is written: its removed lines keep the refs
+	// they had.
+	defer c.st.refs.dropStale(target, p.live...)
 	b := c.t.baseline(sid, target)
 	switch {
 	case b == nil:
