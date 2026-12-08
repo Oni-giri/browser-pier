@@ -97,7 +97,7 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/handoff" \
 ```
 
 - It matches the origin and path only, never the query or fragment. Case counts.
-- It must be 4 to 200 characters, without `?` or `#`.
+- It must be 4 to 200 characters, without `?` or `#`, and name a page: a path such as `/account`, or a host such as `github.com/dashboard`. Patterns like `.com` or `www.` are refused.
 - When it ends this way, the response has `"until_url_reached": true` and the note `the page reached a matching address`.
 - The person sees that the handoff will end by itself, and can still tap **Done** or **Can't do this**.
 

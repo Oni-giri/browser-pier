@@ -28,6 +28,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/files"
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/keyplan"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
@@ -587,6 +588,82 @@ func TestHumanTypingThroughMCPIsCapped(t *testing.T) {
 	// Visual-mode browser refuses it for what it is).
 	if _, out := try("act", map[string]any{"steps": []any{step(strings.Repeat("a", 100), ""), step(strings.Repeat("b", 60), "instant")}}); strings.Contains(out, "at most 150") {
 		t.Errorf("act, 100 characters at human pace: %s", out)
+	}
+}
+
+// A human-paced act call estimated to outlast a client's timeout is
+// refused before any step runs: here 100 typed characters and 19 clicks,
+// about 55 s; the same steps at instant pace, or 9 clicks, pass.
+func TestHumanActThroughMCPIsTimeBound(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	try := func(steps []any) (bool, string) {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "act", Arguments: map[string]any{"session_id": s.ID, "steps": steps}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IsError, res.Content[0].(*sdk.TextContent).Text
+	}
+	steps := func(clicks int, pace string) []any {
+		out := []any{map[string]any{"action": "type", "ref": "e1", "text": strings.Repeat("a", 100), "pace": pace}}
+		for range clicks - 1 {
+			out = append(out, map[string]any{"action": "click", "ref": "e2", "pace": pace})
+		}
+		return out
+	}
+	if isErr, out := try(steps(20, "")); !isErr || !strings.Contains(out, "would take about 55 s at human pace") || !strings.Contains(out, "pace instant") {
+		t.Errorf("19 clicks and 100 characters at human pace: %v %s", isErr, out)
+	}
+	for name, st := range map[string][]any{"instant": steps(20, "instant"), "fewer clicks": steps(10, "human")} {
+		if _, out := try(st); strings.Contains(out, "would take about") {
+			t.Errorf("%s: %s", name, out)
+		}
+	}
+	// Over 20 steps, act's own 400 says so, not the estimate.
+	if isErr, out := try(steps(25, "")); !isErr || !strings.Contains(out, "steps: want 1 to 20") {
+		t.Errorf("25 steps at human pace: %v %s", isErr, out)
+	}
+	// A pace act refuses isn't estimated: act's 400 names it.
+	if isErr, out := try(steps(20, "slow")); !isErr || !strings.Contains(out, `pace "slow": want human or instant`) {
+		t.Errorf("20 steps at an unknown pace: %v %s", isErr, out)
+	}
+}
+
+// TestActTime: the estimate counts human-paced steps only (a step
+// without pace is one), and a call with none is 0, so it is never held to
+// the bound; a pace act refuses counts as not human, for act's 400.
+func TestActTime(t *testing.T) {
+	text := func(s string) *string { return &s }
+	const settle = actSettle
+	for _, c := range []struct {
+		name  string
+		steps []stepArgs
+		want  time.Duration
+	}{
+		{"none", nil, 0},
+		{"one click", []stepArgs{{Action: "click"}}, humanPointerStep},
+		{"hover, check, uncheck", []stepArgs{{Action: "hover", Pace: "human"}, {Action: "check"}, {Action: "uncheck"}}, 3*humanPointerStep + 2*settle},
+		{"several keys", []stepArgs{{Action: "press", Keys: "ctrl+a  Backspace Enter"}}, 3 * humanKeyPress},
+		{"typed", []stepArgs{{Action: "type", Text: text("héllo")}}, 5 * keyplan.HumanKey},
+		{"type without text", []stepArgs{{Action: "type"}}, 0},
+		{"fill and select", []stepArgs{{Action: "fill", Text: text("long text")}, {Action: "select", Option: "a"}}, settle},
+		{"one human among instant", []stepArgs{{Action: "click", Pace: "instant"}, {Action: "click"}, {Action: "type", Text: text("abc"), Pace: "instant"}}, humanPointerStep + 2*settle},
+		{"all instant", []stepArgs{{Action: "click", Pace: "instant"}, {Action: "press", Keys: "Enter", Pace: "instant"}, {Action: "type", Text: text("abc"), Pace: "instant"}}, 0},
+		{"a pace act refuses", []stepArgs{{Action: "click", Pace: "slow"}, {Action: "type", Text: text("abc"), Pace: "slow"}}, 0},
+	} {
+		if got := actTime(c.steps); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+	// Many steps at instant pace, past the bound on settling alone, still 0.
+	many := make([]stepArgs, 500)
+	for i := range many {
+		many[i] = stepArgs{Action: "click", Pace: "instant"}
+	}
+	if got := actTime(many); got != 0 {
+		t.Errorf("500 instant clicks: %s, want 0", got)
 	}
 }
 

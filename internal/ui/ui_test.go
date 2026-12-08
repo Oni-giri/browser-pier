@@ -725,6 +725,7 @@ func TestExportAndImport(t *testing.T) {
 	p.DefaultMode, p.Width, p.Height = profiles.ModeAPI, 1280, 800
 	p.Site, p.IconGlyph, p.IconColor = "mail.google.com", "envelope", "sky"
 	p.Record = true
+	p.Pace = profiles.PaceInstant
 	p.Proxy = "http://pier-{sticky}:pw@proxy.example:8080"
 	created, err := f.m.Profiles().Create(ctx, p)
 	if err != nil {
@@ -787,7 +788,7 @@ func TestExportAndImport(t *testing.T) {
 	}
 	copied, err := f.m.Profiles().Get(ctx, "google-copy")
 	if err != nil || copied.DefaultMode != profiles.ModeAPI || copied.Width != 1280 ||
-		copied.Site != "mail.google.com" || copied.IconGlyph != "envelope" || copied.IconColor != "sky" {
+		copied.Site != "mail.google.com" || copied.IconGlyph != "envelope" || copied.IconColor != "sky" || copied.Pace != profiles.PaceInstant {
 		t.Fatalf("imported profile %+v, %v", copied, err)
 	}
 	if copied.Record {

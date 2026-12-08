@@ -157,6 +157,7 @@ curl -s https://pier.example.com/api/profiles \
       "handoff_policy": "pin",
       "local_network": false,
       "block_ads": true,
+      "pace": "human",
       "status": "stopped"
     }
   ]
@@ -173,6 +174,7 @@ curl -s https://pier.example.com/api/profiles \
 | `handoff_policy` | `link`, `pin` or `signin`. |
 | `local_network` | Whether pages may reach private network addresses. |
 | `block_ads` | Whether ad and tracker blocking is on by default. |
+| `pace` | `human` or `instant`: how input moves when a call doesn't set `pace`. A call's own `pace` wins. |
 | `status` | Live session state, or `stopped`. |
 | `session_id` | The running session's ID. Left out when stopped. |
 | `in_use_by` | Connected agents, by token name. Left out when none. |

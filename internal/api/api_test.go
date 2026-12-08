@@ -539,6 +539,23 @@ func TestProfiles(t *testing.T) {
 	if p.HandoffPolicy != "signin" {
 		t.Fatalf("an agent couldn't raise the handoff policy: %s", p.HandoffPolicy)
 	}
+	// An agent may choose a profile's default pace either way: human
+	// unless it says.
+	if p.Pace != "human" {
+		t.Fatalf("a new profile's pace is %q, want human", p.Pace)
+	}
+	if code := f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "quick", "pace": "instant"}`, &p); code != http.StatusCreated || p.Pace != "instant" {
+		t.Fatalf("pace instant: %d %+v", code, p)
+	}
+	if code := f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "slow", "pace": "slow"}`, nil); code != http.StatusBadRequest {
+		t.Fatalf("pace slow: %d, want 400", code)
+	}
+	f.call(f.all, http.MethodGet, "/api/profiles", "", &list)
+	for _, lp := range list.Profiles {
+		if lp.Name == "quick" && lp.Pace != "instant" {
+			t.Fatalf("listed with pace %q", lp.Pace)
+		}
+	}
 }
 
 func TestSessions(t *testing.T) {

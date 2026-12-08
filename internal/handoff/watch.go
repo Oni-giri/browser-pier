@@ -37,7 +37,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -63,8 +65,7 @@ const (
 // the origin and path only, so a pattern with ? or # could never match,
 // and is refused, as are invisible characters and more than MaxUntilURL
 // characters. So is one that would match nearly any address: under
-// minUntilURL characters, made only of "/", "." and ":", or a bare scheme
-// ("https://").
+// minUntilURL characters, or one that names no page (namesAPage).
 func CheckUntilURL(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", fmt.Errorf("%w: not valid UTF-8", ErrBadUntilURL)
@@ -84,16 +85,57 @@ func CheckUntilURL(raw string) (string, error) {
 	if p == "" {
 		return "", nil
 	}
-	bare := strings.ToLower(p)
-	if b, ok := strings.CutPrefix(bare, "https"); ok {
-		bare = b
-	} else {
-		bare = strings.TrimPrefix(bare, "http")
+	rest := strings.ToLower(p)
+	hasScheme := false
+	for _, scheme := range []string{"https://", "http://"} {
+		if r, ok := strings.CutPrefix(rest, scheme); ok {
+			rest, hasScheme = r, true
+			break
+		}
 	}
-	if utf8.RuneCountInString(p) < minUntilURL || strings.Trim(bare, "/.:") == "" {
-		return "", fmt.Errorf("%w: too general, it would match nearly any address; give at least %d characters naming the page, like /account or example.com/home", ErrBadUntilURL, minUntilURL)
+	if utf8.RuneCountInString(p) < minUntilURL || !namesAPage(rest, hasScheme) {
+		return "", fmt.Errorf("%w: too general, it would match nearly any address; give at least %d characters naming a page: a path with at least 2 characters besides / and . (/account, /ok/), or a host (example.com/home, app.example.com, localhost, [::1]:8080)", ErrBadUntilURL, minUntilURL)
 	}
 	return p, nil
+}
+
+// namesAPage reports whether a pattern, without its scheme, names a page:
+// a path with at least 2 characters besides "/" and "." (/account, /ok/),
+// unless a scheme came before it (https:///account has no host), or a
+// host whose labels are all there (example.com, app.example.com, or
+// localhost alone) or a bracketed IPv6 address ([::1]), with or without a
+// port and path after it. ".com" or "www." would match nearly any site.
+func namesAPage(rest string, hasScheme bool) bool {
+	if path, ok := strings.CutPrefix(rest, "/"); ok && !hasScheme {
+		return utf8.RuneCountInString(strings.Trim(path, "/.")) >= 2
+	}
+	hostPort, _, _ := strings.Cut(rest, "/")
+	if lit, ok := strings.CutPrefix(hostPort, "["); ok {
+		ip, after, ok := strings.Cut(lit, "]")
+		if !ok {
+			return false
+		}
+		if _, err := netip.ParseAddr(ip); err != nil {
+			return false
+		}
+		if after == "" {
+			return true
+		}
+		port, ok := strings.CutPrefix(after, ":")
+		_, err := strconv.ParseUint(port, 10, 16)
+		return ok && err == nil
+	}
+	host, _, _ := strings.Cut(hostPort, ":")
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 && host != "localhost" {
+		return false
+	}
+	for _, l := range labels {
+		if l == "" || strings.IndexFunc(l, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' }) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // address is what a watch compares and matches of a tab's URL: its scheme,

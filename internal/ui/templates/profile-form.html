@@ -51,6 +51,14 @@
           </div>
           <span class="hint">Visual: agents see screenshots and click like a person. API: agents drive the page over CDP.</span>
         </div>
+        <div class="field">
+          <span class="label">Pace</span>
+          <div class="seg full">
+            <label><input type="radio" name="pace" value="human"{{if ne .Profile.Pace "instant"}} checked{{end}}><span>Human (default)</span></label>
+            <label><input type="radio" name="pace" value="instant"{{if eq .Profile.Pace "instant"}} checked{{end}}><span>Instant</span></label>
+          </div>
+          <span class="hint">How agents' clicks and typing move when a call doesn't say. Human: the pointer glides and keys come at a typist's rhythm, so calls take longer. Instant: at once. A call's own pace wins; this applies at once, a running browser included.</span>
+        </div>
         <div class="two">
           <label class="field"><span class="label">Auto-stop</span>
             <select class="input" name="auto_stop">{{range .AutoStopChoices}}<option value="{{.}}"{{if eq (minutesOf $.Profile.AutoStop) .}} selected{{end}}>{{if eq . 0}}Never{{else}}After {{.}} min idle{{end}}</option>{{end}}</select>

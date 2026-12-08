@@ -278,6 +278,35 @@ func TestSnapshotDiff(t *testing.T) {
 	}
 }
 
+// The baseline is the tab's, like its refs, not a token's: agents sharing
+// a browser share it, so one agent's diff compares with the other's last
+// read, and becomes the baseline for both.
+func TestDiffBaselineIsSharedByTheSessionsAgents(t *testing.T) {
+	f := newFixture(t)
+	p := newMenuPage(f.fb)
+	f.fb.addTab("https://example.com/", p.doc, true)
+	other := Caller{TokenID: "tok2", Agent: "helper"}
+	diff := func(who Caller) string {
+		t.Helper()
+		out, err := f.tools.Snapshot(context.Background(), f.session(), who, SnapshotIn{Diff: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.closedAfter()
+		return out
+	}
+	f.mustSnapshot(nil) // the first agent's
+	f.fb.mu.Lock()
+	f.fb.behave[p.menu].onClick()
+	f.fb.mu.Unlock()
+	if out := diff(other); strings.Contains(out, "No earlier snapshot") || !strings.Contains(out, `button "Menu" [expanded]`) {
+		t.Fatalf("the other agent's diff doesn't compare with the first's snapshot:\n%s", out)
+	}
+	if out := diff(f.who); !strings.HasSuffix(out, diffNoChanges) {
+		t.Errorf("the first agent's diff after the other's:\n%s", out)
+	}
+}
+
 func TestActChangesInput(t *testing.T) {
 	f := newFixture(t)
 	f.fb.addTab("https://example.com/", newMenuPage(f.fb).doc, true)

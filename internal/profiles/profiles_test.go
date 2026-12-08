@@ -213,6 +213,39 @@ func TestNewProfilesBlockAds(t *testing.T) {
 	}
 }
 
+// A profile's default pace is human; it can be set to instant, an empty
+// one is stored as human, and anything else is refused.
+func TestPace(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	if New("shop").Pace != PaceHuman {
+		t.Fatal("a new profile isn't human-paced")
+	}
+	p := New("shop")
+	p.Pace = ""
+	if got, err := s.Create(ctx, p); err != nil || got.Pace != PaceHuman {
+		t.Fatalf("create with no pace: %+v, %v", got, err)
+	}
+	p, _ = s.Get(ctx, "shop")
+	if p.Pace != PaceHuman {
+		t.Fatalf("stored pace %q", p.Pace)
+	}
+	p.Pace = PaceInstant
+	if got, err := s.Update(ctx, p); err != nil || got.Pace != PaceInstant {
+		t.Fatalf("update: %+v, %v", got, err)
+	}
+	if list, _ := s.List(ctx); len(list) != 1 || list[0].Pace != PaceInstant {
+		t.Fatalf("list: %+v", list)
+	}
+	p.Pace = "slow"
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "pace") {
+		t.Fatalf("pace slow: %v", err)
+	}
+	if _, err := s.Update(ctx, p); err == nil {
+		t.Fatal("stored pace slow")
+	}
+}
+
 func TestRecordSessionsIsOffUntilTheAdminSetsIt(t *testing.T) {
 	ctx := context.Background()
 	s := newStore(t)

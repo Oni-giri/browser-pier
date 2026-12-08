@@ -31,6 +31,14 @@ const (
 	PolicySignIn HandoffPolicy = "signin" // the admin password
 )
 
+// Pace is how agents' input moves when a call doesn't say.
+type Pace string
+
+const (
+	PaceHuman   Pace = "human"   // the pointer glides, keys come at a typist's rhythm
+	PaceInstant Pace = "instant" // at once
+)
+
 // ImportState tracks an offline cookie/localStorage import (#127).
 type ImportState string
 
@@ -100,6 +108,11 @@ type Profile struct {
 	// default; only the admin sets it in the web UI, never an agent or
 	// an archive import.
 	AllowSoundCapture bool
+	// Pace is the pace agents' input takes when a call doesn't give one:
+	// PaceHuman (the default; "" is read as it) or PaceInstant. A call's
+	// own pace wins. Agents may set it when creating a profile: it is
+	// how input looks, not a security setting.
+	Pace Pace
 	// Site is the profile's main site as set, a hostname such as
 	// mail.google.com: its favicon is the profile's icon. Optional.
 	Site string
@@ -141,6 +154,7 @@ func New(name string) Profile {
 		Height:        900,
 		HandoffPolicy: PolicyPIN,
 		BlockAds:      true,
+		Pace:          PaceHuman,
 	}
 }
 
@@ -165,6 +179,11 @@ func (p Profile) Validate() error {
 	case PolicyLink, PolicyPIN, PolicySignIn:
 	default:
 		return fmt.Errorf("handoff policy %q: want %q, %q or %q", p.HandoffPolicy, PolicyLink, PolicyPIN, PolicySignIn)
+	}
+	switch p.Pace {
+	case "", PaceHuman, PaceInstant:
+	default:
+		return fmt.Errorf("pace %q: want %q or %q", p.Pace, PaceHuman, PaceInstant)
 	}
 	if p.TimeZone != "" {
 		if _, err := time.LoadLocation(p.TimeZone); err != nil || p.TimeZone == "Local" {
@@ -240,7 +259,7 @@ func NewStore(db *sql.DB) *Store { return &Store{db: db, now: time.Now} }
 
 const columns = `name, default_mode, auto_stop_minutes, screen_width, screen_height, proxy, handoff_policy, created_at, updated_at,
 	tz_override, locale_override, geo_country, geo_time_zone, geo_ip, geo_checked_at, local_network,
-	site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state, allow_sound_capture`
+	site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state, allow_sound_capture, pace`
 
 // Create adds a new profile. SiteInferred and StickyToken are kept as
 // given, for an imported profile; a profile without a token gets one.
@@ -274,6 +293,9 @@ func (s *Store) create(ctx context.Context, p Profile, state ImportState) (Profi
 	if p.StickyToken == "" {
 		p.StickyToken = NewStickyToken()
 	}
+	if p.Pace == "" {
+		p.Pace = PaceHuman
+	}
 	if validSite(p.SiteInferred) != nil {
 		p.SiteInferred = ""
 	}
@@ -282,11 +304,11 @@ func (s *Store) create(ctx context.Context, p Profile, state ImportState) (Profi
 	p.ImportState = state
 	res, err := s.db.ExecContext(ctx, `INSERT INTO profiles (name, default_mode, auto_stop_minutes, screen_width, screen_height,
 		proxy, handoff_policy, created_at, updated_at, tz_override, locale_override, local_network,
-		site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state, allow_sound_capture) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		site, site_inferred, icon_glyph, icon_color, block_ads, record_sessions, sticky_token, import_state, allow_sound_capture, pace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (name) DO NOTHING`,
 		p.Name, p.DefaultMode, int(p.AutoStop/time.Minute), p.Width, p.Height, p.Proxy, p.HandoffPolicy,
 		now.UnixMilli(), now.UnixMilli(), p.TimeZone, p.Locale, p.LocalNetwork,
-		p.Site, p.SiteInferred, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.StickyToken, string(state), p.AllowSoundCapture)
+		p.Site, p.SiteInferred, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.StickyToken, string(state), p.AllowSoundCapture, p.Pace)
 	if err != nil {
 		return Profile{}, err
 	}
@@ -303,12 +325,15 @@ func (s *Store) Update(ctx context.Context, p Profile) (Profile, error) {
 	if err := p.Validate(); err != nil {
 		return Profile{}, err
 	}
+	if p.Pace == "" {
+		p.Pace = PaceHuman
+	}
 	now := s.now().Truncate(time.Millisecond)
 	res, err := s.db.ExecContext(ctx, `UPDATE profiles SET default_mode = ?, auto_stop_minutes = ?, screen_width = ?,
 		screen_height = ?, proxy = ?, handoff_policy = ?, tz_override = ?, locale_override = ?, local_network = ?,
-		site = ?, icon_glyph = ?, icon_color = ?, block_ads = ?, record_sessions = ?, allow_sound_capture = ?, updated_at = ? WHERE name = ?`,
+		site = ?, icon_glyph = ?, icon_color = ?, block_ads = ?, record_sessions = ?, allow_sound_capture = ?, pace = ?, updated_at = ? WHERE name = ?`,
 		p.DefaultMode, int(p.AutoStop/time.Minute), p.Width, p.Height, p.Proxy, p.HandoffPolicy, p.TimeZone, p.Locale, p.LocalNetwork,
-		p.Site, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.AllowSoundCapture, now.UnixMilli(), p.Name)
+		p.Site, p.IconGlyph, p.IconColor, p.BlockAds, p.Record, p.AllowSoundCapture, p.Pace, now.UnixMilli(), p.Name)
 	if err != nil {
 		return Profile{}, err
 	}
@@ -395,7 +420,7 @@ func scan(row interface{ Scan(...any) error }) (Profile, error) {
 	var created, updated, checked int64
 	err := row.Scan(&p.Name, &p.DefaultMode, &autoStop, &p.Width, &p.Height, &p.Proxy, &p.HandoffPolicy, &created, &updated,
 		&p.TimeZone, &p.Locale, &p.Location.Country, &p.Location.TimeZone, &p.Location.IP, &checked, &p.LocalNetwork,
-		&p.Site, &p.SiteInferred, &p.IconGlyph, &p.IconColor, &p.BlockAds, &p.Record, &p.StickyToken, &p.ImportState, &p.AllowSoundCapture)
+		&p.Site, &p.SiteInferred, &p.IconGlyph, &p.IconColor, &p.BlockAds, &p.Record, &p.StickyToken, &p.ImportState, &p.AllowSoundCapture, &p.Pace)
 	p.AutoStop = time.Duration(autoStop) * time.Minute
 	p.CreatedAt, p.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
 	if checked != 0 {

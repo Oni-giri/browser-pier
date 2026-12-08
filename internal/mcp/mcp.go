@@ -54,10 +54,9 @@ type Server struct {
 	// (tests set others).
 	docs *docs.Docs
 
-	// large holds a place for each request whose body may be over
-	// smallBody, so only a couple of near-cap messages are in memory at
-	// once (see gateLarge).
-	large chan struct{}
+	// large lets requests whose body may be over smallBody in a few at
+	// a time, so only a couple of near-cap messages are in memory at once.
+	large *largeGate
 }
 
 // smallBody is the SDK's default body limit: a request known to be no
@@ -65,17 +64,23 @@ type Server struct {
 // waits for a place in Server.large.
 const smallBody = 4 << 20
 
-// largeAtOnce is how many large requests are served at once. An
-// upload_file near its cap holds several copies of its message (the
-// SDK's read, the raw arguments, the decoded string and bytes): over
-// 100 MiB each.
+// largeAtOnce is how many large requests are served at once, in all;
+// each token has one of them at a time. An upload_file near its cap
+// holds several copies of its message (the SDK's read, the raw
+// arguments, the decoded string and bytes): over 100 MiB each.
 const largeAtOnce = 2
+
+// largeReadTime is how long a large request's body may take to arrive
+// once it has its places: a near-cap upload_file (about 28 MiB in base64)
+// needs only some 250 KB/s, and a body that trickles in slower lets go of
+// its places instead of holding them up for everyone.
+const largeReadTime = 2 * time.Minute
 
 // New makes the MCP endpoint over api, the mux the agent API is registered on.
 func New(api http.Handler, web *auth.Web, log *slog.Logger, version string) *Server {
 	return &Server{api: api, web: web, log: log, version: version,
 		handlers: map[string]*sdk.StreamableHTTPHandler{}, screens: map[string]screen{}, maxUpload: MaxUpload,
-		docs: docs.Embedded(), large: make(chan struct{}, largeAtOnce)}
+		docs: docs.Embedded(), large: newLargeGate(largeAtOnce, largeReadTime)}
 }
 
 // Register adds /mcp, for agents with a token.
@@ -93,17 +98,44 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del(hostHeader)
 	r.Header.Set(peerHeader, r.RemoteAddr)
 	r.Header.Set(hostHeader, r.Host)
-	gateLarge(s.large, s.handler(tok)).ServeHTTP(w, r)
+	s.large.wrap(tok.ID, s.handler(tok)).ServeHTTP(w, r)
 }
 
-// gateLarge serves a request whose body is over smallBody only while it
-// holds a place in sem, so the raised body limit (room for one
-// upload_file) can't be multiplied by many requests at once. A body of
+// largeGate serves a request whose body is over smallBody only while it
+// holds a place of its token's (one each) and one of all (at most a
+// few), so the raised body limit (room for one upload_file) can't be
+// multiplied by many requests at once, and one token's slow uploads take
+// at most one of the places the others share. Once in, its body has
+// readTime to arrive.
+type largeGate struct {
+	all      chan struct{}
+	readTime time.Duration
+	mu       sync.Mutex
+	tokens   map[string]chan struct{} // by token ID; a token's place
+}
+
+func newLargeGate(atOnce int, readTime time.Duration) *largeGate {
+	return &largeGate{all: make(chan struct{}, atOnce), readTime: readTime, tokens: map[string]chan struct{}{}}
+}
+
+// token is a token's own place.
+func (g *largeGate) token(id string) chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, ok := g.tokens[id]
+	if !ok {
+		c = make(chan struct{}, 1)
+		g.tokens[id] = c
+	}
+	return c
+}
+
+// wrap serves a request of the token tokenID through the gate. A body of
 // unknown length (chunked) is read up to smallBody first, as the SDK's
 // default limit allows any request: one that ends by then goes on like a
-// small one, and a longer one waits for a place. The handler's own limit
-// still caps every body.
-func gateLarge(sem chan struct{}, next http.Handler) http.Handler {
+// small one, and a longer one waits for its places. The handler's own
+// limit still caps every body.
+func (g *largeGate) wrap(tokenID string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body == nil || r.Body == http.NoBody || (r.ContentLength >= 0 && r.ContentLength <= smallBody) {
 			next.ServeHTTP(w, r)
@@ -126,12 +158,18 @@ func gateLarge(sem chan struct{}, next http.Handler) http.Handler {
 				io.Closer
 			}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-r.Context().Done():
-			return
+		for _, sem := range []chan struct{}{g.token(tokenID), g.all} {
+			select {
+			case sem <- struct{}{}:
+			case <-r.Context().Done():
+				return
+			}
+			defer func() { <-sem }()
 		}
-		defer func() { <-sem }()
+		// net/http clears it once the body has all arrived. Not
+		// supported by every writer (a test's recorder): the server's
+		// own limits stay then.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.readTime))
 		next.ServeHTTP(w, r)
 	})
 }

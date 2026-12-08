@@ -55,7 +55,8 @@ func rows(t *testing.T, d *sql.DB, table, key string) map[string]map[string]any 
 
 // A database from 0.6.0 keeps its sessions, a running one among them, as
 // they were, but for the size of the screen each was started with
-// (PROJ-214), which isn't known.
+// (PROJ-214), which isn't known; its profiles keep their settings, and
+// the ones added since take their defaults (agents' input human-paced).
 func TestSessionsFrom060KeepAllButTheirUnknownScreen(t *testing.T) {
 	ctx := context.Background()
 	// Not t.TempDir: its long paths would overflow a Unix socket path.
@@ -133,6 +134,10 @@ func TestSessionsFrom060KeepAllButTheirUnknownScreen(t *testing.T) {
 			t.Errorf("%s: allow_sound_capture = %v, want 0", name, row["allow_sound_capture"])
 		}
 		delete(row, "allow_sound_capture")
+		if row["pace"] != "human" {
+			t.Errorf("%s: pace = %v, want human", name, row["pace"])
+		}
+		delete(row, "pace")
 		if !maps.Equal(row, profiles[name]) {
 			t.Errorf("a profile changed:\n%v\n%v", profiles[name], row)
 		}
