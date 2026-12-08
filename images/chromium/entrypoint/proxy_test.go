@@ -2,15 +2,21 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -192,5 +198,146 @@ func TestChromiumAlwaysGoesThroughTheForwarder(t *testing.T) {
 		if !strings.Contains(args, want) {
 			t.Errorf("missing %s: %s", want, args)
 		}
+	}
+}
+
+// tickingClock is a clock that moves a second each time it is read.
+func tickingClock() func() time.Time {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	return func() time.Time {
+		at = at.Add(time.Second)
+		return at
+	}
+}
+
+func localRefusal(ip, name string, port int) *egressRefusal {
+	return &egressRefusal{class: classLocal, ip: netip.MustParseAddr(ip), name: name, port: port}
+}
+
+func TestRefusalLogKeepsLocalAddresses(t *testing.T) {
+	l := refusalLog{now: tickingClock()}
+	l.add(localRefusal("192.168.1.20", "", 80))
+	l.add(localRefusal("192.168.1.20", "printer.lan", 443))
+	l.add(localRefusal("10.0.0.1", "", 22))
+	l.add(localRefusal("192.168.1.20", "", 80))   // a port seen before moves to the front
+	l.add(localRefusal("192.168.1.20", "", 8080)) //
+	l.add(localRefusal("192.168.1.20", "", 9000)) // and a fourth pushes the oldest out
+	got := l.snapshot()
+	if len(got.Entries) != 2 || got.LocalEvicted != 0 || got.Always.Count != 0 {
+		t.Fatalf("%+v", got)
+	}
+	e := got.Entries[0]
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if e.IP != "192.168.1.20" || e.Count != 5 || e.Name != "printer.lan" ||
+		!e.FirstSeen.Equal(start.Add(time.Second)) || !e.LastSeen.Equal(start.Add(6*time.Second)) ||
+		!slices.Equal(e.Ports, []int{9000, 8080, 80}) {
+		t.Errorf("most recent entry %+v", e)
+	}
+	if e := got.Entries[1]; e.IP != "10.0.0.1" || e.Count != 1 || e.Name != "" || !slices.Equal(e.Ports, []int{22}) || !e.FirstSeen.Equal(e.LastSeen) {
+		t.Errorf("older entry %+v", e)
+	}
+	// The snapshot is a copy.
+	got.Entries[0].Ports[0] = 1
+	if l.snapshot().Entries[0].Ports[0] != 9000 {
+		t.Error("the snapshot shares the log's ports")
+	}
+
+	// A name is the page's: cut to 60 bytes.
+	l.add(localRefusal("10.0.0.2", strings.Repeat("a", 300)+".test", 80))
+	if n := l.snapshot().Entries[0].Name; n != strings.Repeat("a", 60) {
+		t.Errorf("name %q (%d bytes)", n, len(n))
+	}
+}
+
+func TestRefusalLogIsBounded(t *testing.T) {
+	l := refusalLog{now: tickingClock()}
+	for i := range 300 {
+		l.add(localRefusal(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}).String(), "", 443))
+	}
+	got := l.snapshot()
+	if len(got.Entries) != maxRefusedAddrs || got.LocalEvicted != 300-maxRefusedAddrs {
+		t.Fatalf("%d entries, %d evicted", len(got.Entries), got.LocalEvicted)
+	}
+	// The least recently refused go first.
+	if got.Entries[0].IP != "10.0.1.43" || got.Entries[maxRefusedAddrs-1].IP != "10.0.0.236" {
+		t.Errorf("kept %s … %s", got.Entries[0].IP, got.Entries[maxRefusedAddrs-1].IP)
+	}
+	// Refused again, an address is kept over one refused since.
+	l.add(localRefusal("10.0.0.236", "", 443))
+	l.add(localRefusal("10.9.9.9", "", 443))
+	got = l.snapshot()
+	if got.Entries[1].IP != "10.0.0.236" || got.LocalEvicted != 300-maxRefusedAddrs+1 || slices.ContainsFunc(got.Entries, func(e refusedAddr) bool { return e.IP == "10.0.0.237" }) {
+		t.Errorf("after refusing 10.0.0.236 again: %v, %d evicted", got.Entries[:2], got.LocalEvicted)
+	}
+
+	// Always-blocked refusals are a count: they push nothing out.
+	before := got.Entries
+	for i := range 500 {
+		l.add(&egressRefusal{class: classAlways, ip: netip.AddrFrom4([4]byte{127, 0, byte(i >> 8), byte(i)})})
+	}
+	l.add(&egressRefusal{class: classAlways, name: "app.localhost"})
+	got = l.snapshot()
+	if !slices.EqualFunc(got.Entries, before, func(a, b refusedAddr) bool { return a.IP == b.IP && a.Count == b.Count }) || got.LocalEvicted != 300-maxRefusedAddrs+1 {
+		t.Errorf("always-blocked refusals changed the local entries: %d evicted", got.LocalEvicted)
+	}
+	if got.Always.Count != 501 || got.Always.Last != "app.localhost" {
+		t.Errorf("always %+v", got.Always)
+	}
+}
+
+// TestRefusalLogLine: the container's log says what was refused, never
+// what would let it through (its last line can reach agents).
+func TestRefusalLogLine(t *testing.T) {
+	var buf bytes.Buffer
+	f, err := newForwarder(nil, egressPolicy{}, slog.New(slog.NewJSONHandler(&buf, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lookup = fakeDNS(map[string][]string{"printer.lan": {"192.168.1.20"}, "meta.test": {"169.254.169.254"}})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go f.serve(ln)
+	for _, host := range []string{"printer.lan", "10.1.2.3", "meta.test", "localhost"} {
+		if _, err := socksGet(t, ln.Addr().String(), host, 8443); err == nil {
+			t.Fatalf("%s: connected", host)
+		}
+	}
+	type line struct {
+		Msg   string `json:"msg"`
+		Class string `json:"class"`
+		To    string `json:"to"`
+		Name  string `json:"name"`
+	}
+	var got []line
+	for _, s := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if strings.Contains(strings.ToLower(s), "local network access") || strings.Contains(s, "Edit") || strings.Contains(s, "8443") {
+			t.Errorf("log line says too much: %s", s)
+		}
+		var l line
+		if err := json.Unmarshal([]byte(s), &l); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, l)
+	}
+	want := []line{
+		{"refused a connection", "local", "192.168.1.20", "printer.lan"},
+		{"refused a connection", "local", "10.1.2.3", ""},
+		{"refused a connection", "always", "169.254.169.254", "meta.test"},
+		{"refused a connection", "always", "", "localhost"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("log lines\n%+v\nwant\n%+v", got, want)
+	}
+	r := f.refusals.snapshot()
+	if len(r.Entries) != 2 || r.Always.Count != 2 || r.Always.Last != "localhost" || f.refused.Load() != 4 {
+		t.Errorf("refusals %+v, refused %d", r, f.refused.Load())
+	}
+	// Offline (blockAll) refuses everything, but isn't the ranges' doing.
+	off, _ := newForwarder(nil, egressPolicy{blockAll: true}, slog.New(slog.DiscardHandler))
+	if _, err := off.dial(context.Background(), "10.0.0.1:80"); !errors.Is(err, errRefused) || errors.As(err, new(*egressRefusal)) {
+		t.Errorf("offline: %v", err)
 	}
 }

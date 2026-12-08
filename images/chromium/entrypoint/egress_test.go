@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,61 +18,194 @@ import (
 )
 
 func TestEgressPolicy(t *testing.T) {
+	const pub, loc, alw = refusalClass(""), classLocal, classAlways
 	for _, c := range []struct {
 		ip           string
 		plain, local bool // allowed without and with the local-network opt-in
+		class        refusalClass
 	}{
-		{"93.184.215.14", true, true},
-		{"2606:2800:21f:cb07:6820:80da:af6b:8b2c", true, true},
-		{"8.8.8.8", true, true},
+		{"93.184.215.14", true, true, pub},
+		{"2606:2800:21f:cb07:6820:80da:af6b:8b2c", true, true, pub},
+		{"8.8.8.8", true, true, pub},
 		// The Docker host and its containers, the LAN, Tailscale.
-		{"172.17.0.1", false, true},
-		{"172.31.255.254", false, true},
-		{"10.21.0.1", false, true},
-		{"192.168.1.1", false, true},
-		{"100.101.102.103", false, true},
-		{"fd7a:115c:a1e0::1", false, true},
+		{"172.17.0.1", false, true, loc},
+		{"172.16.0.1", false, true, loc},
+		{"172.31.255.254", false, true, loc},
+		{"172.32.0.1", true, true, pub},
+		{"10.0.0.1", false, true, loc},
+		{"10.21.0.1", false, true, loc},
+		{"192.168.1.1", false, true, loc},
+		{"100.64.0.1", false, true, loc},
+		{"100.101.102.103", false, true, loc},
+		{"100.127.255.254", false, true, loc},
+		{"100.128.0.1", true, true, pub},
+		{"fd7a:115c:a1e0::1", false, true, loc},
+		{"fc00::1", false, true, loc},
 		// Never: loopback, metadata and other link-local, the rest.
-		{"127.0.0.1", false, false},
-		{"127.8.9.10", false, false},
-		{"::1", false, false},
-		{"169.254.169.254", false, false},
-		{"fd00:ec2::254", false, false},
-		{"100.100.100.200", false, false},
-		{"fe80::1", false, false},
-		{"fe80::1%eth0", false, false},
-		{"0.0.0.0", false, false},
-		{"::", false, false},
-		{"224.0.0.1", false, false},
-		{"255.255.255.255", false, false},
+		{"127.0.0.1", false, false, alw},
+		{"127.8.9.10", false, false, alw},
+		{"::1", false, false, alw},
+		{"169.254.169.254", false, false, alw},
+		{"169.254.1.1", false, false, alw},
+		{"fd00:ec2::254", false, false, alw},
+		{"100.100.100.200", false, false, alw},
+		{"fe80::1", false, false, alw},
+		{"fe80::1%eth0", false, false, alw},
+		{"fec0::1", false, false, alw},
+		{"0.0.0.0", false, false, alw},
+		{"::", false, false, alw},
+		{"192.0.0.8", false, false, alw},
+		{"198.18.0.1", false, false, alw},
+		{"224.0.0.1", false, false, alw},
+		{"ff02::1", false, false, alw},
+		{"240.0.0.1", false, false, alw},
+		{"255.255.255.255", false, false, alw},
+		{"100::1", false, false, alw},
 		// The same addresses written another way.
-		{"::ffff:127.0.0.1", false, false},
-		{"::ffff:169.254.169.254", false, false},
-		{"::ffff:192.168.1.1", false, true},
-		{"64:ff9b::a9fe:a9fe", false, false}, // NAT64 for 169.254.169.254
-		{"64:ff9b::c0a8:101", false, true},   // and for 192.168.1.1
-		{"64:ff9b::808:808", true, true},
-		{"2002:a9fe:a9fe::1", false, false}, // 6to4 for 169.254.169.254
-		{"2002:c0a8:101::1", false, true},   // and for 192.168.1.1
-		{"2002:808:808::1", true, true},
-		{"::127.0.0.1", false, false},                          // IPv4-compatible
-		{"2001:0:4136:e378:8000:63bf:3fff:fdd2", false, false}, // Teredo
-		{"64:ff9b:1::a9fe:a9fe", false, false},                 // local-use NAT64
+		{"::ffff:127.0.0.1", false, false, alw},
+		{"::ffff:169.254.169.254", false, false, alw},
+		{"::ffff:192.168.1.1", false, true, loc},
+		{"::ffff:100.100.100.200", false, false, alw},
+		{"64:ff9b::a9fe:a9fe", false, false, alw}, // NAT64 for 169.254.169.254
+		{"64:ff9b::7f00:1", false, false, alw},    // and for 127.0.0.1
+		{"64:ff9b::c0a8:101", false, true, loc},   // and for 192.168.1.1
+		{"64:ff9b::a00:1", false, true, loc},      // and for 10.0.0.1
+		{"64:ff9b::808:808", true, true, pub},
+		{"2002:a9fe:a9fe::1", false, false, alw}, // 6to4 for 169.254.169.254
+		{"2002:c0a8:101::1", false, true, loc},   // and for 192.168.1.1
+		{"2002:6440:1::1", false, true, loc},     // and for 100.64.0.1
+		{"2002:808:808::1", true, true, pub},
+		{"::127.0.0.1", false, false, alw},                          // IPv4-compatible
+		{"2001:0:4136:e378:8000:63bf:3fff:fdd2", false, false, alw}, // Teredo
+		{"64:ff9b:1::a9fe:a9fe", false, false, alw},                 // local-use NAT64
+		{"64:ff9b:1::c0a8:101", false, false, alw},                  // even for a LAN address
 		// The host's own public address, as the admin gave it.
-		{"203.0.113.10", false, true},
-		{"::ffff:203.0.113.10", false, true},
-		{"203.0.113.11", true, true},
+		{"203.0.113.10", false, true, loc},
+		{"::ffff:203.0.113.10", false, true, loc},
+		{"64:ff9b::cb00:710a", false, true, loc},
+		{"2002:cb00:710a::1", false, true, loc},
+		{"203.0.113.11", true, true, pub},
 	} {
 		ip := netip.MustParseAddr(c.ip)
 		host := []netip.Addr{netip.MustParseAddr("203.0.113.10")}
-		if got := (egressPolicy{host: host}).allows(ip); got != c.plain {
-			t.Errorf("%s: allowed %t, want %t", c.ip, got, c.plain)
-		}
-		if got := (egressPolicy{localNetwork: true, host: host}).allows(ip); got != c.local {
-			t.Errorf("%s with the local network: allowed %t, want %t", c.ip, got, c.local)
+		for _, on := range []bool{false, true} {
+			p := egressPolicy{localNetwork: on, host: host}
+			want := c.plain
+			if on {
+				want = c.local
+			}
+			if got := p.allows(ip); got != want {
+				t.Errorf("%s (local network %t): allowed %t, want %t", c.ip, on, got, want)
+			}
+			// classify is the verdict allows gives, with its class.
+			if ok, class := p.classify(ip); ok != want || class != c.class {
+				t.Errorf("%s (local network %t): classify = %t, %q; want %t, %q", c.ip, on, ok, class, want, c.class)
+			}
+			r := p.refuse("", ip)
+			switch {
+			case want && r != nil:
+				t.Errorf("%s (local network %t): refused %v", c.ip, on, r)
+			case !want && (r == nil || r.class != c.class || r.ip != embedded(ip) || r.name != ""):
+				t.Errorf("%s (local network %t): refusal %+v, want class %q", c.ip, on, r, c.class)
+			}
 		}
 		if (egressPolicy{blockAll: true, localNetwork: true}).allows(ip) {
 			t.Errorf("%s with blockAll: allowed, want refused", c.ip)
+		}
+	}
+}
+
+// TestEgressRefusalClasses: both classes are refusals; a name is judged
+// by all its addresses, and one always blocked makes it always.
+func TestEgressRefusalClasses(t *testing.T) {
+	addrs := func(ss ...string) []netip.Addr {
+		var out []netip.Addr
+		for _, s := range ss {
+			out = append(out, netip.MustParseAddr(s))
+		}
+		return out
+	}
+	p := egressPolicy{}
+	for _, c := range []struct {
+		ips   []string
+		class refusalClass
+		ip    string
+	}{
+		{[]string{"192.168.1.1", "127.0.0.1"}, classAlways, "127.0.0.1"},
+		{[]string{"127.0.0.1", "192.168.1.1"}, classAlways, "127.0.0.1"},
+		{[]string{"192.168.1.1", "10.0.0.1"}, classLocal, "192.168.1.1"},
+		{[]string{"93.184.215.14", "10.0.0.5"}, classLocal, "10.0.0.5"},
+		{[]string{"93.184.215.14", "::ffff:10.0.0.5"}, classLocal, "10.0.0.5"},
+		{[]string{"10.0.0.5", "64:ff9b::a9fe:a9fe"}, classAlways, "169.254.169.254"},
+	} {
+		r := p.refuse("multi.test", addrs(c.ips...)...)
+		if r == nil || r.class != c.class || r.ip.String() != c.ip || r.name != "multi.test" {
+			t.Errorf("%v: %+v, want %s to %s", c.ips, r, c.class, c.ip)
+			continue
+		}
+		var err error = r
+		if !errors.Is(err, errRefused) {
+			t.Errorf("%v: %v isn't errRefused", c.ips, err)
+		}
+		want, other := errRefusedLocal, errRefusedAlways
+		if c.class == classAlways {
+			want, other = other, want
+		}
+		if !errors.Is(err, want) || errors.Is(err, other) {
+			t.Errorf("%v: %v, want only %v", c.ips, err, want)
+		}
+	}
+	if r := p.refuse("public.test", addrs("93.184.215.14", "8.8.8.8")...); r != nil {
+		t.Errorf("public addresses refused: %v", r)
+	}
+	// With the opt-in, a LAN address next to a loopback one still goes.
+	if r := (egressPolicy{localNetwork: true}).refuse("x.test", addrs("192.168.1.1", "127.0.0.1")...); r == nil || r.class != classAlways {
+		t.Errorf("with the local network: %+v, want always", r)
+	}
+	if r := (egressPolicy{localNetwork: true}).refuse("x.test", addrs("192.168.1.1", "10.0.0.1")...); r != nil {
+		t.Errorf("with the local network: refused %v", r)
+	}
+	// errRefused itself still covers both, for the forwarder's count.
+	if !errors.Is(errRefusedLocal, errRefused) || !errors.Is(errRefusedAlways, errRefused) {
+		t.Error("a class doesn't wrap errRefused")
+	}
+}
+
+// TestForwarderRefusalClasses: dial tells the classes apart, localhost
+// names are always, and the port comes along.
+func TestForwarderRefusalClasses(t *testing.T) {
+	f, err := newForwarder(nil, egressPolicy{host: []netip.Addr{netip.MustParseAddr("203.0.113.10")}}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lookup = fakeDNS(map[string][]string{
+		"lan.test":   {"192.168.1.1"},
+		"mixed.test": {"192.168.1.1", "127.0.0.1"},
+		"host.test":  {"203.0.113.10"},
+	})
+	for _, c := range []struct {
+		addr     string
+		class    refusalClass
+		ip, name string
+		port     int
+	}{
+		{"192.168.1.1:80", classLocal, "192.168.1.1", "", 80},
+		{"[::ffff:10.0.0.1]:8443", classLocal, "10.0.0.1", "", 8443},
+		{"lan.test:443", classLocal, "192.168.1.1", "lan.test", 443},
+		{"host.test:22", classLocal, "203.0.113.10", "host.test", 22},
+		{"mixed.test:443", classAlways, "127.0.0.1", "mixed.test", 443},
+		{"127.0.0.1:9222", classAlways, "127.0.0.1", "", 9222},
+		{"[fd00:ec2::254]:80", classAlways, "fd00:ec2::254", "", 80},
+		{"app.localhost:80", classAlways, "invalid IP", "app.localhost", 80},
+	} {
+		_, err := f.dial(context.Background(), c.addr)
+		var r *egressRefusal
+		if !errors.As(err, &r) || !errors.Is(err, errRefused) {
+			t.Errorf("%s: %v, want a refusal", c.addr, err)
+			continue
+		}
+		if r.class != c.class || r.ip.String() != c.ip || r.name != c.name || r.port != c.port {
+			t.Errorf("%s: %+v, want %s %s %q port %d", c.addr, r, c.class, c.ip, c.name, c.port)
 		}
 	}
 }
