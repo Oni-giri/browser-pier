@@ -1,6 +1,9 @@
 // Package seedimport parses, validates, and writes exported browser cookies
 // and localStorage into a BrowserPier profile through an offline Chromium
-// container (#127).
+// container (#127), and reads them back out of a stopped profile for an
+// encrypted Playwright storageState export: cookies over CDP from the same
+// offline container, localStorage from a private copy of its LevelDB once
+// the container has stopped.
 //
 // Security invariant: cookie names, cookie values, and localStorage values
 // are never included in errors, logs, or review summaries — only counts,

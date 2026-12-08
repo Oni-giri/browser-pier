@@ -384,18 +384,12 @@ func (c *cdpClient) call(ctx context.Context, sessionID, method string, params a
 }
 
 func (c *cdpClient) getCookies(ctx context.Context) ([]CookieKey, error) {
-	var r struct {
-		Cookies []struct {
-			Name   string `json:"name"`
-			Domain string `json:"domain"`
-			Path   string `json:"path"`
-		} `json:"cookies"`
-	}
-	if err := c.call(ctx, "", "Storage.getCookies", nil, &r); err != nil {
+	cookies, err := c.allCookies(ctx)
+	if err != nil {
 		return nil, err
 	}
-	keys := make([]CookieKey, 0, len(r.Cookies))
-	for _, ck := range r.Cookies {
+	keys := make([]CookieKey, 0, len(cookies))
+	for _, ck := range cookies {
 		keys = append(keys, CookieKey{Name: ck.Name, Domain: ck.Domain, Path: ck.Path})
 	}
 	return keys, nil
