@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -673,8 +674,15 @@ func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) 
 		WHERE profile = ? AND state IN ('starting', 'running', 'needs_help', 'stopping')`, now.UnixMilli(), profile); err != nil {
 		return nil, p, err
 	}
+	// A profile with a vault login starts with Chromium's password manager
+	// off, and the session says so.
+	linked, err := m.profiles.HasLogin(ctx, profile)
+	if err != nil {
+		return nil, p, err
+	}
 	s := Session{ID: newID(), Profile: profile, Mode: mode, State: Starting, CreatedAt: now, UpdatedAt: now, BlockAds: p.BlockAds && !opts.AllowAds,
-		Width: p.Width, Height: p.Height} // the profile launch starts it with
+		Width: p.Width, Height: p.Height, // the profile launch starts it with
+		PasswordManagerDisabled: linked}
 	if err := insertSession(ctx, m.db, s); err != nil {
 		return nil, p, err
 	}
@@ -814,6 +822,13 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 			"BROWSERPIER_MODE=" + string(m.snapshot(l).Mode),
 		},
 	}
+	if m.snapshot(l).PasswordManagerDisabled {
+		if err := m.writeVaultPolicy(); err != nil {
+			m.abort(l, "", fmt.Sprintf("writing the password manager policy: %v", err))
+			return
+		}
+		spec.VaultPolicy = filepath.Join(m.layout.HostDataDir, docker.VaultPolicyPath)
+	}
 	var cid string
 	for retried := false; ; retried = true {
 		var err error
@@ -849,6 +864,39 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 	}
 	m.watch(l, cid)
 	m.awaitReady(l, cid)
+}
+
+// writeVaultPolicy writes the policy that turns off Chromium's password
+// manager (docker.VaultPolicyJSON) unless it is there already. Its folder
+// is BrowserPier's own and never mounted whole into a browser; the file
+// is mounted read-only, so no browser can change it. It is replaced, not
+// rewritten, so a browser running with it keeps the file it has.
+func (m *Manager) writeVaultPolicy() error {
+	path := filepath.Join(m.layout.DataDir, docker.VaultPolicyPath)
+	if b, err := os.ReadFile(path); err == nil && bytes.Equal(b, docker.VaultPolicyJSON) { //nolint:gosec // a fixed path under the data dir
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // browsers must read it, as any user they run as
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".policy-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(docker.VaultPolicyJSON); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // prepare creates the profile's folders and writes this start's marker.
