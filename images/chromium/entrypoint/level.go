@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -76,12 +77,20 @@ type leveler struct {
 	busy    atomic.Bool
 }
 
-// levelAnswer is what a window heard: its loudest peak, and how many
-// measurements it made (0: the pipeline gave none, so it heard nothing).
+// levelAnswer is what a window heard: its loudest peak, how many
+// measurements it made, and whether the pipeline was playing, with the
+// sound server's clock. The null sink's monitor gives no samples while
+// nothing plays, so a pipeline that played and measured nothing heard
+// silence; one that never played heard nothing it can vouch for.
 type levelAnswer struct {
-	PeakDB float64 `json:"peak_db"`
-	Levels int     `json:"levels"`
+	PeakDB  float64 `json:"peak_db"`
+	Levels  int     `json:"levels"`
+	Playing bool    `json:"playing"`
 }
+
+// playingLine is what gst-launch prints once the pipeline plays on
+// pulsesrc's clock: it reached the sound server and its monitor.
+const playingLine = "New clock: GstPulseSrcClock"
 
 func (l *leveler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	window := levelDefault
@@ -148,8 +157,11 @@ func (l *leveler) listen(ctx context.Context, window time.Duration) (levelAnswer
 	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 4096), 64<<10)
 	for sc.Scan() {
-		if v, ok := peakOf(sc.Text()); ok {
+		line := sc.Text()
+		if v, ok := peakOf(line); ok {
 			ans.PeakDB, ans.Levels = max(ans.PeakDB, v), ans.Levels+1
+		} else if strings.HasPrefix(line, playingLine) {
+			ans.Playing = true
 		}
 	}
 	<-stopped // the pipe closes as the pipeline exits

@@ -333,25 +333,34 @@ func crop(img image.Image, box image.Rectangle, width int) image.Image {
 }
 
 // Sound listens to the browser's sound for window (the entrypoint's GET
-// /audio/level) and says its loudest peak, in dBFS. A window that made no
-// measurement heard nothing it can vouch for: an error, not silence.
+// /audio/level) and says its loudest peak, in dBFS. The sound server's
+// monitor gives no samples while nothing plays, so a window whose
+// pipeline played and measured nothing heard silence; one whose pipeline
+// never played heard nothing it can vouch for: an error, not silence.
 func (s *Sources) Sound(ctx context.Context, sess sessions.Session, window time.Duration) (float64, error) {
 	body, err := s.get(ctx, sess.Profile, "/audio/level?ms="+strconv.FormatInt(window.Milliseconds(), 10), maxSmall)
 	if err != nil {
 		return 0, err
 	}
 	var out struct {
-		PeakDB *float64 `json:"peak_db"`
-		Levels int      `json:"levels"`
+		PeakDB  *float64 `json:"peak_db"`
+		Levels  int      `json:"levels"`
+		Playing bool     `json:"playing"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil || out.PeakDB == nil {
 		return 0, errors.New("the browser's sound level couldn't be read")
 	}
-	if out.Levels <= 0 {
-		return 0, errors.New("the browser measured no sound level")
+	switch {
+	case out.Levels > 0:
+		return *out.PeakDB, nil
+	case out.Playing:
+		return silentDB, nil
 	}
-	return *out.PeakDB, nil
+	return 0, errors.New("the browser couldn't listen to its sound")
 }
+
+// silentDB is a window that heard no sample: silence.
+const silentDB = -200.0
 
 // chooserID is a chooser's id as the browser names them: never page text.
 var chooserID = regexp.MustCompile(`^c[0-9]{1,9}$`)

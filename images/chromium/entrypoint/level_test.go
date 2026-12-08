@@ -56,11 +56,11 @@ func TestPeakOf(t *testing.T) {
 	}
 }
 
-// fakeLevels prints level messages as gst-launch would, then waits to be
-// ended.
+// fakeLevels prints level messages as gst-launch would, once it plays on
+// the sound server's clock, then waits to be ended.
 func fakeLevels(peaks ...string) func() *exec.Cmd {
 	var script strings.Builder
-	script.WriteString("echo 'Setting pipeline to PLAYING ...'; ")
+	script.WriteString("echo 'Setting pipeline to PLAYING ...'; echo 'New clock: GstPulseSrcClock'; ")
 	for _, p := range peaks {
 		script.WriteString(`echo 'Got message #1 from element "level0" (element): level, peak=(double){ ` + p + ` };'; `)
 	}
@@ -85,7 +85,7 @@ func TestLevelerAnswersTheLoudestPeakAndEndsItsPipeline(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got.PeakDB != -20.5 || got.Levels != 3 {
+	if got.PeakDB != -20.5 || got.Levels != 3 || !got.Playing {
 		t.Fatalf("answer %+v, want peak -20.5 over 3 levels", got)
 	}
 	if took := time.Since(began); took > 5*time.Second {
@@ -96,14 +96,23 @@ func TestLevelerAnswersTheLoudestPeakAndEndsItsPipeline(t *testing.T) {
 	}
 }
 
+// The idle null sink's monitor gives no samples: a pipeline that played
+// and measured nothing heard silence. One that never played (no sound
+// server, no element) says so.
 func TestLevelerHeardNothingIsSilent(t *testing.T) {
 	l := &leveler{command: fakeLevels()}
 	ans, err := l.listen(context.Background(), 250*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ans.Levels != 0 || ans.PeakDB != silentDB {
-		t.Fatalf("answer %+v, want silence with no levels", ans)
+	if ans.Levels != 0 || ans.PeakDB != silentDB || !ans.Playing {
+		t.Fatalf("answer %+v, want silence with no levels, playing", ans)
+	}
+	l = &leveler{command: func() *exec.Cmd {
+		return exec.Command("sh", "-c", "echo 'ERROR: pipeline could not be constructed: no element \"level\".'; exit 1")
+	}}
+	if ans, err = l.listen(context.Background(), time.Second); err != nil || ans.Playing || ans.Levels != 0 {
+		t.Fatalf("a pipeline that never played: %+v, %v", ans, err)
 	}
 }
 

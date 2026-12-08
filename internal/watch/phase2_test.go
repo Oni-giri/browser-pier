@@ -22,9 +22,10 @@ func TestSound(t *testing.T) {
 		want float64
 		ok   bool
 	}{
-		{`{"peak_db":-20.5,"levels":5}`, -20.5, true},
-		{`{"peak_db":-200,"levels":1}`, -200, true},
-		{`{"peak_db":-200,"levels":0}`, 0, false}, // measured nothing: unknown, not silence
+		{`{"peak_db":-20.5,"levels":5,"playing":true}`, -20.5, true},
+		{`{"peak_db":-200,"levels":1,"playing":true}`, -200, true},
+		{`{"peak_db":-200,"levels":0,"playing":true}`, -200, true}, // nothing played: silence
+		{`{"peak_db":-200,"levels":0}`, 0, false},                  // never played: unknown, not silence
 		{`{"levels":3}`, 0, false},
 		{`not json`, 0, false},
 	} {
