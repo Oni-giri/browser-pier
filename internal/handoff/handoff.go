@@ -118,12 +118,14 @@ type Handoff struct {
 	// queued for the admin's webhook: queued, not delivered.
 	Notified bool
 	// A credential approval's (credential.go): the token that asked, the
-	// field, the vault item checked and the person's choice ("" until
-	// they make one). Origin is then the origin the field was checked on.
-	TokenID string
-	Field   fence.CredentialKind
-	ItemID  string
-	Choice  Choice
+	// field, the vault item checked, its name then, and the person's
+	// choice ("" until they make one). Origin is then the origin the
+	// field was checked on.
+	TokenID  string
+	Field    fence.CredentialKind
+	ItemID   string
+	ItemName string
+	Choice   Choice
 }
 
 // Service creates and tracks handoffs.
@@ -295,10 +297,11 @@ func (s *Service) Open(ctx context.Context, r Request) (Handoff, string, error) 
 // credentialOpen is what a credential approval stores besides a
 // handoff's own (RequestCredential).
 type credentialOpen struct {
-	tokenID string
-	field   fence.CredentialKind
-	itemID  string
-	origin  string
+	tokenID  string
+	field    fence.CredentialKind
+	itemID   string
+	itemName string
+	origin   string
 }
 
 // open is Open, and RequestCredential's with cred.
@@ -344,7 +347,7 @@ func (s *Service) open(ctx context.Context, r Request, cred *credentialOpen) (Ha
 		Policy: Stricter(p.HandoffPolicy, require), Status: Pending, UntilURL: until, CreatedAt: now, ExpiresAt: now.Add(Lifetime),
 	}
 	if cred != nil {
-		h.TokenID, h.Field, h.ItemID, h.Origin = cred.tokenID, cred.field, cred.itemID, cred.origin
+		h.TokenID, h.Field, h.ItemID, h.ItemName, h.Origin = cred.tokenID, cred.field, cred.itemID, cred.itemName, cred.origin
 	} else {
 		h.Origin = s.pageOrigin(ctx, sess.Profile)
 	}
@@ -366,10 +369,10 @@ func (s *Service) open(ctx context.Context, r Request, cred *credentialOpen) (Ha
 	// (runEnd), which frees the browser for the next handoff: agents are
 	// told of them in order.
 	s.mu.Lock()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch, token_id, field, item_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = s.db.ExecContext(ctx, `INSERT INTO handoffs (id, session_id, profile, agent, reason, detail, origin, policy, status, token_hash, created_at, expires_at, until_url, help_epoch, token_id, field, item_id, item_name)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.ID, h.SessionID, h.Profile, h.Agent, h.Reason, h.Detail, h.Origin, h.Policy, h.Status, hash(token),
-		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch, h.TokenID, h.Field, h.ItemID)
+		h.CreatedAt.UnixMilli(), h.ExpiresAt.UnixMilli(), h.UntilURL, epoch, h.TokenID, h.Field, h.ItemID, h.ItemName)
 	if err == nil {
 		s.m.TellHandoff(sessionID, sessions.HandoffOpened)
 	} else {
@@ -466,14 +469,14 @@ func Origin(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-const columns = `id, session_id, profile, agent, reason, detail, origin, policy, status, note, pin_failures, created_at, expires_at, browser_hash, until_url, auto_done, help_epoch, token_id, field, item_id, choice`
+const columns = `id, session_id, profile, agent, reason, detail, origin, policy, status, note, pin_failures, created_at, expires_at, browser_hash, until_url, auto_done, help_epoch, token_id, field, item_id, item_name, choice`
 
 func scan(row interface{ Scan(...any) error }) (Handoff, error) {
 	var h Handoff
 	var created, expires int64
 	var browser string
 	err := row.Scan(&h.ID, &h.SessionID, &h.Profile, &h.Agent, &h.Reason, &h.Detail, &h.Origin, &h.Policy, &h.Status, &h.Note,
-		&h.PINFailures, &created, &expires, &browser, &h.UntilURL, &h.Auto, &h.helpEpoch, &h.TokenID, &h.Field, &h.ItemID, &h.Choice)
+		&h.PINFailures, &created, &expires, &browser, &h.UntilURL, &h.Auto, &h.helpEpoch, &h.TokenID, &h.Field, &h.ItemID, &h.ItemName, &h.Choice)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Handoff{}, ErrNotFound
 	}
@@ -819,6 +822,9 @@ type endAs struct {
 	// approval's end.
 	origin    string
 	attention bool
+	// approval, for a credential approval's fill, is how it was approved
+	// (fill history); "" otherwise.
+	approval Approval
 }
 
 // ending is a handoff's end under way: done closes once it is over, with
@@ -959,6 +965,9 @@ func (s *Service) runEnd(e *ending, h Handoff, as endAs) {
 			s.m.NoteFill(h.SessionID, h.Agent, logNote, as.origin, as.attention)
 		} else {
 			s.m.NoteHandoff(h.SessionID, logNote)
+		}
+		if h.Reason == Credential {
+			s.recordAnswer(h, as)
 		}
 		s.log.Info("handoff finished", "handoff", h.ID, "profile", h.Profile, "status", as.status, "until_url_reached", h.Auto)
 	}
@@ -1239,7 +1248,10 @@ func (s *Service) Wait(ctx context.Context, id string, wait time.Duration) (Hand
 
 // Sweep checks every pending handoff, every interval: one whose time is
 // up expires and one whose browser stopped is cancelled, so the agents
-// waiting on them hear at once and their browsers go back to them.
+// waiting on them hear at once and their browsers go back to them. At
+// its start and every interval it also deletes the standing approvals
+// unused for StandingLife and the fill history older than HistoryLife
+// (pruneVault).
 //
 // It stops when ctx ends or the service closes, and Close waits for it,
 // so no sweep reads the database after Close has returned.
@@ -1252,6 +1264,7 @@ func (s *Service) Sweep(ctx context.Context, every time.Duration) {
 	s.endWG.Add(1)
 	s.mu.Unlock()
 	defer s.endWG.Done()
+	s.pruneVault(ctx)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -1267,6 +1280,7 @@ func (s *Service) Sweep(ctx context.Context, every time.Duration) {
 }
 
 func (s *Service) sweep(ctx context.Context) {
+	s.pruneVault(ctx)
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM handoffs WHERE status = 'pending'`)
 	if err != nil {
 		return

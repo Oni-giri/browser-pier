@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -91,6 +92,8 @@ type fakePage struct {
 	input  []string // Input.* calls' params
 	typed  []string // /input/secret bodies
 	secret int      // /input/secret's status
+	// onType, if set, runs as /input/secret is asked to type.
+	onType func()
 }
 
 func (p *fakePage) set(change func(state, after map[string]any)) {
@@ -165,8 +168,11 @@ func newCredFixture(t *testing.T, mode profiles.Mode) *credFixture {
 		b, _ := io.ReadAll(r.Body)
 		page.mu.Lock()
 		page.typed = append(page.typed, string(b))
-		status := page.secret
+		status, on := page.secret, page.onType
 		page.mu.Unlock()
+		if on != nil {
+			on()
+		}
 		w.WriteHeader(status)
 	})
 	mux.Handle("/", inner)
@@ -180,7 +186,15 @@ func newCredFixture(t *testing.T, mode profiles.Mode) *credFixture {
 	}
 	v := &fakeVault{item: vault.ItemSummary{ID: itemID, Name: "Example account", URIs: []vault.URI{{Value: "https://accounts.example.com"}},
 		HasUsername: true, HasPassword: true}}
-	cf := &credFixture{fixture: f, page: page, vault: v, sess: s, log: &bytes.Buffer{}, fills: map[string]bool{"t1": true}}
+	// The agent's tokens, as standing approvals need them: t1 asks, t2
+	// is another agent.
+	for _, id := range []string{"t1", "t2"} {
+		if _, err := f.svc.db.Exec(`INSERT INTO agent_tokens (id, name, hash, hint, all_profiles, vault_fills, created_at) VALUES (?, ?, ?, 'xxxx', 1, 1, 0)`,
+			id, map[string]string{"t1": "claude", "t2": "other-bot"}[id], "hash-"+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cf := &credFixture{fixture: f, page: page, vault: v, sess: s, log: &bytes.Buffer{}, fills: map[string]bool{"t1": true, "t2": true}}
 	f.svc.log = slog.New(slog.NewTextHandler(cf.log, nil))
 	f.svc.SetCredentials(v, func(_ context.Context, id string) (bool, error) {
 		cf.page.mu.Lock()
@@ -190,7 +204,19 @@ func newCredFixture(t *testing.T, mode profiles.Mode) *credFixture {
 	return cf
 }
 
+// request asks for field to be filled as token t1 ("claude"), expecting
+// an approval to be opened.
 func (f *credFixture) request(field fence.CredentialKind) (Handoff, string, error) {
+	f.t.Helper()
+	ans, err := f.ask(field)
+	if ans.Standing != nil {
+		f.t.Fatalf("filled under a standing approval: %+v", *ans.Standing)
+	}
+	return ans.Handoff, ans.Token, err
+}
+
+// ask asks for field to be filled as token t1 ("claude").
+func (f *credFixture) ask(field fence.CredentialKind) (CredentialAnswer, error) {
 	return f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: f.sess.ID, TokenID: "t1", Agent: "claude", Field: field, PINSet: true})
 }
 
@@ -224,6 +250,7 @@ func (f *credFixture) noLeaks(where ...string) {
 	for _, a := range f.m.Activity(f.sess.ID) {
 		all = append(all, a.What, a.Origin)
 	}
+	all = append(all, f.dump("vault_standing_approvals"), f.dump("vault_fill_history"))
 	all = append(all, f.log.String())
 	all = append(all, where...)
 	for _, s := range all {
@@ -296,7 +323,7 @@ func TestRequestCredentialNeedsABrowserStartedWithTheLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.svc.SetCredentials(&fakeVault{item: vault.ItemSummary{ID: itemID, HasPassword: true}}, func(context.Context, string) (bool, error) { return true, nil })
-	_, _, err := f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: s.ID, TokenID: "t1", Agent: "claude", Field: fence.CredentialPassword, PINSet: true})
+	_, err := f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: s.ID, TokenID: "t1", Agent: "claude", Field: fence.CredentialPassword, PINSet: true})
 	var fe *FillError
 	if !errors.As(err, &fe) || fe.Status != http.StatusConflict || !strings.Contains(fe.Msg, "restart the browser") {
 		t.Fatalf("%v", err)
@@ -343,16 +370,18 @@ func TestCredentialApprovalIsNeverLinkOnly(t *testing.T) {
 	}
 
 	// No PIN set: the admin's sign-in. And require raises, never lowers.
-	h, _, err = f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: f.sess.ID, TokenID: "t1", Agent: "claude",
+	ans, err := f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: f.sess.ID, TokenID: "t1", Agent: "claude",
 		Field: fence.CredentialPassword, Require: profiles.PolicyLink, PINSet: false})
+	h = ans.Handoff
 	if err != nil || h.Policy != profiles.PolicySignIn {
 		t.Fatalf("no PIN: %+v, %v", h, err)
 	}
 	if _, err := f.svc.Withdraw(context.Background(), h, ""); err != nil {
 		t.Fatal(err)
 	}
-	h, _, err = f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: f.sess.ID, TokenID: "t1", Agent: "claude",
+	ans, err = f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: f.sess.ID, TokenID: "t1", Agent: "claude",
 		Field: fence.CredentialPassword, Require: profiles.PolicySignIn, PINSet: true})
+	h = ans.Handoff
 	if err != nil || h.Policy != profiles.PolicySignIn {
 		t.Fatalf("require signin: %+v, %v", h, err)
 	}
@@ -830,4 +859,33 @@ func TestStatsCountAnsweredApprovals(t *testing.T) {
 	if err != nil || n != 2 || median < 29*time.Second || median > 31*time.Second {
 		t.Fatalf("stats: %d, %s, %v", n, median, err)
 	}
+}
+
+// dump is every row of a table, as text.
+func (f *credFixture) dump(table string) string {
+	f.t.Helper()
+	rows, err := f.svc.db.Query(`SELECT * FROM ` + table)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, _ := rows.Columns()
+	var b strings.Builder
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			f.t.Fatal(err)
+		}
+		for i, v := range vals {
+			if raw, ok := v.([]byte); ok {
+				vals[i] = string(raw)
+			}
+		}
+		fmt.Fprintln(&b, vals...)
+	}
+	return b.String()
 }

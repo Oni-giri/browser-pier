@@ -22,12 +22,14 @@ import (
 // field of its profile's linked login (username, password or TOTP code)
 // to be filled into the field that has the focus. BrowserPier checks the
 // page, then opens a credential approval: a handoff whose page asks the
-// person first, Allow once, No, or I'll do it myself, which turns it into
-// an ordinary handoff. Allowed, BrowserPier reads the value, checks the
-// page again, types the value at once, and checks what it typed. The
-// agent never sees the value: it is registered as the session's secret
-// before the first keystroke, so everything the agent reads hides it
-// (internal/scrub).
+// person first, Allow once, Always, No, or I'll do it myself, which turns
+// it into an ordinary handoff. Allowed, BrowserPier reads the value,
+// checks the page again, types the value at once, and checks what it
+// typed; Always also makes a standing approval (standing.go), under which
+// later requests for the same page fill at once, the same way, without
+// asking. The agent never sees the value: it is registered as the
+// session's secret before the first keystroke, so everything the agent
+// reads hides it (internal/scrub).
 //
 // The session is held (sessions.FillHold) only while BrowserPier checks
 // or types, never across the approval, which pauses the agent as any
@@ -53,7 +55,10 @@ type Choice string
 
 const (
 	ChoiceAllow Choice = "allow" // Allow once
-	ChoiceNo    Choice = "no"
+	// ChoiceAlways: Always. Filled as Allow once is; a fill that works
+	// then makes a standing approval for the page (standing.go).
+	ChoiceAlways Choice = "always"
+	ChoiceNo     Choice = "no"
 	// ChoiceSelf: I'll do it myself. The approval is an ordinary handoff
 	// from then on: the person takes control and hands back.
 	ChoiceSelf Choice = "self"
@@ -93,6 +98,13 @@ var (
 	ErrBadField = errors.New("field: want username, password or totp")
 	// ErrChosen: the person has answered the approval already.
 	ErrChosen = errors.New("this request has been answered already")
+	// ErrNoAlways: Always isn't offered for this approval: its profile's
+	// handoff policy is Full sign-in, or its vault item asks for the
+	// master password again, or the vault can't say which.
+	ErrNoAlways = errors.New("always isn't offered for this login: allow it once instead")
+	// ErrConfirm: Always for a 2FA code takes a second, explicit
+	// confirmation (AllowAlways).
+	ErrConfirm = errors.New("always for a 2FA code needs confirming")
 )
 
 // fieldWords are the fields in words.
@@ -121,57 +133,84 @@ type CredentialRequest struct {
 	PINSet bool
 }
 
-// RequestCredential checks the page as the request asks and opens a
-// credential approval for it, returning it and the link's token. The
-// caller has checked the token's scope and its vault fills switch; every
-// request from there on counts against the profile's limit, refused ones
-// too. Refusals are *FillError, or what Open answers (ErrOpen...).
+// CredentialAnswer is how RequestCredential answered: an approval opened
+// for a person (Handoff, and Token, its link's), or, when a standing
+// approval matched, the fill done at once (Standing).
+type CredentialAnswer struct {
+	Handoff  Handoff
+	Token    string
+	Standing *StandingFill
+}
+
+// StandingFill is a fill under a standing approval: Filled or FillFailed,
+// with the note an agent may read (why it failed: never a value, nor the
+// page's words), the origin and the field.
+type StandingFill struct {
+	Status Status
+	Note   string
+	Origin string
+	Field  fence.CredentialKind
+}
+
+// RequestCredential checks the page as the request asks. If a standing
+// approval of the token's is for that page (standingFor), it fills the
+// field at once (fillStanding); otherwise it opens a credential approval
+// for it, returning it and the link's token. The caller has checked the
+// token's scope and its vault fills switch; every request from there on
+// counts against the profile's limit, refused ones too. Refusals are
+// *FillError, or what Open answers (ErrOpen...).
 //
 // The approval's prompt is BrowserPier's own words ("Fill the password
 // for https://accounts.example.com"), never the agent's. Its policy is
 // the profile's, raised to the PIN at least (the admin's sign-in without
 // a PIN) and by Require.
-func (s *Service) RequestCredential(ctx context.Context, r CredentialRequest) (Handoff, string, error) {
+func (s *Service) RequestCredential(ctx context.Context, r CredentialRequest) (CredentialAnswer, error) {
 	if _, ok := fieldWords[r.Field]; !ok {
-		return Handoff{}, "", ErrBadField
+		return CredentialAnswer{}, ErrBadField
 	}
 	if r.Require != "" {
 		if _, ok := rank[r.Require]; !ok {
-			return Handoff{}, "", ErrBadRequire
+			return CredentialAnswer{}, ErrBadRequire
 		}
 	}
 	sess, err := s.m.Get(ctx, r.SessionID)
 	if err != nil {
-		return Handoff{}, "", err
+		return CredentialAnswer{}, err
 	}
 	if !s.countFill(sess.Profile) {
-		return Handoff{}, "", refuse(http.StatusTooManyRequests, "too many fill requests for this profile: at most %d in %d minutes", fillLimit, int(fillWindow/time.Minute))
+		return CredentialAnswer{}, refuse(http.StatusTooManyRequests, "too many fill requests for this profile: at most %d in %d minutes", fillLimit, int(fillWindow/time.Minute))
 	}
 	if s.vault == nil || !s.vault.Configured(ctx) {
-		return Handoff{}, "", refuse(http.StatusConflict, "no vault is set up: the admin sets one in Settings → Vault")
+		return CredentialAnswer{}, refuse(http.StatusConflict, "no vault is set up: the admin sets one in Settings → Vault")
 	}
 	login, item, err := s.login(ctx, sess.Profile)
 	if err != nil {
-		return Handoff{}, "", err
+		return CredentialAnswer{}, err
 	}
 	if err := s.ready(sess, false); err != nil {
-		return Handoff{}, "", err
+		return CredentialAnswer{}, err
 	}
 	if !has(item, r.Field) {
-		return Handoff{}, "", refuse(http.StatusConflict, "the profile's login has no %s", fieldWords[r.Field])
+		return CredentialAnswer{}, refuse(http.StatusConflict, "the profile's login has no %s", fieldWords[r.Field])
 	}
 	t, err := s.heldCheck(ctx, sess, item, r.Field)
 	if err != nil {
 		s.m.NoteFill(sess.ID, r.Agent, "Refused a "+fieldWords[r.Field]+" fill before asking you: the page didn't pass the check", t.origin, false)
-		return Handoff{}, "", err
+		return CredentialAnswer{}, err
+	}
+	sc := scope{tokenID: r.TokenID, profile: sess.Profile, itemID: login.ItemID, origin: t.origin, path: t.path, field: r.Field, mode: sess.Mode}
+	if id := s.standingFor(ctx, sc, item); id != "" {
+		out := s.fillStanding(ctx, sess, item, id, sc, r.Agent)
+		return CredentialAnswer{Standing: &out}, nil
 	}
 	least := profiles.PolicyPIN
 	if !r.PINSet {
 		least = profiles.PolicySignIn
 	}
-	return s.open(ctx, Request{SessionID: sess.ID, Agent: r.Agent, Reason: Credential,
+	h, token, err := s.open(ctx, Request{SessionID: sess.ID, Agent: r.Agent, Reason: Credential,
 		Detail: "Fill the " + fieldWords[r.Field] + " for " + t.origin, Require: Stricter(least, r.Require)},
-		&credentialOpen{tokenID: r.TokenID, field: r.Field, itemID: login.ItemID, origin: t.origin})
+		&credentialOpen{tokenID: r.TokenID, field: r.Field, itemID: login.ItemID, itemName: item.Name, origin: t.origin})
+	return CredentialAnswer{Handoff: h, Token: token}, err
 }
 
 // countFill counts a fill request for profile, and reports whether it is
@@ -249,9 +288,9 @@ func has(item vault.ItemSummary, k fence.CredentialKind) bool {
 }
 
 // target is the page and field a check found: the page's target, its
-// origin and its address.
+// origin, its path (location.pathname) and its address.
 type target struct {
-	id, origin, url string
+	id, origin, path, url string
 }
 
 // heldCheck is checkPage under the session's fill hold.
@@ -301,7 +340,7 @@ func (s *Service) checkPage(ctx context.Context, sess sessions.Session, item vau
 	case err != nil:
 		return target{}, refuse(http.StatusConflict, "more than one page says it has the keyboard")
 	}
-	t := target{id: p.TargetID, origin: p.Origin, url: p.DocURL}
+	t := target{id: p.TargetID, origin: p.Origin, path: p.Path, url: p.DocURL}
 	if p.Origin == "" || p.Origin == "null" || Origin(p.DocURL) != p.Origin || !strings.HasPrefix(p.Path, "/") {
 		t.origin = ""
 		return t, refuse(http.StatusConflict, "the page has no origin a login can be for (a sandboxed, data: or blank page)")
@@ -395,7 +434,41 @@ func (s *Service) Decline(ctx context.Context, h Handoff) (Handoff, error) {
 // the browser's hand-back, no longer than fillWait and handBackWait, and
 // is ErrHandingBack if that passes first.
 func (s *Service) AllowOnce(ctx context.Context, h Handoff) (Handoff, error) {
-	e, cur, err := s.startFill(ctx, h)
+	return s.allow(ctx, h, ChoiceAllow)
+}
+
+// AlwaysOffered reports whether h's page may offer Always: not on a
+// profile whose handoff policy is Full sign-in, nor for a vault item that
+// asks for the master password again, nor when the vault can't say.
+func (s *Service) AlwaysOffered(ctx context.Context, h Handoff) bool {
+	if h.Reason != Credential || s.vault == nil {
+		return false
+	}
+	item, err := s.vault.Summary(ctx, h.ItemID)
+	return err == nil && s.alwaysFor(ctx, h.Profile, item)
+}
+
+// AllowAlways is Always: the approval is filled as AllowOnce fills it,
+// and a fill that works makes a standing approval for the same token,
+// profile, item, origin, path, field and mode, under which the same
+// request fills at once from then on (standing.go). For a 2FA code,
+// which would let the agent finish a login on its own, the person must
+// have confirmed it, a second step (ErrConfirm without). Where Always
+// isn't offered (AlwaysOffered) it answers ErrNoAlways, and nothing is
+// recorded.
+func (s *Service) AllowAlways(ctx context.Context, h Handoff, confirmed bool) (Handoff, error) {
+	if h.Field == fence.CredentialTOTP && !confirmed {
+		return h, ErrConfirm
+	}
+	if !s.AlwaysOffered(ctx, h) {
+		return h, ErrNoAlways
+	}
+	return s.allow(ctx, h, ChoiceAlways)
+}
+
+// allow is AllowOnce and AllowAlways, as c.
+func (s *Service) allow(ctx context.Context, h Handoff, c Choice) (Handoff, error) {
+	e, cur, err := s.startFill(ctx, h, c)
 	if err != nil {
 		return cur, err
 	}
@@ -410,13 +483,13 @@ func (s *Service) AllowOnce(ctx context.Context, h Handoff) (Handoff, error) {
 	return cur, ErrHandingBack
 }
 
-// startFill records Allow once on h and starts its end, the fill first
-// (fillOnce), in one step under s.mu, as startEnd starts an end: from
-// then on any other end of h joins this one (startEnd), so neither the
-// approval's expiry nor a Finish can end it while BrowserPier types. It
-// answers ErrChosen if the approval was answered, or its end begun,
-// already.
-func (s *Service) startFill(ctx context.Context, h Handoff) (*ending, Handoff, error) {
+// startFill records c (Allow once or Always) on h and starts its end,
+// the fill first (fillOnce), in one step under s.mu, as startEnd starts
+// an end: from then on any other end of h joins this one (startEnd), so
+// neither the approval's expiry nor a Finish can end it while BrowserPier
+// types. It answers ErrChosen if the approval was answered, or its end
+// begun, already.
+func (s *Service) startFill(ctx context.Context, h Handoff, c Choice) (*ending, Handoff, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.base.Err() != nil {
@@ -426,14 +499,14 @@ func (s *Service) startFill(ctx context.Context, h Handoff) (*ending, Handoff, e
 	if err != nil {
 		return nil, h, err
 	}
-	ok, err := s.chooseLocked(ctx, cur, ChoiceAllow)
+	ok, err := s.chooseLocked(ctx, cur, c)
 	switch {
 	case err != nil:
 		return nil, cur, err
 	case !ok:
 		return nil, cur, ErrChosen
 	}
-	cur.Choice = ChoiceAllow
+	cur.Choice = c
 	e := &ending{done: make(chan struct{})}
 	s.ending[h.ID] = e
 	s.endWG.Add(1)
@@ -450,35 +523,50 @@ func (s *Service) fillOnce(h Handoff) endAs {
 	ctx, cancel := context.WithTimeout(s.base, fillWait)
 	out := s.fill(ctx, h)
 	cancel()
-	s.log.Info("credential fill", "handoff", h.ID, "profile", h.Profile, "field", h.Field, "status", out.status)
-	if out.lock {
-		s.m.LockFills(h.SessionID)
-		s.log.Warn("credential fills stopped in a browser: the page moved to another site while BrowserPier typed", "profile", h.Profile, "session", h.SessionID, "origins", out.origin)
-	}
-	return endAs{status: out.status, note: out.note, how: endAny, logLine: out.logLine, origin: out.origin, attention: out.attention}
+	s.log.Info("credential fill", "handoff", h.ID, "profile", h.Profile, "field", h.Field, "approval", out.approval, "status", out.status)
+	s.lockIf(out, h.Profile, h.SessionID)
+	return endAs{status: out.status, note: out.note, how: endAny, logLine: out.logLine, origin: out.origin, attention: out.attention, approval: out.approval}
 }
 
-// outcome is how an allowed fill ended: the approval's final status, the
-// note the agent reads, the log's words and origin, and whether fills
-// into the browser stop (LockFills).
+// lockIf stops fills into a browser when a fill's outcome says so: the
+// page moved to another site while BrowserPier typed (judgeAfter).
+func (s *Service) lockIf(out outcome, profile, sessionID string) {
+	if out.lock {
+		s.m.LockFills(sessionID)
+		s.log.Warn("credential fills stopped in a browser: the page moved to another site while BrowserPier typed", "profile", profile, "session", sessionID, "origins", out.origin)
+	}
+}
+
+// outcome is how a fill ended: the final status, the note the agent
+// reads, the log's words and origin, whether fills into the browser stop
+// (LockFills), and how it was approved (fill history).
 type outcome struct {
 	status          Status
 	note, logLine   string
 	origin          string
 	attention, lock bool
+	approval        Approval
 }
 
-// fill is AllowOnce's fill: the value read from the vault first (for a
-// TOTP code, that may wait for the next step); then, under the session's
-// fill hold, the checks again, with the origin and the field the request
-// was checked with, and the value registered and typed at once
-// (sessions.TypeSecret), with nothing to wait for between the check and
-// the first key; then a check of what was typed (judgeAfter). A value
-// read for a fill that fails its check is dropped, never registered.
+// fill is an allowed approval's fill: the value read from the vault
+// first (for a TOTP code, that may wait for the next step); then, under
+// the session's fill hold, the checks again, with the origin and the
+// field the request was checked with, and the value registered and typed
+// at once (sessions.TypeSecret), with nothing to wait for between the
+// check and the first key; then a check of what was typed (judgeAfter).
+// A value read for a fill that fails its check is dropped, never
+// registered. For Always, a fill that works makes a standing approval for
+// the page it was typed into, unless Always is no longer offered (the
+// profile's policy raised to Full sign-in, the item reprompting): it is
+// then a fill allowed once.
 func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 	words := fieldWords[h.Field]
+	approval := ApprovalOnce
+	if h.Choice == ChoiceAlways {
+		approval = ApprovalAlways
+	}
 	failed := func(note string) outcome {
-		return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: h.Origin, attention: true}
+		return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: h.Origin, attention: true, approval: approval}
 	}
 	if s.tokenFills == nil || s.vault == nil {
 		return failed("vault fills are off")
@@ -501,6 +589,9 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 		return failed("the profile's login changed since the request")
 	case !has(item, h.Field):
 		return failed("the profile's login has no " + words)
+	}
+	if approval == ApprovalAlways && !s.alwaysFor(ctx, sess.Profile, item) {
+		approval = ApprovalOnce
 	}
 	value, err := s.value(ctx, h.ItemID, h.Field)
 	if err != nil {
@@ -527,7 +618,122 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 	if err := s.m.TypeSecret(ctx, h.SessionID, t.id, value); err != nil {
 		return failed("typing the " + words + " failed")
 	}
-	return s.judgeAfter(ctx, sess, item, t, value, words)
+	how := "allowed once"
+	if approval == ApprovalAlways {
+		how = "always allowed"
+	}
+	out := s.judgeAfter(ctx, sess, item, t, value, words, how)
+	out.approval = approval
+	if approval == ApprovalAlways && out.status == Filled {
+		sc := scope{tokenID: h.TokenID, profile: sess.Profile, itemID: h.ItemID, origin: t.origin, path: t.path, field: h.Field, mode: sess.Mode}
+		if err := s.saveStanding(ctx, sc); err != nil {
+			s.log.Warn("saving a standing approval", "handoff", h.ID, "profile", sess.Profile, "err", err)
+		}
+	}
+	return out
+}
+
+// fillStanding fills sc's field under standing approval id, as an
+// allowed approval's fill does (fill), and records it: the activity log,
+// the fill history and, if it filled, the approval's last use. It runs
+// on a context of its own, bounded by fillWait, so the agent going away
+// doesn't cut typing short.
+func (s *Service) fillStanding(ctx context.Context, sess sessions.Session, item vault.ItemSummary, id string, sc scope, agent string) StandingFill {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fillWait)
+	defer cancel()
+	out := s.typeStanding(ctx, sess, item, id, sc)
+	if out.status == Filled {
+		s.usedStanding(ctx, id)
+	}
+	s.log.Info("credential fill", "profile", sc.profile, "field", sc.field, "approval", ApprovalStanding, "status", out.status)
+	s.lockIf(out, sc.profile, sess.ID)
+	s.m.NoteFill(sess.ID, agent, out.logLine, out.origin, out.attention)
+	s.recordFill(ctx, FillRecord{Profile: sc.profile, Agent: agent, Item: item.Name, Origin: sc.origin, Field: sc.field,
+		Mode: sc.mode, Approval: ApprovalStanding, Outcome: out.status})
+	return StandingFill{Status: out.status, Note: out.note, Origin: sc.origin, Field: sc.field}
+}
+
+// typeStanding is fillStanding's fill: the value read from the vault
+// first, out of any hold (a TOTP code may wait for the next step); then,
+// under the session's fill hold, what may have changed meanwhile checked
+// again (the standing approval itself, which goes with the token's right
+// to fills, the login and the profile; the token; the browser) and the
+// page, which must be at the exact origin and path checked at the
+// request, its field of the kind asked; the value registered and typed at
+// once, and what was typed checked (judgeAfter).
+func (s *Service) typeStanding(ctx context.Context, sess sessions.Session, item vault.ItemSummary, id string, sc scope) outcome {
+	words := fieldWords[sc.field]
+	failed := func(note string) outcome {
+		return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: sc.origin, attention: true, approval: ApprovalStanding}
+	}
+	if s.tokenFills == nil {
+		return failed("vault fills are off")
+	}
+	value, err := s.value(ctx, sc.itemID, sc.field)
+	if err != nil {
+		return failed(err.Error())
+	}
+	release, err := s.hold(sess.ID)
+	if err != nil {
+		return failed(err.Error())
+	}
+	defer release()
+	if s.standingFor(ctx, sc, item) != id {
+		return failed("the standing approval was revoked as the " + words + " was read")
+	}
+	if ok, err := s.tokenFills(ctx, sc.tokenID); err != nil || !ok {
+		return failed("the agent may no longer request logins")
+	}
+	cur, err := s.m.Get(ctx, sess.ID)
+	if err != nil {
+		return failed("the browser stopped")
+	}
+	if err := s.ready(cur, false); err != nil {
+		return failed(err.Error())
+	}
+	t, err := s.checkPage(ctx, cur, item, sc.field)
+	if err != nil {
+		var fe *FillError
+		if errors.As(err, &fe) {
+			return failed(fe.Msg)
+		}
+		return failed("the page couldn't be checked")
+	}
+	if t.origin != sc.origin || NormalizePath(t.path) != NormalizePath(sc.path) {
+		return failed("the page moved as the " + words + " was read")
+	}
+	if err := s.m.TypeSecret(ctx, sess.ID, t.id, value); err != nil {
+		return failed("typing the " + words + " failed")
+	}
+	out := s.judgeAfter(ctx, cur, item, t, value, words, "standing approval")
+	out.approval = ApprovalStanding
+	return out
+}
+
+// recordAnswer adds a credential approval's end to the fill history: a
+// fill allowed (filled or fill_failed), a refusal, or the person's own go
+// at it (done or cant). One nobody answered (expired, cancelled) filled
+// nothing and isn't recorded.
+func (s *Service) recordAnswer(h Handoff, as endAs) {
+	approval := as.approval
+	switch {
+	case approval != "" && (as.status == Filled || as.status == FillFailed):
+	case as.status == Refused:
+		approval = ApprovalRefused
+	case h.Choice == ChoiceSelf && (as.status == Done || as.status == Cant):
+		approval = ApprovalSelf
+	default:
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := s.m.Get(ctx, h.SessionID)
+	if err != nil {
+		s.log.Warn("recording a fill in the history: reading its session", "handoff", h.ID, "err", err)
+		return
+	}
+	s.recordFill(ctx, FillRecord{Profile: h.Profile, Agent: h.Agent, Item: h.ItemName, Origin: h.Origin, Field: h.Field,
+		Mode: sess.Mode, Approval: approval, Outcome: as.status})
 }
 
 // value reads the field's value from the vault: a TOTP's code, at least
@@ -559,7 +765,8 @@ func (s *Service) value(ctx context.Context, itemID string, k fence.CredentialKi
 var afterRetry = 300 * time.Millisecond
 
 // judgeAfter reads the page once the value is typed (fillcheck.CheckAfter)
-// and decides how the fill went:
+// and decides how the fill went, how saying how it was approved, for the
+// log:
 //
 //   - the same page, the field focused: filled if it holds as many UTF-16
 //     code units as the value, else failed (it cut the value: maxlength);
@@ -572,7 +779,7 @@ var afterRetry = 300 * time.Millisecond
 //     is unknown: fills into the browser stop until a person has had it
 //     (LockFills), and the log names both origins. API mode inserts the
 //     value in one step, so the move came after it.
-func (s *Service) judgeAfter(ctx context.Context, sess sessions.Session, item vault.ItemSummary, t target, value, words string) outcome {
+func (s *Service) judgeAfter(ctx context.Context, sess sessions.Session, item vault.ItemSummary, t target, value, words, how string) outcome {
 	sock := s.m.Layout().ControlSocket(sess.Profile)
 	after, err := fillcheck.CheckAfter(ctx, sock, t.id)
 	if err != nil {
@@ -582,7 +789,7 @@ func (s *Service) judgeAfter(ctx context.Context, sess sessions.Session, item va
 			after, err = fillcheck.CheckAfter(ctx, sock, t.id)
 		}
 	}
-	filled := outcome{status: Filled, logLine: "Filled the " + words + " (allowed once)", origin: t.origin}
+	filled := outcome{status: Filled, logLine: "Filled the " + words + " (" + how + ")", origin: t.origin}
 	switch {
 	case err != nil:
 		note := "the " + words + " was typed, but what the field took couldn't be checked"

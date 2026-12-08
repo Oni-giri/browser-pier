@@ -190,15 +190,15 @@ func (m *Manager) FillsLocked(id string) bool {
 // for apart from them (Activity.Origin): never a value, an address's
 // path or query, or page text.
 func (m *Manager) NoteFill(sessionID, agent, what, origin string, attention bool) {
-	m.note(sessionID, Activity{Kind: KindHandoff, Agent: agent, What: what, Origin: shownOrigin(origin), Attention: attention})
+	m.note(sessionID, Activity{Kind: KindHandoff, Agent: agent, What: what, Origin: ShownOrigin(origin), Attention: attention})
 }
 
 // maxOriginRunes cuts an origin shown in the log.
 const maxOriginRunes = 100
 
-// shownOrigin is an origin as the log shows it: ASCII (a host in
+// ShownOrigin is an origin as the log shows it: ASCII (a host in
 // Punycode), printable, cut to maxOriginRunes. "→" may join two.
-func shownOrigin(origin string) string {
+func ShownOrigin(origin string) string {
 	parts := strings.Split(origin, " → ")
 	for i, p := range parts {
 		if strings.IndexFunc(p, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
