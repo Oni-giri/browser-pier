@@ -333,7 +333,7 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 		// Gone during the wait. Another document in the tab never brings
 		// it back; a node taken out of this one may be put back.
 		k, lerr := c.st.refs.lookup(in.Ref)
-		moved := lerr != nil || k.loader != c.loader || k.frame != c.frame
+		moved := lerr != nil || c.docGone(ctx, k)
 		return waitCheck{now: in.Ref + " is gone (the page changed)", gone: moved}, nil
 	}
 	if err != nil {

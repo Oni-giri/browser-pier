@@ -208,7 +208,9 @@ func checkUploadName(name string) error {
 // as it), then dispatch the mouse events. If it is covered, they scroll
 // it to the middle of the screen and look again, then keep looking for up
 // to the step's cover_wait_ms (see aim). Typing steps focus the element
-// and check it has the focus before and after. The page can still change in
+// and check it has the focus before and after. A ref in a same-process
+// iframe is acted on in its own document's isolated world, through the
+// iframes it is in (resolve, hitTest, focused). The page can still change in
 // the milliseconds between a check and the input: act resolves, checks
 // and dispatches back to back and echoes what it hit, but promises no more.
 //
@@ -485,12 +487,22 @@ func (c *call) stepFailed(done []string, i, n int, st Step, err error) error {
 }
 
 // node is a ref resolved in the active tab: its backend node, its object
-// in the isolated world, and its role and name as AX gives them now.
+// in the isolated world of its document, and its role and name as AX gives
+// them now. In a same-process iframe, hops are the iframe elements it is
+// inside, from the top document's down, each an object in the isolated
+// world of its own document.
 type node struct {
 	ref        string
 	backend    int64
 	obj        string
 	role, name string
+	hops       []hop
+}
+
+// hop is an iframe element on the way from the top document to a node.
+type hop struct {
+	backend int64
+	obj     string
 }
 
 // echo is how a step's result names what it acted on.
@@ -499,7 +511,10 @@ func (n *node) echo() string {
 }
 
 // resolve finds what a ref names, now. A ref from another tab is refused;
-// one whose document has changed, or whose node is gone, is stale.
+// one whose document has changed, or whose node is gone, is stale. A ref
+// in a same-process iframe is stale too once its frame shows another
+// document, or isn't under the same iframes any more; the top document's
+// refs don't go stale with it.
 func (c *call) resolve(ctx context.Context, ref string) (*node, error) {
 	k, err := c.st.refs.lookup(ref)
 	if err != nil {
@@ -515,20 +530,18 @@ func (c *call) resolve(ctx context.Context, ref string) (*node, error) {
 	if err := c.refresh(ctx); err != nil {
 		return nil, err
 	}
-	if k.loader != c.loader || k.frame != c.frame {
-		return nil, errStale(ref)
-	}
-	cctx, cancel := context.WithTimeout(ctx, c.t.quick)
-	obj, err := c.tgt.ResolveNode(cctx, c.world, k.backend)
-	cancel()
-	if err != nil {
-		var ce *cdp.Error
-		if errors.As(err, &ce) || errors.Is(err, cdp.ErrWorldGone) {
+	n := &node{ref: ref, backend: k.backend}
+	world := c.world
+	if k.owners == "" {
+		if k.loader != c.loader || k.frame != c.frame {
 			return nil, errStale(ref)
 		}
-		return nil, c.timedOut(ctx, err)
+	} else if world, n.hops, err = c.reachFrame(ctx, ref, k); err != nil {
+		return nil, err
 	}
-	n := &node{ref: ref, backend: k.backend, obj: obj}
+	if n.obj, err = c.resolveIn(ctx, ref, world, k.backend); err != nil {
+		return nil, err
+	}
 	var connected bool
 	if err := c.callOn(ctx, n.obj, jsConnected, nil, &connected); err != nil {
 		if errors.Is(err, cdp.ErrWorldGone) {
@@ -542,6 +555,106 @@ func (c *call) resolve(ctx context.Context, ref string) (*node, error) {
 	}
 	n.role, n.name = c.axName(ctx, k.backend)
 	return n, nil
+}
+
+// docGone says whether ref k's document is no longer in the tab: the top
+// frame shows another, or, in an iframe, its frame does, or is gone (as
+// far as the frame tree tells; unread, it is taken for gone).
+func (c *call) docGone(ctx context.Context, k refKey) bool {
+	if k.owners == "" {
+		return k.loader != c.loader || k.frame != c.frame
+	}
+	tree, err := c.frames(ctx, c.tgt)
+	if err != nil || tree.Frame.ID != c.frame || tree.Frame.LoaderID != c.loader {
+		return true
+	}
+	path := tree.path(k.frame)
+	return path == nil || path[len(path)-1].LoaderID != k.loader
+}
+
+// resolveIn is a node's object in an isolated world; a node or world gone
+// makes ref stale.
+func (c *call) resolveIn(ctx context.Context, ref string, world, backend int64) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, c.t.quick)
+	obj, err := c.tgt.ResolveNode(cctx, world, backend)
+	cancel()
+	if err != nil {
+		var ce *cdp.Error
+		if errors.As(err, &ce) || errors.Is(err, cdp.ErrWorldGone) {
+			return "", errStale(ref)
+		}
+		return "", c.timedOut(ctx, err)
+	}
+	return obj, nil
+}
+
+// subWorld is the call's isolated world in a same-process iframe's
+// document (loader).
+type subWorld struct {
+	loader string
+	world  int64
+}
+
+// worldIn is the call's isolated world in frame id's document, made once
+// per call and document. A frame showing another document than loader,
+// or none, makes ref stale.
+func (c *call) worldIn(ctx context.Context, ref, id, loader string) (int64, error) {
+	if w, ok := c.subWorlds[id]; ok && w.loader == loader {
+		return w.world, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, c.t.quick)
+	w, err := c.tgt.IsolatedWorld(cctx, id)
+	cancel()
+	if err != nil {
+		var ce *cdp.Error
+		if errors.As(err, &ce) || errors.Is(err, cdp.ErrWorldGone) {
+			return 0, errStale(ref)
+		}
+		return 0, c.timedOut(ctx, err)
+	}
+	if c.subWorlds == nil {
+		c.subWorlds = map[string]subWorld{}
+	}
+	c.subWorlds[id] = subWorld{loader: loader, world: w}
+	return w, nil
+}
+
+// reachFrame finds the isolated world of a same-process iframe's document
+// that ref k is in, and the iframe elements on the way to it (hops), each
+// resolved in its own document's world. The frame tree must still have
+// the frame, showing the ref's document, under as many frames as the ref
+// has iframes (refKey.owners), from the top frame the call is on.
+func (c *call) reachFrame(ctx context.Context, ref string, k refKey) (int64, []hop, error) {
+	tree, err := c.frames(ctx, c.tgt)
+	if err != nil {
+		return 0, nil, err
+	}
+	path := tree.path(k.frame)
+	owners := strings.Split(k.owners, "/")
+	if len(path) < 2 || path[0].ID != c.frame || path[0].LoaderID != c.loader ||
+		path[len(path)-1].LoaderID != k.loader || len(owners) != len(path)-1 {
+		return 0, nil, errStale(ref)
+	}
+	hops := make([]hop, 0, len(owners))
+	world := c.world
+	for i, o := range owners {
+		backend, err := strconv.ParseInt(o, 10, 64)
+		if err != nil {
+			return 0, nil, errStale(ref)
+		}
+		if i > 0 {
+			if world, err = c.worldIn(ctx, ref, path[i].ID, path[i].LoaderID); err != nil {
+				return 0, nil, err
+			}
+		}
+		obj, err := c.resolveIn(ctx, ref, world, backend)
+		if err != nil {
+			return 0, nil, err
+		}
+		hops = append(hops, hop{backend: backend, obj: obj})
+	}
+	world, err = c.worldIn(ctx, ref, k.frame, k.loader)
+	return world, hops, err
 }
 
 // axName is a node's role and name as the AX tree gives them, from one
@@ -565,15 +678,15 @@ func (c *call) axName(ctx context.Context, backend int64) (role, name string) {
 // describe names an element the page gave back as an object (what covers
 // a ref, what took the focus): its role and name, fenced.
 func (c *call) describe(ctx context.Context, obj string) string {
-	what, _ := c.describeFrame(ctx, obj)
+	what, _, _ := c.describeFrame(ctx, obj)
 	return what
 }
 
 // describeFrame is describe, also saying whether the element is an
-// iframe (or a frame): a document of its own, which the tools don't read
-// or act in. An iframe's origin, from the document it shows, is added in
-// the fence.
-func (c *call) describeFrame(ctx context.Context, obj string) (what string, frame bool) {
+// iframe (or a frame), a document of its own, and whether that document
+// is in the page's process (local), which the tools read and act in. An
+// iframe's origin, from the document it shows, is added in the fence.
+func (c *call) describeFrame(ctx context.Context, obj string) (what string, frame, local bool) {
 	var d struct {
 		Node struct {
 			BackendNodeID   int64  `json:"backendNodeId"`
@@ -597,7 +710,7 @@ func (c *call) describeFrame(ctx context.Context, obj string) (what string, fram
 		if frame {
 			raw := ""
 			if cd := d.Node.ContentDocument; cd != nil {
-				raw = cd.DocumentURL
+				raw, local = cd.DocumentURL, true
 			}
 			if raw == "" {
 				raw = c.frameURL(ctx, d.Node.FrameID)
@@ -609,7 +722,7 @@ func (c *call) describeFrame(ctx context.Context, obj string) (what string, fram
 			}
 		}
 	}
-	return fence.Wrap("page element", what), frame
+	return fence.Wrap("page element", what), frame, local
 }
 
 // iframeTargets lists every out-of-process iframe target's URL by its
@@ -656,16 +769,20 @@ func frameAddress(raw string) string {
 	return collapse(capText(u.Scheme+":", maxField))
 }
 
-// coveredByFrame is the advice when what covers a ref is an iframe. It
-// is BrowserPier's own voice, after the fence, so it says only what is
-// known: the page decides what the frame is and says, so the advice
-// doesn't guess (a consent banner, say) or tell the agent what to click.
-// The frame is out of the tools' reach (they read and act in the top
-// frame only), so a person, or Visual mode, has to deal with it.
-const coveredByFrame = ", an iframe in the way. The page tools can't read or click inside frames, so they can't tell what it holds: " +
+// coveredByFrame is the advice when what covers a ref is an iframe from
+// another process (another site, most often). It is BrowserPier's own
+// voice, after the fence, so it says only what is known: the page decides
+// what the frame is and says, so the advice doesn't guess (a consent
+// banner, say) or tell the agent what to click. The frame is out of the
+// tools' reach (they read and act only in the page's process), so a
+// person, or Visual mode, has to deal with it. coveredByLocalFrame is the
+// advice for an iframe in the page's process, which snapshot reads.
+const coveredByFrame = ", an iframe in the way. The page tools can't read or click inside frames from another site, so they can't tell what it holds: " +
 	"check what it is first (snapshot lists it, with its origin). To get past it, ask a person with request_handoff " +
 	"(POST /api/sessions/{id}/handoff), or restart the browser in Visual mode (stop_browser, then start_browser with mode visual) " +
 	"and work on it on a screenshot."
+
+const coveredByLocalFrame = ", an iframe in the way. Its document is in the page's process, so snapshot reads what it holds (its lines start with [in <its ref>]): check what it is first."
 
 // callOn calls a function on an isolated-world object, returning its
 // value as JSON into out.
@@ -779,6 +896,13 @@ const (
     t = h ? clip(h.textContent) : '';
   }
   return t;
+}`
+	// jsFrameOrigin is where an iframe element's content box starts in its
+	// document's viewport (its border box, its border and its padding),
+	// the origin of the frame's own viewport there; CSS transforms aside.
+	jsFrameOrigin = `/*bp:frameorigin*/ function() {
+  const r = this.getBoundingClientRect(), s = getComputedStyle(this);
+  return {x: r.left + this.clientLeft + (parseFloat(s.paddingLeft) || 0), y: r.top + this.clientTop + (parseFloat(s.paddingTop) || 0)};
 }`
 	jsFocused = `/*bp:focused*/ function() { return this.getRootNode().activeElement === this; }`
 	jsActive  = `/*bp:active*/ function() { let a = this.getRootNode().activeElement; return a || null; }`
@@ -939,7 +1063,8 @@ func (c *call) step(ctx context.Context, st Step) (string, error) {
 //
 // When something does, it scrolls the node to the middle of the screen,
 // once (a sticky header covers what scrolling just into view leaves at
-// the top), and looks again; then every coverPoll for up to wait (an
+// the top; in an iframe, each iframe it is in into view first), and looks
+// again; then every coverPoll for up to wait (an
 // overlay fading out), finding the box afresh each time in case the node
 // moved. The wait is counted from the first covered look, and shared by
 // a second aim in the same step (click's, when something covered the
@@ -967,6 +1092,17 @@ func (c *call) aim(ctx context.Context, n *node, ct *coverTry) (x, y float64, er
 		// Covered, or not on screen at its centre: bring it to the middle.
 		ct.centred = true
 		c.releaseCover(ctx, hit)
+		// In an iframe, the iframes it is in may be out of view or
+		// covered where they are: each into view in its document first,
+		// outermost first.
+		for _, h := range n.hops {
+			if err := c.renderer(ctx, c.t.quick, "DOM.scrollIntoViewIfNeeded", map[string]any{"backendNodeId": h.backend}, nil); err != nil {
+				var ce *cdp.Error
+				if !errors.As(err, &ce) {
+					return 0, 0, err
+				}
+			}
+		}
 		if err := c.callOn(ctx, n.obj, jsCentre, nil, nil); err != nil {
 			return 0, 0, err
 		}
@@ -1020,7 +1156,7 @@ func (c *call) aimOnce(ctx context.Context, n *node) (x, y float64, hit hitResul
 	if !ok {
 		return 0, 0, hit, &Error{Status: 422, Msg: n.ref + " has no box on the page (it may be hidden or empty)"}
 	}
-	r, err := c.callOnObject(ctx, n.obj, jsHitTest, []any{x, y}, false)
+	r, err := c.hitTest(ctx, n, x, y, false)
 	if err != nil {
 		return 0, 0, hit, err
 	}
@@ -1031,6 +1167,28 @@ func (c *call) aimOnce(ctx context.Context, n *node) (x, y float64, hit hitResul
 		hit.cover = r.ObjectID
 	}
 	return x, y, hit, nil
+}
+
+// hitTest runs jsHitTest for n at (x, y), a point in the top frame's
+// viewport, as DOM.getContentQuads gives every node's boxes, iframes'
+// nodes included. For a node in an iframe, each iframe on the way must be
+// what is on top at the point in its own document (else what is, or
+// nothing, is the answer, as for the node itself), and the point is moved
+// into the iframe's viewport (jsFrameOrigin) before the next look: what
+// covers the node inside its frame is found there.
+func (c *call) hitTest(ctx context.Context, n *node, x, y float64, strict bool) (cdp.RemoteObject, error) {
+	for _, h := range n.hops {
+		r, err := c.callOnObject(ctx, h.obj, jsHitTest, []any{x, y, false}, false)
+		if err != nil || r.Type != "boolean" || string(r.Value) != "true" {
+			return r, err
+		}
+		var o struct{ X, Y float64 }
+		if err := c.callOn(ctx, h.obj, jsFrameOrigin, nil, &o); err != nil {
+			return cdp.RemoteObject{}, err
+		}
+		x, y = x-o.X, y-o.Y
+	}
+	return c.callOnObject(ctx, n.obj, jsHitTest, []any{x, y, strict}, false)
 }
 
 // pickQuad is the centre of the largest of a node's boxes (content quads,
@@ -1064,9 +1222,12 @@ func (c *call) releaseCover(ctx context.Context, hit hitResult) {
 // covers it, the advice for an iframe if it is one, and the title of a
 // dialog open over the page if one is (page text fenced).
 func (c *call) coveredError(ctx context.Context, n *node, cover string) error {
-	what, frame := c.describeFrame(ctx, cover)
+	what, frame, local := c.describeFrame(ctx, cover)
 	msg := n.ref + " is covered by " + what
-	if frame {
+	switch {
+	case frame && local:
+		msg += coveredByLocalFrame
+	case frame:
 		msg += coveredByFrame
 	}
 	if d := c.openDialog(ctx, n); d != "" {
@@ -1076,10 +1237,21 @@ func (c *call) coveredError(ctx context.Context, n *node, cover string) error {
 }
 
 // openDialog names a dialog open on the page that the node isn't in:
-// `dialog "Cookie settings" is open`, or "" if there is none.
+// `dialog "Cookie settings" is open`, or "" if there is none. For a node
+// in an iframe, its own document is looked at first, then those of the
+// iframes it is in, inwards out.
 func (c *call) openDialog(ctx context.Context, n *node) string {
 	var title *string
-	if c.callOn(ctx, n.obj, jsDialog, nil, &title) != nil || title == nil {
+	objs := []string{n.obj}
+	for i := len(n.hops) - 1; i >= 0; i-- {
+		objs = append(objs, n.hops[i].obj)
+	}
+	for _, obj := range objs {
+		if c.callOn(ctx, obj, jsDialog, nil, &title) == nil && title != nil {
+			break
+		}
+	}
+	if title == nil {
 		return ""
 	}
 	t := capText(strings.Join(strings.Fields(*title), " "), maxDialogTitle)
@@ -1275,7 +1447,7 @@ func (c *call) scatter(ctx context.Context, n *node, x, y float64) (motion.Point
 		loy, hiy := min(quad[1], quad[3], quad[5], quad[7]), max(quad[1], quad[3], quad[5], quad[7])
 		w, h := hix-lox, hiy-loy
 		p := c.st.mot.Aim(at, motion.Size{W: w, H: h})
-		r, err := c.callOnObject(ctx, n.obj, jsHitTest, []any{p.X, p.Y, true}, false)
+		r, err := c.hitTest(ctx, n, p.X, p.Y, true)
 		if err != nil {
 			return at, 0, err
 		}
@@ -1299,7 +1471,7 @@ var errNested = errors.New("a control inside the element is under the point")
 // returns it (an object in the isolated world), and no error: the caller
 // aims again, or describes it for its refusal (coveredError).
 func (c *call) stillThere(ctx context.Context, n *node, x, y float64, strict bool) (cover string, err error) {
-	r, err := c.callOnObject(ctx, n.obj, jsHitTest, []any{x, y, strict}, false)
+	r, err := c.hitTest(ctx, n, x, y, strict)
 	if err != nil {
 		return "", err
 	}
@@ -1609,31 +1781,57 @@ func (c *call) focus(ctx context.Context, n *node) error {
 		}
 		return err
 	}
-	var ok bool
-	if err := c.callOn(ctx, n.obj, jsFocused, nil, &ok); err != nil {
+	focused, err := c.focused(ctx, n)
+	if err != nil {
 		return err
 	}
-	if !ok {
-		return &Error{Status: http.StatusConflict, Msg: n.ref + " didn't take the focus; " + c.focusHolder(ctx, n)}
+	if focused != "" {
+		return &Error{Status: http.StatusConflict, Msg: n.ref + " didn't take the focus; " + c.focusHolder(ctx, focused)}
 	}
 	return nil
 }
 
 // stillFocused checks the node kept the focus while typing.
 func (c *call) stillFocused(ctx context.Context, n *node, typed int) error {
-	var ok bool
-	if err := c.callOn(ctx, n.obj, jsFocused, nil, &ok); err != nil {
+	focused, err := c.focused(ctx, n)
+	if err != nil {
 		return err
 	}
-	if !ok {
-		return &Error{Status: http.StatusConflict, Msg: fmt.Sprintf("the focus left %s after %s; %s", n.ref, characters(typed), c.focusHolder(ctx, n))}
+	if focused != "" {
+		return &Error{Status: http.StatusConflict, Msg: fmt.Sprintf("the focus left %s after %s; %s", n.ref, characters(typed), c.focusHolder(ctx, focused))}
 	}
 	return nil
 }
 
-// focusHolder says what has the focus instead.
-func (c *call) focusHolder(ctx context.Context, n *node) string {
-	r, err := c.callOnObject(ctx, n.obj, jsActive, nil, false)
+// focused checks n has the focus: it is its document's active element
+// and, in an iframe, each iframe on the way is its own document's, so
+// keys go to it. If not, it returns the element (an object) whose
+// document's focus is elsewhere, outermost first, for focusHolder.
+func (c *call) focused(ctx context.Context, n *node) (string, error) {
+	for _, obj := range append(hopObjs(n), n.obj) {
+		var ok bool
+		if err := c.callOn(ctx, obj, jsFocused, nil, &ok); err != nil {
+			return "", err
+		}
+		if !ok {
+			return obj, nil
+		}
+	}
+	return "", nil
+}
+
+func hopObjs(n *node) []string {
+	objs := make([]string, 0, len(n.hops)+1)
+	for _, h := range n.hops {
+		objs = append(objs, h.obj)
+	}
+	return objs
+}
+
+// focusHolder says what has the focus instead, in the document of obj,
+// which hasn't it.
+func (c *call) focusHolder(ctx context.Context, obj string) string {
+	r, err := c.callOnObject(ctx, obj, jsActive, nil, false)
 	if err != nil || r.ObjectID == "" {
 		return "nothing has it now"
 	}

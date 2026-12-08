@@ -268,7 +268,10 @@ type call struct {
 	// document is its error page.
 	unreachable string
 	world       int64
-	notices     []string
+	// subWorlds are the isolated worlds made in same-process iframes'
+	// documents this call acted in, by frame ID (worldIn).
+	subWorlds map[string]subWorld
+	notices   []string
 	// title is the tab title page_content's read found (readTree), for
 	// noteTitle once the read is answered.
 	title string
@@ -492,6 +495,20 @@ func (f *frameTree) live() []string {
 		out = append(out, l)
 	}
 	return out
+}
+
+// path is the frames from the top one down to frame id (both included),
+// nil if the tree hasn't it.
+func (f *frameTree) path(id string) []topFrame {
+	if f.Frame.ID == id {
+		return []topFrame{f.Frame}
+	}
+	for i := range f.ChildFrames {
+		if p := f.ChildFrames[i].path(id); p != nil {
+			return append([]topFrame{f.Frame}, p...)
+		}
+	}
+	return nil
 }
 
 // dropStaleRefs forgets the active tab's refs to documents none of its

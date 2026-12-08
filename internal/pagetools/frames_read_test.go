@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -164,6 +166,127 @@ func TestFindReadsSameProcessFrames(t *testing.T) {
 	got, err := f.tools.Find(context.Background(), f.session(), f.who, FindIn{Text: "hidden-frame"})
 	if err != nil || !strings.Contains(got, "No match") {
 		t.Errorf("find in a hidden frame: %v\n%s", err, got)
+	}
+	checkSent(t, f.fb)
+}
+
+// navigateFrame gives iframe n a new document, as when only that frame
+// navigates: its frame's loader changes, the top document's doesn't.
+func (f *fixture) navigateFrame(tb *ftab, n *fnode, doc *fnode, loader string) {
+	f.fb.mu.Lock()
+	defer f.fb.mu.Unlock()
+	n.frameDoc, n.frameLoader = doc, loader
+	number(tb.doc)
+}
+
+// A frame that navigates makes its own refs stale, and only those: the
+// top document's, and the refs of a frame that didn't navigate, still act.
+func TestFrameRefsGoStaleAlone(t *testing.T) {
+	f := newFixture(t)
+	p := newCommentsPage(f.fb)
+	tb := f.fb.addTab("https://news.example/article", p.doc, true)
+	r := f.refs()
+	f.navigateFrame(tb, p.nested, el("#document", "RootWebArea", "", box(0, 0, 100, 40),
+		el("button", "button", "Unlike", box(5, 5, 60, 20), txt("Unlike", box(5, 5, 60, 20)))), "FL-next")
+	_, err := f.act(Step{Action: "click", Ref: r["Like"], Pace: paceInstant})
+	if !isStatus(err, http.StatusConflict) || !strings.Contains(err.Error(), "stale ref "+r["Like"]) {
+		t.Fatalf("a ref in the frame that navigated: %v", err)
+	}
+	if out, err := f.act(Step{Action: "click", Ref: r["Post"], Pace: paceInstant}, Step{Action: "click", Ref: r["Menu"], Pace: paceInstant}); err != nil {
+		t.Fatalf("refs of the frame around it and of the top document: %v", err)
+	} else if !strings.Contains(out, "clicked "+r["Post"]+` button "Post"`) {
+		t.Errorf("got %s", out)
+	}
+	if p.posts != 1 || p.menuClicks != 1 || p.likeClick != 0 {
+		t.Errorf("posts %d, menu %d, like %d", p.posts, p.menuClicks, p.likeClick)
+	}
+	// A new snapshot keeps the refs that still name their nodes, and gives
+	// the new document's its own.
+	r2 := f.refs()
+	if r2["Post"] != r["Post"] || r2["Menu"] != r["Menu"] || r2["Unlike"] == "" {
+		t.Errorf("refs before %v, after %v", r, r2)
+	}
+	// The top document navigating takes every frame's refs with it.
+	if _, err := f.tools.Navigate(context.Background(), f.session(), f.who, NavigateIn{URL: "https://news.example/next"}); err != nil {
+		t.Fatal(err)
+	}
+	f.closedAfter()
+	for _, name := range []string{"Post", "Unlike", "Menu"} {
+		if _, err := f.act(Step{Action: "click", Ref: r2[name], Pace: paceInstant}); !isStatus(err, http.StatusConflict) || !strings.Contains(err.Error(), "stale ref") {
+			t.Errorf("%s after the top document navigated: %v", name, err)
+		}
+	}
+	checkSent(t, f.fb)
+}
+
+// A frame taken out of the page, or out of the frame tree, makes its refs
+// stale; wait_for counts its node as gone for good.
+func TestFrameRefsGoStaleWithTheirFrame(t *testing.T) {
+	f := newFixture(t)
+	p := newCommentsPage(f.fb)
+	f.fb.addTab("https://news.example/article", p.doc, true)
+	r := f.refs()
+	f.fb.mu.Lock()
+	p.doc.kids = slices.DeleteFunc(p.doc.kids, func(k *fnode) bool { return k == p.frame })
+	f.fb.mu.Unlock()
+	if _, err := f.act(Step{Action: "click", Ref: r["Post"]}); !isStatus(err, http.StatusConflict) || !strings.Contains(err.Error(), "stale ref") {
+		t.Fatalf("a ref in a frame taken out: %v", err)
+	}
+	out, err := f.tools.WaitFor(context.Background(), f.session(), f.who, WaitIn{Ref: r["Like"], State: "hidden", TimeoutMS: 50})
+	if err != nil || !strings.HasPrefix(out, "already true") {
+		t.Errorf("wait for a gone frame's node to be hidden: %v %q", err, out)
+	}
+	if _, err := f.act(Step{Action: "click", Ref: r["Menu"], Pace: paceInstant}); err != nil {
+		t.Errorf("the top document's ref: %v", err)
+	}
+}
+
+// A snapshot diff, and act's changes, see what changed inside a frame,
+// marked with the frame's iframe, under the iframe's line.
+func TestDiffSeesChangesInFrames(t *testing.T) {
+	f := newFixture(t)
+	p := newCommentsPage(f.fb)
+	f.fb.addTab("https://news.example/article", p.doc, true)
+	snap := f.mustSnapshot(new(MaxMaxChars))
+	_, frame := lineRefs(t, snap, "iframe about:srcdoc")
+	_, post := lineRefs(t, snap, `button "Post"`)
+	f.fb.behave[p.post].onClick = func() {
+		p.posts++
+		p.note.kids[0].text, p.note.kids[0].name = "Thanks for your comment.", "Thanks for your comment."
+	}
+	out, err := f.actIn(ActIn{Steps: []Step{{Action: "click", Ref: post, Pace: paceInstant}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := changesOf(out)
+	for _, want := range []string{
+		"  " + frame + " iframe about:srcdoc\n",
+		"-   [in " + frame + "] Comments are moderated.",
+		"+   [in " + frame + "] Thanks for your comment.",
+	} {
+		if !strings.Contains(ch, want) {
+			t.Errorf("missing %q in the changes:\n%s", want, ch)
+		}
+	}
+	if strings.Contains(ch, "Menu") || strings.Contains(ch, "Like") {
+		t.Errorf("unchanged lines in the changes:\n%s", ch)
+	}
+	// A frame that navigates is its lines gone and new ones, the top
+	// document's untouched.
+	tb := f.fb.tabs[0]
+	f.navigateFrame(tb, p.nested, el("#document", "RootWebArea", "", box(0, 0, 100, 40),
+		el("button", "button", "Unlike", box(5, 5, 60, 20), txt("Unlike", box(5, 5, 60, 20)))), "FL-next")
+	diff, err := f.tools.Snapshot(context.Background(), f.session(), f.who, SnapshotIn{Diff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`button "Like"`, `button "Unlike"`, "\n- ", "\n+ "} {
+		if !strings.Contains("\n"+diff, want) {
+			t.Errorf("missing %q in the diff:\n%s", want, diff)
+		}
+	}
+	if strings.Contains(diff, "Menu") || strings.Contains(diff, "Article") {
+		t.Errorf("the top document's lines are in the diff:\n%s", diff)
 	}
 	checkSent(t, f.fb)
 }
