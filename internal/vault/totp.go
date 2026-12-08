@@ -39,7 +39,7 @@ func ParseTOTP(field string) (TOTP, error) {
 	lower := strings.ToLower(field)
 	switch {
 	case strings.HasPrefix(lower, "steam://"):
-		return TOTP{}, errors.New("Steam codes aren't supported")
+		return TOTP{}, errors.New("steam:// codes aren't supported")
 	case strings.HasPrefix(lower, "otpauth://"):
 		u, err := url.Parse(field)
 		if err != nil {

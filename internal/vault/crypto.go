@@ -204,11 +204,12 @@ func unpad(b []byte) ([]byte, error) {
 	if n == 0 || n%aes.BlockSize != 0 {
 		return nil, errors.New("bad padding")
 	}
-	p := int(b[n-1])
+	last := b[n-1]
+	p := int(last)
 	good := subtle.ConstantTimeLessOrEq(1, p) & subtle.ConstantTimeLessOrEq(p, aes.BlockSize)
 	for i := range aes.BlockSize {
 		inPad := subtle.ConstantTimeLessOrEq(i+1, p)
-		eq := subtle.ConstantTimeByteEq(b[n-1-i], byte(p))
+		eq := subtle.ConstantTimeByteEq(b[n-1-i], last)
 		good &= (inPad ^ 1) | eq
 	}
 	if good != 1 {
