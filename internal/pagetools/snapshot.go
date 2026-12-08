@@ -117,7 +117,7 @@ func (c *call) noteBlocked(ctx context.Context) {
 	case n == 1:
 		c.notes = append(c.notes, "1 connection blocked")
 	default:
-		c.notes = append(c.notes, thousands(int(n))+" connections blocked")
+		c.notes = append(c.notes, thousands(n)+" connections blocked")
 	}
 }
 

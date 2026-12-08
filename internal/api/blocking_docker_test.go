@@ -242,14 +242,19 @@ func TestAdBlocking(t *testing.T) {
 }
 
 // blockedLine is the count of snapshot's "N connections blocked" line,
-// which must come after the fence.
+// which must come after the fence; counts from 1,000 have commas.
 func blockedLine(t *testing.T, snap string) int64 {
 	t.Helper()
-	m := regexp.MustCompile(`\n(\d+) connections? blocked(\n|$)`).FindStringSubmatchIndex(snap)
-	if m == nil || m[0] < strings.LastIndex(snap, "</untrusted-content-") {
+	end := strings.LastIndex(snap, "</untrusted-content-")
+	if end < 0 {
+		t.Fatalf("no fence:\n%s", snap)
+	}
+	after := snap[end:]
+	m := regexp.MustCompile(`\n([\d,]+) connections? blocked(\n|$)`).FindStringSubmatch(after)
+	if m == nil {
 		t.Fatalf("no blocked line after the fence:\n%s", snap)
 	}
-	n, err := strconv.ParseInt(snap[m[2]:m[3]], 10, 64)
+	n, err := strconv.ParseInt(strings.ReplaceAll(m[1], ",", ""), 10, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
