@@ -162,6 +162,43 @@ a{color:#0F172A}a:hover{color:#000000}
           </div>
         </sc-if>
       </section>
+      <!-- Vault fills, for a profile with a login (or standing approvals, or fills in its history): the standing approvals ("Always"), which the admin revokes, and the fill history, kept 30 days. Origins in mono, never links, never a path. Neutral and green/red only: nothing here waits for a person. -->
+      <sc-if value="{{vaultShown}}" hint-placeholder-val="{{true}}">
+        <section style="padding: 16px; background: #FFFFFF; border-radius: 16px; box-shadow: 0 0 0 1px rgba(37,64,140,0.07), 0 1px 2px rgba(37,64,140,0.06), 0 10px 28px -12px rgba(37,64,140,0.20); display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; align-items: baseline; gap: 8px"><h2 style="flex: 1; margin: 0; font-size: 14px; font-weight: 500; color: #475569">Standing approvals</h2><span style="font-size: 12px; color: #64748B">end after 90 days unused</span></div>
+          <sc-if value="{{standingEmpty}}" hint-placeholder-val="{{false}}">
+            <p style="margin: 0; font-size: 13px; color: #64748B">None. Choose Always on a fill request and that agent can fill that field on that page without asking; it shows here, to revoke.</p>
+          </sc-if>
+          <ul style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column">
+            <sc-for list="{{standing}}" as="a" hint-placeholder-count="2">
+              <li style="padding: 10px 0; border-top: 1px solid #EEF2F7; display: flex; align-items: center; gap: 12px">
+                <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px">
+                  <span style="font-size: 13px; color: #0F172A"><b style="font-weight: 500">{{a.agent}}</b> · {{a.field}} · {{a.mode}}</span>
+                  <code style="font-family: 'Geist Mono', monospace; font-size: 12px; color: #0F172A; overflow-wrap: anywhere">{{a.origin}}</code>
+                  <span style="font-size: 12px; color: #64748B; font-variant-numeric: tabular-nums">Since {{a.since}} · last used {{a.used}}</span>
+                </div>
+                <button type="button" onClick="{{a.revoke}}" style="min-height: 30px; padding: 0 10px; background: #FFFFFF; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #E2E8F0; color: #B91C1C; font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer">Revoke</button>
+              </li>
+            </sc-for>
+          </ul>
+        </section>
+        <section style="padding: 16px; background: #FFFFFF; border-radius: 16px; box-shadow: 0 0 0 1px rgba(37,64,140,0.07), 0 1px 2px rgba(37,64,140,0.06), 0 10px 28px -12px rgba(37,64,140,0.20); display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; align-items: baseline; gap: 8px"><h2 style="flex: 1; margin: 0; font-size: 14px; font-weight: 500; color: #475569">Fill history</h2><span style="font-size: 12px; color: #64748B">kept 30 days</span></div>
+          <ol style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column">
+            <sc-for list="{{fills}}" as="h" hint-placeholder-count="3">
+              <li style="padding: 10px 0; border-top: 1px solid #EEF2F7; display: flex; align-items: center; gap: 12px">
+                <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px">
+                  <span style="font-size: 13px; color: #0F172A"><b style="font-weight: 500">{{h.agent}}</b> · {{h.field}} · {{h.item}}</span>
+                  <code style="font-family: 'Geist Mono', monospace; font-size: 12px; color: #0F172A; overflow-wrap: anywhere">{{h.origin}}</code>
+                  <span style="font-size: 12px; color: #64748B; font-variant-numeric: tabular-nums">{{h.t}} · {{h.mode}} · {{h.approval}}</span>
+                </div>
+                <span style="padding: 2px 9px; border-radius: 999px; background: {{h.bg}}; color: {{h.fg}}; font-size: 12px; font-weight: 500; white-space: nowrap">{{h.outcome}}</span>
+              </li>
+            </sc-for>
+          </ol>
+          <span style="font-size: 12px; color: #64748B">The one record of agents’ activity BrowserPier keeps across restarts, for fills only. Never a value.</span>
+        </section>
+      </sc-if>
     </aside>
   </div>
   <sc-if value="{{chooser}}" hint-placeholder-val="{{false}}">
@@ -205,7 +242,7 @@ a{color:#0F172A}a:hover{color:#000000}
   </sc-if>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"refusals":{"editor":"enum","options":["none","local","restart","proxy"],"default":"local"},"$preview":{"width":1440,"height":960}}'>
+<script type="text/x-dc" data-dc-script data-props='{"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"refusals":{"editor":"enum","options":["none","local","restart","proxy"],"default":"local"},"vault":{"editor":"enum","options":["standing","empty","none"],"default":"standing"},"$preview":{"width":1440,"height":960}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
@@ -241,6 +278,23 @@ class Component extends DCLogic {
       fcUpload: () => this.setState({ fcClosed: true })
     };
   }
+  // Vault fills on the profile's page: standing approvals and the fill history.
+  vaultVals() {
+    const kind = this.props.vault || 'standing';
+    const revoked = this.state.revoked || [];
+    const standing = kind !== 'standing' ? [] : [
+      { agent: 'research-bot', field: 'password', mode: 'Visual', origin: 'https://accounts.google.com', since: 'Mon 30 Nov, 09:12', used: '2 h ago' },
+      { agent: 'mail-sorter', field: '2FA code', mode: 'API', origin: 'https://accounts.google.com', since: 'Tue 1 Dec, 18:40', used: 'yesterday' }
+    ].filter((a, i) => !revoked.includes(i)).map((a, i) => Object.assign(a, { revoke: () => this.setState({ revoked: revoked.concat(i) }) }));
+    const ok = { bg: '#ECFDF3', fg: '#15803D' }, bad = { bg: '#FEF2F2', fg: '#B91C1C' }, plain = { bg: '#F1F5F9', fg: '#475569' };
+    const fills = [
+      { t: 'Today, 14:02', agent: 'research-bot', field: 'password', item: 'Google (work)', origin: 'https://accounts.google.com', mode: 'Visual', approval: 'Standing approval', outcome: 'Filled', ...ok },
+      { t: 'Today, 09:31', agent: 'research-bot', field: 'password', item: 'Google (work)', origin: 'https://accounts.google.com', mode: 'Visual', approval: 'Always', outcome: 'Filled', ...ok },
+      { t: 'Wed 2 Dec, 16:05', agent: 'mail-sorter', field: '2FA code', item: 'Google (work)', origin: 'https://accounts.google.com', mode: 'API', approval: 'Allowed once', outcome: 'Fill failed', ...bad },
+      { t: 'Tue 1 Dec, 11:48', agent: 'mail-sorter', field: 'password', item: 'Google (work)', origin: 'https://accounts.google.com', mode: 'API', approval: 'Refused', outcome: 'Nothing filled', ...plain }
+    ];
+    return { vaultShown: kind !== 'none', standing, standingEmpty: standing.length === 0, fills: kind === 'standing' ? fills : fills.slice(2) };
+  }
   renderVals() {
     const h = this.state.human;
     // Refusals (admin only): which context line the local rows carry.
@@ -252,6 +306,7 @@ class Component extends DCLogic {
     }[refusals] || '';
     return {
       refShown: refusals !== 'none',
+      ...this.vaultVals(),
       ...this.chooserVals(),
       human: h,
       pressed: h ? 'true' : 'false',

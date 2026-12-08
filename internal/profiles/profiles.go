@@ -401,7 +401,9 @@ func (s *Store) List(ctx context.Context) ([]Profile, error) {
 	return out, rows.Err()
 }
 
-// Delete removes a profile's record and its session history. Its folder is
+// Delete removes a profile's record and its session history, and with
+// them (ON DELETE CASCADE) its vault login, standing approvals and fill
+// history. Its folder is
 // the caller's to remove (see sessions.Manager.DeleteProfile).
 func (s *Store) Delete(ctx context.Context, name string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM profiles WHERE name = ?`, name)

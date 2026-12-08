@@ -102,6 +102,65 @@ func TestFillHoldKeepsEveryoneElseOff(t *testing.T) {
 	done()
 }
 
+// TestOneFillHoldAtATime: while a fill holds the browser, another fill's
+// hold is refused, concurrent or not, until the first is released.
+func TestOneFillHoldAtATime(t *testing.T) {
+	f := newFixture(t)
+	s := f.start(f.m)
+	release, err := f.m.FillHold(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			r, err := f.m.FillHold(s.ID)
+			if err == nil {
+				r()
+			}
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if !errors.Is(err, ErrFillHeld) {
+			t.Errorf("a second FillHold: %v", err)
+		}
+	}
+	release()
+	again, err := f.m.FillHold(s.ID)
+	if err != nil {
+		t.Fatalf("FillHold after the first was released: %v", err)
+	}
+	again()
+
+	// Racing for a free browser, exactly one wins.
+	var won sync.WaitGroup
+	got := make(chan func(), n)
+	for range n {
+		won.Go(func() {
+			if r, err := f.m.FillHold(s.ID); err == nil {
+				got <- r
+			} else if !errors.Is(err, ErrFillHeld) {
+				t.Errorf("racing FillHold: %v", err)
+			}
+		})
+	}
+	won.Wait()
+	close(got)
+	held := 0
+	for r := range got {
+		held++
+		r()
+	}
+	if held != 1 {
+		t.Errorf("%d fills held the browser at once", held)
+	}
+}
+
 func TestFillHoldDuringAHandoffAndNotWithAPerson(t *testing.T) {
 	f := newFixture(t)
 	s := f.start(f.m)

@@ -645,7 +645,7 @@ body.handoff{background:radial-gradient(280px 190px at 50% -10px,rgba(47,107,255
 textarea.input{height:auto;padding:10px 12px;resize:vertical}
 .ho-row{display:flex;gap:8px;margin-top:12px}
 .ho-row .btn{flex:1;min-height:44px}
-/* A credential approval: what is asked, then Allow once, No, and I'll do it myself apart. */
+/* A credential approval: what is asked, then No, Allow once and Always, and I'll do it myself apart. */
 .ho-facts{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:14px 0 0;font-size:14px}
 .ho-facts dt{color:var(--ink-3)}
 .ho-facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
@@ -653,6 +653,7 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical}
 .ho-warn{margin:12px 0 0}
 .ho-approve .ho-row{margin-top:0}
 .ho-self{width:100%;min-height:44px;margin-top:16px}
+.ho-confirm{margin:14px 0 0;font-size:15px;font-weight:500}
 .ho-end{text-align:center;padding:32px 20px}
 .ho-end h1{margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-.4px}
 .ho-end p{margin:0 0 16px;color:var(--ink-2)}
@@ -666,6 +667,11 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical}
 .prefix.suffix>span{border-right:0;border-left:1px solid var(--line);font-family:inherit;order:2}
 .prefix.suffix>input{font-family:inherit}
 .recs>li{display:flex;align-items:center;gap:12px}
+/* Vault fills on a profile's page: standing approvals and the fill history. Origins in mono, never links. */
+.vault-rows .grow{min-width:0}
+.vault-origin{display:block;margin:2px 0;font-size:12px;overflow-wrap:anywhere}
+.pill.fill-filled{background:var(--green-tint);color:var(--green-text)}
+.pill.fill-fill_failed{background:var(--red-tint);color:var(--red-text)}
 .recs-foot{display:flex;align-items:center;gap:10px;margin:12px 0 0}
 /* Agent sound captures: blue for active, neutral well for paused, never orange. */
 .cap-head{display:inline-flex;align-items:center;gap:6px}

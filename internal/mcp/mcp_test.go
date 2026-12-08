@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"image"
@@ -62,6 +63,9 @@ type fixture struct {
 	// JSON list); chosen records each answer to one.
 	choosers string
 	chosen   []string
+	// cdp, if set, answers the fake browser's CDP in place of targets.
+	cdp func(cdptest.Message) (any, error)
+	db  *sql.DB
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -78,7 +82,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	log := slog.New(slog.DiscardHandler)
-	f := &fixture{t: t, tokens: auth.NewTokens(d)}
+	f := &fixture{t: t, tokens: auth.NewTokens(d), db: d}
 	rt := sessionstest.New(dir)
 	f.rt = rt
 	rt.Control = cdptest.New(f.targets).Handler(f.browser())
@@ -123,6 +127,12 @@ func newFixture(t *testing.T) *fixture {
 
 // targets answers the fake browser's CDP: Target.getTargets only.
 func (f *fixture) targets(m cdptest.Message) (any, error) {
+	f.mu.Lock()
+	cdp := f.cdp
+	f.mu.Unlock()
+	if cdp != nil {
+		return cdp(m)
+	}
 	if m.Method != "Target.getTargets" {
 		return nil, cdptest.Error{Message: "not in the fake: " + m.Method}
 	}

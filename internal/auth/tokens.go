@@ -223,21 +223,34 @@ func (s *Tokens) List(ctx context.Context) ([]Token, error) {
 }
 
 // SetVaultFills turns a token's vault fills on or off. Turning them off
-// doesn't end a credential approval already open: its caller does that
+// also deletes the token's standing approvals ("Always"), in the same
+// step, so turning them on again starts from none. It doesn't end a
+// credential approval already open: its caller does that
 // (handoff.Service.CancelCredentials), and the approval checks the token
 // again before it fills anything.
 func (s *Tokens) SetVaultFills(ctx context.Context, id string, on bool) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE agent_tokens SET vault_fills = ? WHERE id = ?`, on, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE agent_tokens SET vault_fills = ? WHERE id = ?`, on, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrTokenNotFound
 	}
-	return nil
+	if !on {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM vault_standing_approvals WHERE token_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// Revoke deletes a token; it stops working at once.
+// Revoke deletes a token; it stops working at once. Its standing
+// approvals go with it (the database's ON DELETE CASCADE).
 func (s *Tokens) Revoke(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE id = ?`, id)
 	if err != nil {

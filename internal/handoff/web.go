@@ -33,7 +33,7 @@ var pageJS []byte
 
 var pageJSTag = static.Tag(pageJS)
 
-var page = template.Must(template.New("handoff").Funcs(template.FuncMap{"initials": initials, "shorten": shorten}).Parse(pageHTML))
+var page = template.Must(template.New("handoff").Funcs(template.FuncMap{"initials": initials, "shorten": shorten, "shownOrigin": sessions.ShownOrigin}).Parse(pageHTML))
 
 // maxShownUntil is how much of an agent's until_url pattern the page
 // shows, in characters: it is the agent's text, and a phone is narrow.
@@ -160,7 +160,7 @@ func (w *Web) Register(mux *http.ServeMux) {
 }
 
 type view struct {
-	Step        string // pin, approve, control, ending, other, ended
+	Step        string // pin, approve, confirm, control, ending, other, ended
 	H           Handoff
 	Token       string
 	Reason      string
@@ -191,6 +191,8 @@ type approval struct {
 	// API: the session is in API mode, where the agent's own CDP client
 	// could read what is typed. Short: the value is a short numeric code.
 	API, Short bool
+	// Always: the page offers Always (Service.AlwaysOffered).
+	Always bool
 }
 
 // approvalOf reads what h's page shows.
@@ -208,6 +210,7 @@ func (w *Web) approvalOf(ctx context.Context, h Handoff) *approval {
 	if w.svc.vault != nil {
 		if item, err := w.svc.vault.Summary(ctx, h.ItemID); err == nil {
 			a.Item = item.Name
+			a.Always = w.svc.alwaysFor(ctx, h.Profile, item)
 		}
 	}
 	if sess, err := w.m.Get(ctx, h.SessionID); err == nil {
@@ -724,10 +727,12 @@ func (w *Web) finish(rw http.ResponseWriter, r *http.Request) {
 }
 
 // approve records the person's answer to a credential approval: Allow
-// once (BrowserPier fills the field, then the approval ends), No, or I'll
-// do it myself, after which the page gives them control as any handoff's
-// does. Only the browser holding the link answers; the first answer
-// counts.
+// once (BrowserPier fills the field, then the approval ends), Always (the
+// same, and a standing approval for the page), No, or I'll do it myself,
+// after which the page gives them control as any handoff's does. Only the
+// browser holding the link answers; the first answer counts. Always for a
+// 2FA code takes a second step: the answer without confirm=yes only shows
+// the confirmation, which posts it with it.
 func (w *Web) approve(rw http.ResponseWriter, r *http.Request) {
 	h, token, ok := w.load(rw, r)
 	if !ok {
@@ -757,11 +762,20 @@ func (w *Web) approve(rw http.ResponseWriter, r *http.Request) {
 		h, err = w.svc.Decline(r.Context(), h)
 	case ChoiceAllow:
 		h, err = w.svc.AllowOnce(r.Context(), h)
+	case ChoiceAlways:
+		h, err = w.svc.AllowAlways(r.Context(), h, r.PostFormValue("confirm") == "yes")
 	default:
-		http.Error(rw, "choice: want allow, no or self", http.StatusBadRequest)
+		http.Error(rw, "choice: want allow, always, no or self", http.StatusBadRequest)
 		return
 	}
 	switch {
+	case errors.Is(err, ErrConfirm):
+		w.render(rw, r, http.StatusOK, view{Step: "confirm", H: h, Token: token, Approval: w.approvalOf(r.Context(), h)})
+	case errors.Is(err, ErrNoAlways):
+		// Not offered, or no longer (the profile's policy raised as the
+		// person answered): asked again, without it.
+		w.render(rw, r, http.StatusConflict, view{Step: "approve", H: h, Token: token, Approval: w.approvalOf(r.Context(), h),
+			Error: "Always isn't offered for this login. Allow it once, or choose another answer."})
 	case errors.Is(err, ErrChosen):
 		// Answered already, here or by the token losing its right to ask.
 		http.Redirect(rw, r, "/h/"+url.PathEscape(token), http.StatusSeeOther)

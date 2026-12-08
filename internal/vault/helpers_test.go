@@ -124,14 +124,15 @@ type org struct {
 
 // item is a cipher to serve.
 type item struct {
-	id, org                   string
-	typ                       int
-	name                      string
-	username, password, totp  string
-	uris                      []URI
-	ownKey, deleted, reprompt bool
-	unassigned                bool // in no collection the account sees
-	corrupt                   bool // its name doesn't decrypt
+	id, org                  string
+	typ                      int
+	name                     string
+	username, password, totp string
+	uris                     []URI
+	ownKey, deleted          bool
+	reprompt                 int  // Bitwarden's number: 1, the master password
+	unassigned               bool // in no collection the account sees
+	corrupt                  bool // its name doesn't decrypt
 }
 
 // fakeVault is a Vaultwarden-like server for one account.
@@ -190,8 +191,8 @@ func (f *fakeVault) cipherJSON(it item) map[string]any {
 	} else {
 		c["organizationId"] = nil
 	}
-	if it.reprompt {
-		c["reprompt"] = 1
+	if it.reprompt != 0 {
+		c["reprompt"] = it.reprompt
 	}
 	if it.deleted {
 		c["deletedDate"] = "2026-12-01T00:00:00Z"

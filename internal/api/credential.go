@@ -57,11 +57,23 @@ type credentialRequestJSON struct {
 	Require string `json:"require"`
 }
 
+// standingFillJSON answers a request a standing approval filled at once:
+// filled or fill_failed, with why it failed (BrowserPier's words, which
+// may name an origin, never quote the page or hold a value).
+type standingFillJSON struct {
+	Status   string `json:"status"`
+	Standing bool   `json:"standing"`
+	Field    string `json:"field"`
+	Origin   string `json:"origin"`
+	Note     string `json:"note,omitempty"`
+	Message  string `json:"message"`
+}
+
 // fillCredential asks for a field of the session's profile's login to be
 // filled into the field that has the focus: the token's scope first (404),
 // then its vault fills switch (403, counting against nothing), then the
-// checks of the page, which open a credential approval for a person
-// (202) or say why not.
+// checks of the page, which fill it at once under a standing approval
+// (200), open a credential approval for a person (202) or say why not.
 func (a *API) fillCredential(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(w, r)
 	if !ok {
@@ -81,7 +93,7 @@ func (a *API) fillCredential(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "reading the handoff PIN", err)
 		return
 	}
-	h, token, err := a.handoffs.RequestCredential(r.Context(), handoff.CredentialRequest{SessionID: s.ID, TokenID: tok.ID, Agent: tok.Name,
+	ans, err := a.handoffs.RequestCredential(r.Context(), handoff.CredentialRequest{SessionID: s.ID, TokenID: tok.ID, Agent: tok.Name,
 		Field: fence.CredentialKind(in.Field), Require: profiles.HandoffPolicy(in.Require), PINSet: !pin.IsZero()})
 	var fe *handoff.FillError
 	switch {
@@ -104,8 +116,26 @@ func (a *API) fillCredential(w http.ResponseWriter, r *http.Request) {
 		a.handoffError(w, r, "opening a credential approval", err)
 		return
 	}
+	if f := ans.Standing; f != nil {
+		writeJSON(w, http.StatusOK, standingOut(*f))
+		return
+	}
+	h := ans.Handoff
 	out := handoffOut(h)
-	out.URL = a.baseURL(r) + "/h/" + token
+	out.URL = a.baseURL(r) + "/h/" + ans.Token
 	out.ExpiresIn = int(handoff.Lifetime / time.Second)
 	writeJSON(w, http.StatusAccepted, map[string]any{"handoff": out, "prompt": h.Detail})
+}
+
+// standingOut is a standing approval's fill as the agent reads it.
+func standingOut(f handoff.StandingFill) standingFillJSON {
+	field := handoff.FieldWords(f.Field)
+	out := standingFillJSON{Status: string(f.Status), Standing: true, Field: string(f.Field), Origin: f.Origin}
+	if f.Status == handoff.Filled {
+		out.Message = "BrowserPier filled the " + field + " for " + f.Origin + " at once: the person chose Always for this page. You can't read it, and it is hidden from what you read. The page may have changed: re-read it before acting."
+		return out
+	}
+	out.Note = f.Note
+	out.Message = "The fill failed (" + f.Note + "). The page may have changed: re-read it before acting."
+	return out
 }

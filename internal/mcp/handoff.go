@@ -27,7 +27,8 @@ func (s *Server) addHandoffTools(srv *sdk.Server) {
 	sdk.AddTool(srv, &sdk.Tool{Name: "fill_credential", Description: "Ask for the profile's login from the admin's vault to be filled into the field that has the focus: its username, password or 2FA code. " +
 		"Only for tokens the admin allowed to request logins; list_profiles shows which fields a profile's login has. Click into the field first. " +
 		"BrowserPier checks the page (the site must be the login's, the field of the kind asked), then asks a person to approve, as a handoff: " +
-		"they allow it once, say no, or do it themselves; you're paused meanwhile and get the result as wait_for_handoff's: filled, refused, fill_failed, or done/cant if they did it. " +
+		"they allow it once, allow it always for this page, say no, or do it themselves; you're paused meanwhile and get the result as wait_for_handoff's: filled, refused, fill_failed, or done/cant if they did it. " +
+		"Once they chose Always, the same request on the same page fills at once, without asking (unless you give require), and the answer says so. " +
 		"You never see the value, and it is hidden from everything BrowserPier returns. At most 10 requests per profile in 10 minutes, refused ones included."}, s.fillCredential)
 }
 
@@ -113,17 +114,26 @@ type credentialArgs struct {
 	Require   string `json:"require,omitempty" jsonschema:"ask for a stricter check than the profile's: signin"`
 }
 
-// fillCredential asks for a field of the login to be filled. The person
-// is asked in BrowserPier's own words (the API's prompt), never the
-// agent's: the approval page and the client's prompt say the same.
+// fillCredential asks for a field of the login to be filled. Under a
+// standing approval it is filled at once, and the call says how it went.
+// Otherwise the person is asked in BrowserPier's own words (the API's
+// prompt), never the agent's: the approval page and the client's prompt
+// say the same.
 func (s *Server) fillCredential(ctx context.Context, req *sdk.CallToolRequest, in credentialArgs) (*sdk.CallToolResult, any, error) {
 	var out struct {
 		Handoff handoffOut `json:"handoff"`
 		Prompt  string     `json:"prompt"`
+		// A standing approval's fill (no handoff): its status and message.
+		Standing bool   `json:"standing"`
+		Status   string `json:"status"`
+		Message  string `json:"message"`
 	}
 	body := map[string]string{"field": in.Field, "require": in.Require}
 	if err := s.callJSON(ctx, req.Extra, "POST", "/api/sessions/"+url.PathEscape(in.SessionID)+"/credential", body, &out); err != nil {
 		return nil, nil, err
+	}
+	if out.Standing {
+		return text("%s: %s", out.Status, out.Message), nil, nil
 	}
 	h := out.Handoff
 	fallback := func(why string) (*sdk.CallToolResult, any, error) {

@@ -103,11 +103,27 @@ func (s *Store) SetLogin(ctx context.Context, profile string, l Login) error {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO profile_logins (profile_name, item_id, label) VALUES (?, ?, ?)`, profile, l.ItemID, l.Label); err != nil {
 		return err
 	}
+	// Standing approvals are for the item they were given for: another
+	// item's go, so linking it again later starts from none.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vault_standing_approvals WHERE profile = ? AND item_id != ?`, profile, l.ItemID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-// Unlink removes every login linked to a profile.
+// Unlink removes every login linked to a profile, and the profile's
+// standing approvals with them.
 func (s *Store) Unlink(ctx context.Context, profile string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM profile_logins WHERE profile_name = ?`, profile)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM profile_logins WHERE profile_name = ?`, profile); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vault_standing_approvals WHERE profile = ?`, profile); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

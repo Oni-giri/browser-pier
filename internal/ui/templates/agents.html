@@ -152,7 +152,7 @@ codex mcp add browserpier --url {{.Base}}/mcp \
 </dialog>
 {{end}}{{end}}
 
-{{define "vault-fills-field"}}<label class="check field"><input type="checkbox" name="vault_fills" value="on"{{if .}} checked{{end}}><span><b>May request logins from the vault</b><span class="hint">Lets this agent ask you to fill passwords and 2FA codes; each use still needs your approval.</span></span></label>{{end}}
+{{define "vault-fills-field"}}<label class="check field"><input type="checkbox" name="vault_fills" value="on"{{if .}} checked{{end}}><span><b>May request logins from the vault</b><span class="hint">Lets this agent ask you to fill passwords and 2FA codes; each use still needs your approval unless you chose Always.</span></span></label>{{end}}
 
 {{define "token-dialog"}}
 <div id="token-body">

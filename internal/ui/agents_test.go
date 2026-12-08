@@ -13,7 +13,7 @@ func TestTokenVaultFills(t *testing.T) {
 	ctx := context.Background()
 	// Off unless ticked, with its help text in the new-token dialog.
 	want(t, f.get("/agents"), http.StatusOK, "May request logins from the vault",
-		"Lets this agent ask you to fill passwords and 2FA codes; each use still needs your approval.")
+		"Lets this agent ask you to fill passwords and 2FA codes; each use still needs your approval unless you chose Always.")
 	f.post("/agents/tokens", url.Values{"name": {"plain"}}, "HX-Request", "true")
 	f.post("/agents/tokens", url.Values{"name": {"filler"}, "vault_fills": {"on"}}, "HX-Request", "true")
 	toks, _ := f.tokens.List(ctx)
