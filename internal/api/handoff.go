@@ -16,7 +16,8 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
-// SetHandoffs enables the handoff routes.
+// SetHandoffs enables the handoff routes. Call it before the API serves
+// or WatchRevocations starts.
 func (a *API) SetHandoffs(svc *handoff.Service) { a.handoffs = svc }
 
 func (a *API) registerHandoffs(mux Router) {

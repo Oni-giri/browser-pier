@@ -254,7 +254,6 @@ func run(log *slog.Logger) error {
 		"host_data_dir", hostDataDir, "browser_image", image)
 	agentAPI := api.New(mgr, web, fileStore, log, cfg.PublicURL)
 	agentAPI.SetSettings(prefs)
-	go agentAPI.WatchRevocations(ctx, 10*time.Second)
 	turn := webrtc.TURN{URLs: cfg.TURNURLs, Secret: cfg.TURNSecret, Username: cfg.TURNUsername, Password: cfg.TURNPassword, PeerIPs: cfg.TURNPeerIPs}
 	relay, err := webrtc.New(webrtc.Options{Port: cfg.WebRTCPort, IPs: cfg.WebRTCIPs, TURN: turn}, mgr.LiveStream, log)
 	if err != nil {
@@ -288,6 +287,8 @@ func run(log *slog.Logger) error {
 		return t.VaultFills, err
 	})
 	agentAPI.SetVault(vaults)
+	// Only now: the watch reads the handoffs the API was just given.
+	go agentAPI.WatchRevocations(ctx, 10*time.Second)
 	// The person's answer to a page's file chooser, in the live view and
 	// on a handoff link (PROJ-181).
 	people := picker.New(mgr, fileStore, log)
