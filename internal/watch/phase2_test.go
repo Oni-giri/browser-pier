@@ -76,7 +76,7 @@ func TestDownloads(t *testing.T) {
 	write("report.csv")
 	write("half.pdf.crdownload")
 	write(".org.chromium.Chromium.abc")
-	write("two\nlines​.txt")
+	write("two\nlines\u200b.txt")
 	write(strings.Repeat("é", 125) + ".bin") // 254 bytes: over the cap
 	if err := os.Symlink("/etc/passwd", filepath.Join(downloads, "link")); err != nil {
 		t.Fatal(err)
