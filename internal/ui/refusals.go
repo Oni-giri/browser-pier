@@ -105,9 +105,9 @@ func refusalsFor(r sessions.Refusals, localNetwork bool) refusalsView {
 		if err != nil {
 			continue
 		}
-		row := refusalRow{At: e.LastSeen, IP: ip.Unmap().String(), Name: pageName(e.Name), Count: max(e.Count, 1), Note: note}
+		row := refusalRow{At: e.LastSeen, IP: plainAddr(ip), Name: pageName(e.Name), Count: max(e.Count, 1), Note: note}
 		var ports []string
-		for _, p := range slices.Sorted(slices.Values(e.Ports)) {
+		for _, p := range slices.Compact(slices.Sorted(slices.Values(e.Ports))) {
 			if p > 0 && p < 1<<16 && len(ports) < 3 {
 				ports = append(ports, strconv.Itoa(p))
 			}
@@ -116,7 +116,7 @@ func refusalsFor(r sessions.Refusals, localNetwork bool) refusalsView {
 		rows = append(rows, row)
 	}
 	slices.SortStableFunc(rows, func(a, b refusalRow) int { return b.At.Compare(a.At) })
-	v := refusalsView{Always: int(min(max(r.Always.Count, 0), 1<<31-1)), More: max(r.LocalEvicted, 0)}
+	v := refusalsView{Always: int(min(max(r.Always.Count, 0), 1<<31-1)), More: min(max(r.LocalEvicted, 0), 1<<31-1)}
 	if len(rows) > maxRefusalRows {
 		v.More += len(rows) - maxRefusalRows
 		rows = rows[:maxRefusalRows]
@@ -125,11 +125,15 @@ func refusalsFor(r sessions.Refusals, localNetwork bool) refusalsView {
 	if v.Always > 0 {
 		v.AlwaysLast = pageName(r.Always.Last)
 		if ip, err := netip.ParseAddr(r.Always.Last); err == nil {
-			v.AlwaysLast = ip.Unmap().String()
+			v.AlwaysLast = plainAddr(ip)
 		}
 	}
 	return v
 }
+
+// plainAddr is ip as the admin is shown it: an IPv4 address in IPv6 as
+// IPv4, and without a zone, which is free text after the "%".
+func plainAddr(ip netip.Addr) string { return ip.WithZone("").Unmap().String() }
 
 // pageName is a name a page chose, as the admin is shown it: printable
 // ASCII as it came (punycode stays punycode, never decoded), anything

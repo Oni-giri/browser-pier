@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -57,8 +58,44 @@ func TestRefusalsFor(t *testing.T) {
 	if strings.Contains(refusalViaProxy, "Local network access") || strings.Contains(refusalViaProxy, "Let pages reach") || strings.Contains(refusalViaProxy, "Edit") {
 		t.Error("the proxy's line points to the setting")
 	}
+	// The same port asked again is one port.
+	r.Local[0].Ports = []int{80, 80, 443, 80}
+	if row := refusalsFor(r, false).Rows[0]; row.Ports != "80, 443" {
+		t.Errorf("ports %q, want each once", row.Ports)
+	}
+	r.Local[0].Ports = []int{80, 80, 80}
+	if row := refusalsFor(r, false).Rows[0]; row.Ports != "80" || row.Many {
+		t.Errorf("ports %q (many %t), want one", row.Ports, row.Many)
+	}
+	// Counts the browser sends can't overflow what the panel adds to them.
+	huge := sessions.Refusals{LocalEvicted: math.MaxInt}
+	for i := range maxRefusalRows + 3 {
+		huge.Local = append(huge.Local, sessions.RefusedAddr{IP: fmt.Sprintf("10.0.0.%d", i+1)})
+	}
+	if v := refusalsFor(huge, false); v.More != 1<<31-1+3 {
+		t.Errorf("more = %d", v.More)
+	}
 	if (refusalsFor(sessions.Refusals{}, false)).Any() {
 		t.Error("nothing refused, yet something to show")
+	}
+}
+
+// TestRefusalZones: an IPv6 zone is free text after the "%"; it never
+// reaches the panel, of a local address or an always-blocked one.
+func TestRefusalZones(t *testing.T) {
+	for in, want := range map[string]string{
+		"fd00::1%evil\u202etext":              "fd00::1",
+		"fe80::1%evil":                        "fe80::1",
+		"fe80::1%<script>alert(1)</script>":   "fe80::1",
+		"fe80::1%" + strings.Repeat("a", 300): "fe80::1",
+		"::ffff:10.0.0.1%evil":                "10.0.0.1",
+	} {
+		r := sessions.Refusals{Local: []sessions.RefusedAddr{{IP: in, Count: 1}}}
+		r.Always.Count, r.Always.Last = 1, in
+		v := refusalsFor(r, false)
+		if len(v.Rows) != 1 || v.Rows[0].IP != want || v.AlwaysLast != want {
+			t.Errorf("%q: %+v, want %s", in, v, want)
+		}
 	}
 }
 
