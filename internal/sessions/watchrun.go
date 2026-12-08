@@ -98,8 +98,8 @@ type ElementsSeen struct {
 	// element matches it.
 	Found []bool
 	// Complete: the whole page was read, so a target not found isn't
-	// visible. A read cut short (too many elements, or too slow) only
-	// says what it found.
+	// visible. A read cut short (too many elements, or too slow), or of
+	// a document still loading, only says what it found.
 	Complete bool
 }
 
@@ -982,26 +982,26 @@ func (m *Manager) takeShot(l *live, s Session, epoch uint64, shot wantedShot) ([
 // one takes; one skipped for that, or because the read slots are for
 // agents' calls (ErrSourceBusy), says so on the event.
 func (m *Manager) takeSnap(l *live, s Session, epoch uint64, shot wantedShot) {
-	finish := func(text, missing string, busy bool) {
+	finish := func(missing string, busy bool) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.finishSnapLocked(l, s.ID, shot.tokenID, shot.e, text, missing, busy)
+		m.finishSnapLocked(l, shot.tokenID, shot.e, nil, "", missing, busy)
 	}
 	m.mu.Lock()
 	due := !m.now().Before(shot.w.snapNext)
 	m.mu.Unlock()
 	if !due {
-		finish("", "", true)
+		finish("", true)
 		return
 	}
 	p, err := m.ProbeLease(l.opCtx, s.ID)
 	if err != nil {
-		finish("", noSnapCancelled, false)
+		finish(noSnapCancelled, false)
 		return
 	}
 	defer p.Release()
 	if p.epoch != epoch {
-		finish("", noSnapCancelled, false)
+		finish(noSnapCancelled, false)
 		return
 	}
 	ctx, cancel := context.WithTimeout(p.Ctx, snapTimeout)
@@ -1011,19 +1011,25 @@ func (m *Manager) takeSnap(l *live, s Session, epoch uint64, shot wantedShot) {
 	took := m.now().Sub(began)
 	switch {
 	case p.Ctx.Err() != nil:
-		finish("", noSnapCancelled, false)
+		finish(noSnapCancelled, false)
 		return
 	case errors.Is(err, ErrSourceBusy):
-		finish("", "", true)
+		finish("", true)
 		return
 	case err != nil || text == "":
-		finish("", noSnapFailed, false)
+		finish(noSnapFailed, false)
 		return
 	}
+	// Built before the lock, as look's is.
+	secrets := m.secrets.Count(s.ID)
+	sc := m.secrets.For(s.ID)
 	if !p.Commit(func() {
+		if m.secrets.Count(s.ID) != secrets {
+			sc = m.secrets.For(s.ID)
+		}
 		shot.w.snapNext = m.now().Add(max(minSnapGap, min(textBackoff*took, maxTextBackoff)))
-		m.finishSnapLocked(l, s.ID, shot.tokenID, shot.e, text, "", false)
+		m.finishSnapLocked(l, shot.tokenID, shot.e, sc, text, "", false)
 	}) {
-		finish("", noSnapCancelled, false)
+		finish(noSnapCancelled, false)
 	}
 }

@@ -137,7 +137,9 @@ type event struct {
 	// so a token reads in order.
 	pending bool
 	waits   int
-	shot    []byte
+	// ring: its watch was set with webhook (ringLocked).
+	ring bool
+	shot []byte
 	// files are the downloads' names, and snap the snapshot, each
 	// scrubbed as it is queued and again as it is read.
 	files []string
@@ -349,11 +351,11 @@ func (e *event) waitDone() {
 	e.pending = e.waits > 0
 }
 
-// finishSnapLocked ends e's wait for its snapshot: text, scrubbed now as
-// well as when it is read, or why there is none. It does nothing to an
-// event no longer queued: read, dropped, revoked or ended, so nothing
-// read outlives the session's secrets (endWatchesLocked).
-func (m *Manager) finishSnapLocked(l *live, sessionID, tokenID string, e *event, text, missing string, busy bool) {
+// finishSnapLocked ends e's wait for its snapshot: text, scrubbed by sc
+// now as well as when it is read, or why there is none. It does nothing
+// to an event no longer queued: read, dropped, revoked or ended, so
+// nothing read outlives the session's secrets (endWatchesLocked).
+func (m *Manager) finishSnapLocked(l *live, tokenID string, e *event, sc *scrub.Scrubber, text, missing string, busy bool) {
 	q := l.queues[tokenID]
 	if q == nil || !e.pending || !slices.Contains(q.events, e) {
 		return
@@ -361,13 +363,16 @@ func (m *Manager) finishSnapLocked(l *live, sessionID, tokenID string, e *event,
 	e.waitDone()
 	switch {
 	case text != "":
-		e.snap = m.secrets.For(sessionID).String(text)
+		e.snap = sc.String(text)
 		m.addBytesLocked(l, len(e.snap))
 		m.boundBytesLocked(l)
 	case busy:
 		e.SnapshotSkippedBusy = true
 	default:
 		e.SnapshotMissing = missing
+	}
+	if !e.pending {
+		m.ringLocked(l, q)
 	}
 	q.wake()
 }
@@ -399,6 +404,9 @@ func (m *Manager) finishShotLocked(l *live, tokenID string, e *event, shot []byt
 		m.boundBytesLocked(l)
 	} else {
 		e.ScreenshotMissing = missing
+	}
+	if !e.pending {
+		m.ringLocked(l, q)
 	}
 	q.wake()
 }
@@ -445,13 +453,15 @@ func (m *Manager) evictOldestLocked(among []*live) bool {
 
 // fireLocked has w fire: an event for its token, the activity log's
 // entry, and its end if it fires once. The event is pending while its
-// screenshot, if it wants one, is taken.
+// screenshot or snapshot, if it wants one, is taken.
 func (m *Manager) fireLocked(l *live, w *watch, now time.Time, e *event) {
-	if l.queues[w.tokenID] == nil {
+	q := l.queues[w.tokenID]
+	if q == nil {
 		return
 	}
 	w.fired++
 	w.firedAt = now
+	e.ring = w.spec.Webhook
 	if w.spec.Screenshot {
 		e.waits++
 		e.ScreenshotRegion = w.spec.Region // never changed once set
@@ -465,7 +475,9 @@ func (m *Manager) fireLocked(l *live, w *watch, now time.Time, e *event) {
 		e.files[i] = sc.String(f)
 	}
 	m.queueForLocked(l, w, now, e)
-	m.ringLocked(l, w, e)
+	if !e.pending {
+		m.ringLocked(l, q)
+	}
 	l.noteFiredLocked(now)
 	if w.spec.Once {
 		m.dropWatchLocked(l, w)
@@ -473,16 +485,25 @@ func (m *Manager) fireLocked(l *live, w *watch, now time.Time, e *event) {
 	}
 }
 
-// ringLocked rings the admin's webhook for an event w queued, if w was
-// set with webhook: once for the token's unread events, so not again
-// until it has read past the one that rang.
-func (m *Manager) ringLocked(l *live, w *watch, e *event) {
-	q := l.queues[w.tokenID]
-	if !w.spec.Webhook || m.doorbell == nil || q == nil || e.Cursor == 0 || q.rang > q.received {
+// ringLocked rings the admin's webhook for the first of q's events a
+// token can read that was queued by a watch set with webhook: once for
+// the token's unread events, so not again until it has read past the one
+// that rang. An event still waiting for its screenshot or snapshot can't
+// be read yet, nor can those after it, so it rings only once they can.
+func (m *Manager) ringLocked(l *live, q *watchQueue) {
+	if m.doorbell == nil || q.rang > q.received {
 		return
 	}
-	if m.doorbell.WatchFired(l.sess.Profile, w.id, e.Cursor) {
-		q.rang = e.Cursor
+	for _, e := range q.events {
+		if e.pending {
+			return
+		}
+		if e.ring {
+			if m.doorbell.WatchFired(l.sess.Profile, e.WatchID, e.Cursor) {
+				q.rang = e.Cursor
+			}
+			return
+		}
 	}
 }
 

@@ -520,3 +520,114 @@ func TestTheDoorbellRingsOnceWhileUnread(t *testing.T) {
 		t.Fatalf("rings %v: once read, the next event rings", bell.rings)
 	}
 }
+
+// An event that waits for its snapshot or screenshot can't be read yet:
+// the doorbell rings once it can, not before.
+func TestTheDoorbellWaitsForTheSnapshotAndScreenshot(t *testing.T) {
+	for _, spec := range []WatchSpec{
+		{Kind: WatchTimer, Every: seconds(5), Webhook: true, Snapshot: true},
+		{Kind: WatchTimer, Every: seconds(5), Webhook: true, Screenshot: true},
+		{Kind: WatchTimer, Every: seconds(5), Webhook: true, Snapshot: true, Screenshot: true, Once: true},
+	} {
+		f := newWatchFixture(t)
+		bell := &fakeDoorbell{on: true}
+		f.m.SetWatchDoorbell(bell)
+		w := f.set("tok", spec)
+		f.src.set(func(s *fakeSources) {
+			s.during = func(what string, _ context.Context) {
+				if what != "snapshot" && what != "shot" {
+					return
+				}
+				if bell.count() != 0 {
+					t.Errorf("%+v: rang while the %s was taken", spec, what)
+				}
+				if out := f.poll("tok", 0); len(out.Events) != 0 {
+					t.Errorf("%+v: read before its %s", spec, what)
+				}
+			}
+		})
+		f.look(timerSource, seconds(5))
+		if bell.count() != 1 || bell.rings[0] != "google "+w.ID {
+			t.Fatalf("%+v: rings %v, want one once the event can be read", spec, bell.rings)
+		}
+		if out := f.poll("tok", 0); len(out.Events) != 1 {
+			t.Fatalf("%+v: %+v", spec, out)
+		}
+	}
+}
+
+// A download that finished while a person, a handoff, a hold or a pause
+// had the browser is a new baseline, not an event: nothing a person did
+// is told. One after the looks resume is.
+func TestDownloadWatchBeginsAfreshAfterAnInterruption(t *testing.T) {
+	at := time.Unix(1700000000, 0)
+	for _, name := range []string{"Take control", "a handoff", "a hold", "a pause"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchFixture(t)
+			f.src.downloads = []DownloadFile{{Name: "old.pdf", Size: 10, Modified: at}}
+			f.set("tok", WatchSpec{Kind: WatchDownload, Cooldown: cool(0)})
+			f.look(downloadSource, 0)
+			f.src.set(func(s *fakeSources) {
+				s.downloads = append(s.downloads, DownloadFile{Name: "theirs.pdf", Size: 5, Modified: at})
+			})
+			f.interruptions()[name]()
+			f.look(downloadSource, seconds(2))
+			f.look(downloadSource, seconds(2))
+			f.wantFired("a download from the interruption", 0)
+			f.src.set(func(s *fakeSources) {
+				s.downloads = append(s.downloads, DownloadFile{Name: "new.csv", Size: 1, Modified: at})
+			})
+			f.look(downloadSource, seconds(2))
+			f.wantFired("a download after it", 1)
+			if e := f.poll("tok", 0).Events[0]; !slices.Equal(e.Files, []string{"new.csv"}) {
+				t.Fatalf("%+v", e)
+			}
+		})
+	}
+}
+
+// While a hold or a pause lasts, the new triggers' looks are refused
+// before they read anything: no sound, chooser, download or element is
+// read, and nothing fires.
+func TestHoldsAndPausesBlockPhase2Looks(t *testing.T) {
+	for _, c := range []struct {
+		src  watchSource
+		read string
+		spec WatchSpec
+	}{
+		{soundSource, "sound", WatchSpec{Kind: WatchSound}},
+		{chooserSource, "choosers", WatchSpec{Kind: WatchChooser}},
+		{downloadSource, "downloads", WatchSpec{Kind: WatchDownload}},
+		{elementSource, "elements", WatchSpec{Kind: WatchElement, Target: "role=dialog"}},
+	} {
+		for _, block := range []string{"a hold", "a pause"} {
+			t.Run(c.read+"/"+block, func(t *testing.T) {
+				f := newWatchFixture(t)
+				f.src.peak, f.src.choosers, f.src.visible["role=dialog"] = -10, []string{"c1"}, true
+				f.set("tok", c.spec)
+				var end func()
+				var err error
+				if block == "a hold" {
+					end, err = f.m.HoldSession(f.s.ID)
+				} else {
+					end, err = f.m.PauseRecording(f.s.ID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := f.look(c.src, seconds(10)); !got.refused {
+					t.Errorf("a look during %s", block)
+				}
+				if n := f.src.count(c.read); n != 0 {
+					t.Errorf("%d reads during %s", n, block)
+				}
+				f.wantFired("during "+block, 0)
+				end()
+				f.look(c.src, seconds(10))
+				if n := f.src.count(c.read); n != 1 {
+					t.Errorf("%d reads after %s, want one", n, block)
+				}
+			})
+		}
+	}
+}
