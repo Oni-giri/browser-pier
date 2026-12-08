@@ -99,7 +99,9 @@ const secretWait = 40 * time.Second
 // keystroke on everything an agent reads has it hidden; if that fails,
 // nothing is typed. In Visual mode the browser's entrypoint types it
 // through X (POST /input/secret), in API mode Input.insertText does
-// (fillcheck.Insert). Its errors never hold the value.
+// (fillcheck.Insert). Its errors never hold the value; one from the
+// entrypoint may hold up to 512 bytes of its own fixed words
+// (typeThroughX), which callers drop all the same.
 func (m *Manager) TypeSecret(ctx context.Context, id, targetID, value string) error {
 	m.mu.Lock()
 	l := m.findLocked(id)
@@ -137,7 +139,9 @@ func (m *Manager) TypeSecret(ctx context.Context, id, targetID, value string) er
 }
 
 // typeThroughX asks the entrypoint to type value (POST /input/secret).
-// Its answer never quotes the value, but only its status is kept.
+// On a failure its error holds the status and up to 512 bytes of the
+// answer: secret.go's own fixed words, never the value. Callers drop it
+// all the same (internal/handoff says only that typing failed).
 func typeThroughX(ctx context.Context, sock, value string) error {
 	body, err := json.Marshal(map[string]string{"value": value})
 	if err != nil {
