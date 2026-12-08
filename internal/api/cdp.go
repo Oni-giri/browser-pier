@@ -133,8 +133,10 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 
 // WatchRevocations closes the CDP connections, and breaks off the page
 // calls and input actions under way, of tokens that have been revoked,
-// checking every interval until ctx ends. Revoking in the UI does so at
-// once; this also catches the token CLI, which runs in another process.
+// and cancels the open credential approvals of tokens that may no longer
+// request logins, checking every interval until ctx ends. The UI does so
+// at once; this also catches the token CLI, which runs in another
+// process.
 func (a *API) WatchRevocations(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -153,6 +155,25 @@ func (a *API) checkRevocations(ctx context.Context) {
 		if _, err := a.web.Tokens().Get(ctx, id); errors.Is(err, auth.ErrTokenNotFound) {
 			a.log.Info("closing connections of a revoked token", "token_id", id)
 			a.m.DisconnectToken(id)
+		}
+	}
+	if a.handoffs == nil {
+		return
+	}
+	// The credential approvals of tokens that may no longer request
+	// logins: revoked, or their vault fills turned off (the token CLI).
+	ids, err := a.handoffs.PendingCredentials(ctx)
+	if err != nil {
+		a.log.Warn("listing open credential approvals", "err", err)
+		return
+	}
+	for _, id := range ids {
+		t, err := a.web.Tokens().Get(ctx, id)
+		if errors.Is(err, auth.ErrTokenNotFound) || (err == nil && !t.VaultFills) {
+			a.log.Info("cancelling the credential approvals of a token that may no longer request logins", "token_id", id)
+			if err := a.handoffs.CancelCredentials(ctx, id); err != nil {
+				a.log.Warn("cancelling credential approvals", "token_id", id, "err", err)
+			}
 		}
 	}
 }

@@ -38,6 +38,7 @@ type API struct {
 	web      *auth.Web
 	files    *files.Store
 	handoffs *handoff.Service
+	vault    handoff.Vault   // which fields profiles' logins have, if set
 	settings *settings.Store // the admin's defaults for new profiles, if set
 	log      *slog.Logger
 	public   string // BROWSERPIER_PUBLIC_URL, if set
@@ -186,6 +187,9 @@ type profileJSON struct {
 	Status    string        `json:"status"` // the live session's state, or stopped
 	SessionID string        `json:"session_id,omitempty"`
 	InUseBy   []string      `json:"in_use_by,omitempty"`
+	// Login is the profile's login from the vault, for a token that may
+	// request logins only ([] when none is linked); absent for others.
+	Login *[]loginJSON `json:"login,omitempty"`
 }
 
 type locationJSON struct {
@@ -235,12 +239,19 @@ func (a *API) listProfiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := []profileJSON{}
+	// One bound for all the vault's answers.
+	vctx, cancel := context.WithTimeout(r.Context(), loginsWait)
+	defer cancel()
 	for _, p := range all {
 		if p.ImportState == profiles.ImportNew {
 			continue
 		}
 		if tok.Allows(p.Name) {
-			out = append(out, a.profileOut(p))
+			j := a.profileOut(p)
+			if tok.VaultFills {
+				j.Login = a.logins(vctx, p.Name)
+			}
+			out = append(out, j)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": out})
@@ -354,7 +365,11 @@ func (a *API) createProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.log.Info("profile created", "profile", created.Name, "token", tok.Name)
-	writeJSON(w, http.StatusCreated, a.profileOut(created))
+	out := a.profileOut(created)
+	if tok.VaultFills {
+		out.Login = &[]loginJSON{} // a new profile has none
+	}
+	writeJSON(w, http.StatusCreated, out)
 }
 
 type sessionJSON struct {

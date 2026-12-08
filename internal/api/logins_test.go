@@ -13,9 +13,11 @@ import (
 )
 
 // TestAgentsCantLinkALogin: no agent request sets or changes a profile's
-// vault login, and none reads it: creating a profile with one is refused,
-// the profile list doesn't show it, and no route of the agent API or
-// tool of MCP touches the links.
+// vault login, and none reads its item: creating a profile with one is
+// refused, the profile list doesn't show it to a token without vault
+// fills (one with them sees its label and fields, credential_test.go),
+// and no route of the agent API or tool of MCP touches the links but
+// that listing.
 func TestAgentsCantLinkALogin(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
@@ -54,7 +56,11 @@ func TestAgentsCantLinkALogin(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for _, call := range []string{"SetLogin(", "Unlink(", "Logins(", "HasLogin(", "internal/vault"} {
+			forbidden := []string{"SetLogin(", "Unlink(", "HasLogin(", "internal/vault"}
+			if filepath.Base(p) != "credential.go" || dir != "." {
+				forbidden = append(forbidden, "Logins(")
+			}
+			for _, call := range forbidden {
 				if strings.Contains(string(b), call) {
 					t.Errorf("%s uses %s", p, call)
 				}
