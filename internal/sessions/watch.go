@@ -35,6 +35,12 @@ const (
 	WatchTabs    WatchKind = "tabs"         // a tab opened or closed
 	WatchText    WatchKind = "text"         // Text is on the page, or is gone (Gone)
 	WatchSession WatchKind = "session"      // control, a handoff or the browser's end
+	// Phase 2.
+	WatchSound    WatchKind = "sound"             // the browser's sound starts
+	WatchSilent   WatchKind = "silent"            // no sound for For
+	WatchChooser  WatchKind = "chooser_opened"    // a page's file chooser is open
+	WatchDownload WatchKind = "download_finished" // a download finished
+	WatchElement  WatchKind = "element"           // Target is visible, or isn't (Gone)
 )
 
 // watchSource is what a watch reads: one read answers every watch of a
@@ -47,6 +53,10 @@ const (
 	screenSource
 	tabsSource
 	textSource
+	soundSource
+	chooserSource
+	downloadSource
+	elementSource
 )
 
 func (k WatchKind) source() watchSource {
@@ -59,9 +69,21 @@ func (k WatchKind) source() watchSource {
 		return tabsSource
 	case WatchText:
 		return textSource
+	case WatchSound, WatchSilent:
+		return soundSource
+	case WatchChooser:
+		return chooserSource
+	case WatchDownload:
+		return downloadSource
+	case WatchElement:
+		return elementSource
 	}
 	return noSource
 }
+
+// wholeTree reports whether a look at src reads a page's whole tree: it
+// is made less often the longer it takes (nextLook).
+func (src watchSource) wholeTree() bool { return src == textSource || src == elementSource }
 
 // label names a kind of watch for the activity log, in fixed words: never
 // its condition.
@@ -73,6 +95,10 @@ func (k WatchKind) label() string {
 		return "address"
 	case WatchTitle:
 		return "title"
+	case WatchChooser:
+		return "file chooser"
+	case WatchDownload:
+		return "download"
 	}
 	return string(k)
 }
@@ -85,13 +111,18 @@ const (
 	MaxTokenWatches = 4
 	// MaxWatchLife is how long a watch lasts unless renewed.
 	MaxWatchLife = 6 * time.Hour
-	// MaxWatchText caps a text watch's text, in characters.
-	MaxWatchText = 200
+	// MaxWatchText caps a text watch's text, in characters, and
+	// MaxWatchTarget an element watch's target.
+	MaxWatchText   = 200
+	MaxWatchTarget = 500
 	// MaxWatchCooldown caps cooldown, and MaxWatchEvery a timer's period
 	// and a still watch's For.
 	MaxWatchCooldown = time.Hour
 	MaxWatchEvery    = 6 * time.Hour
 	MaxWatchStill    = time.Hour
+	// SoundThresholdDB is the loudest peak, in dBFS, that is still
+	// silence for sound and silent watches.
+	SoundThresholdDB = -45.0
 	// DefaultWatchCooldown is how long after firing a watch that is
 	// neither a timer nor a session watch waits before it may fire again,
 	// unless asked.
@@ -112,7 +143,8 @@ const (
 // intervals are how often a kind of watch is looked at unless asked, and
 // the least it may ask.
 func (k WatchKind) intervals(mode profiles.Mode) (def, least time.Duration) {
-	if k == WatchText && mode == profiles.ModeVisual {
+	// Reads of a page's whole tree: in either mode for an element.
+	if k == WatchText && mode == profiles.ModeVisual || k == WatchElement {
 		return 10 * time.Second, 5 * time.Second
 	}
 	return 2 * time.Second, time.Second
@@ -136,10 +168,14 @@ type WatchSpec struct {
 	// taskbar), and what a screenshot shows (nil: the screen).
 	Region  *Region
 	Percent int           // changed: more than this much of it
-	For     time.Duration // still: unchanged for this long
+	For     time.Duration // still: unchanged, and silent: no sound, for this long
 	Text    string
-	// Gone, in API mode only (normalize): text fires when the text goes,
-	// not when it appears.
+	// Target is what an element watch looks for: role=…[name="…"] in
+	// either mode, and text=… or >> nth=N in API mode too (the page
+	// tools' targets). The sources check it (WatchSources.CheckElement).
+	Target string
+	// Gone: text fires when the text goes, in API mode only (normalize),
+	// and element when no visible element matches its target.
 	Gone bool
 	// Once ends the watch after its first event; Cooldown is how long
 	// after one the next may come.
@@ -149,6 +185,12 @@ type WatchSpec struct {
 	// scaled to Width if set.
 	Screenshot bool
 	Width      int
+	// Snapshot attaches the page's elements as text with refs, as
+	// snapshot or visual_snapshot reads them, as the watch fires.
+	Snapshot bool
+	// Webhook rings the admin's webhook (watch.fired) as it fires, if
+	// the admin turned that on (SetWatchDoorbell).
+	Webhook bool
 	// KeepAlive keeps the browser from idling while the token polls.
 	KeepAlive bool
 	// Life is how long the watch lasts; 0 is MaxWatchLife.
@@ -178,9 +220,10 @@ var (
 func (w WatchSpec) normalize(mode profiles.Mode, width, height int) (WatchSpec, error) {
 	source := w.Kind.source()
 	switch w.Kind {
-	case WatchTimer, WatchChanged, WatchStill, WatchURL, WatchTitle, WatchTabs, WatchText, WatchSession:
+	case WatchTimer, WatchChanged, WatchStill, WatchURL, WatchTitle, WatchTabs, WatchText, WatchSession,
+		WatchSound, WatchSilent, WatchChooser, WatchDownload, WatchElement:
 	default:
-		return w, badWatch("kind: want timer, changed, still, url_change, title_change, tabs, text or session")
+		return w, badWatch("kind: want timer, changed, still, url_change, title_change, tabs, text, session, sound, silent, chooser_opened, download_finished or element")
 	}
 	// What each kind takes; anything else is refused rather than ignored,
 	// so an agent never believes it watches for something it doesn't.
@@ -190,20 +233,26 @@ func (w WatchSpec) normalize(mode profiles.Mode, width, height int) (WatchSpec, 
 	if w.Percent != 0 && w.Kind != WatchChanged {
 		return w, badWatch("percent goes with a changed watch")
 	}
-	if (w.Kind == WatchStill) != (w.For != 0) {
-		return w, badWatch("for goes with a still watch, which needs it")
+	if (w.Kind == WatchStill || w.Kind == WatchSilent) != (w.For != 0) {
+		return w, badWatch("for goes with a still or silent watch, which needs it")
 	}
-	if (w.Kind == WatchText) != (w.Text != "") || (w.Gone && w.Kind != WatchText) {
-		return w, badWatch("text goes with a text watch, which needs it; so does gone")
+	if (w.Kind == WatchText) != (w.Text != "") {
+		return w, badWatch("text goes with a text watch, which needs it")
 	}
-	if w.Gone && mode != profiles.ModeAPI {
+	if (w.Kind == WatchElement) != (w.Target != "") {
+		return w, badWatch("target goes with an element watch, which needs it")
+	}
+	if w.Gone && w.Kind != WatchText && w.Kind != WatchElement {
+		return w, badWatch("gone goes with a text or element watch")
+	}
+	if w.Gone && w.Kind == WatchText && mode != profiles.ModeAPI {
 		return w, badWatch("gone: Visual mode can't tell when text has gone, because pages can hide text from the accessibility tree while it's still on the screen. Instead, use text without gone for text that should appear, or use still, changed or url_change")
 	}
 	if w.Interval != 0 && (source == noSource || source == timerSource) {
-		return w, badWatch("interval is for watches that look at the browser (screen, address, title, tabs and text)")
+		return w, badWatch("interval is for watches that look at the browser (all but timer and session)")
 	}
-	if source == noSource && (w.Screenshot || w.Region != nil || w.Width != 0) {
-		return w, badWatch("a session watch takes no screenshot: a person has the browser, or it is stopping, when it fires")
+	if source == noSource && (w.Screenshot || w.Snapshot || w.Region != nil || w.Width != 0) {
+		return w, badWatch("a session watch takes no screenshot or snapshot: a person has the browser, or it is stopping, when it fires")
 	}
 	if w.Cooldown != nil && (source == noSource || source == timerSource) {
 		return w, badWatch("cooldown is for watches on a condition, not a timer or session watch")
@@ -218,8 +267,8 @@ func (w WatchSpec) normalize(mode profiles.Mode, width, height int) (WatchSpec, 
 	switch {
 	case w.Kind == WatchTimer && (w.Every < minTimer || w.Every > MaxWatchEvery):
 		return w, badWatch("every: want 1 to %d seconds", int(MaxWatchEvery/time.Second))
-	case w.Kind == WatchTimer && w.Screenshot && w.Every < minShotTimer:
-		return w, badWatch("every: at least %d seconds with a screenshot", int(minShotTimer/time.Second))
+	case w.Kind == WatchTimer && (w.Screenshot || w.Snapshot) && w.Every < minShotTimer:
+		return w, badWatch("every: at least %d seconds with a screenshot or a snapshot", int(minShotTimer/time.Second))
 	case w.For < 0 || w.For > MaxWatchStill || w.For%time.Second != 0:
 		return w, badWatch("for: want 1 to %d seconds", int(MaxWatchStill/time.Second))
 	case w.Percent < 0 || w.Percent >= 100:
@@ -255,6 +304,11 @@ func (w WatchSpec) normalize(mode profiles.Mode, width, height int) (WatchSpec, 
 			return w, badWatch("text: want 1 to %d characters", MaxWatchText)
 		}
 	}
+	if w.Kind == WatchElement {
+		if !utf8.ValidString(w.Target) || strings.TrimSpace(w.Target) == "" || utf8.RuneCountInString(w.Target) > MaxWatchTarget {
+			return w, badWatch("target: want 1 to %d characters", MaxWatchTarget)
+		}
+	}
 	if r := w.Region; r != nil {
 		switch {
 		case r.X < 0 || r.Y < 0 || r.X > maxCoord || r.Y > maxCoord || r.W > maxCoord || r.H > maxCoord:
@@ -285,6 +339,9 @@ type WatchInfo struct {
 	// whether the document it last looked at has had the text: until
 	// then it can't fire.
 	TextSeen bool
+	// WebhookActive, for a watch set with Webhook, says whether the
+	// admin turned watch.fired on: whether a webhook is set isn't said.
+	WebhookActive bool
 }
 
 // watch is one watch, guarded by Manager.mu.
@@ -306,7 +363,11 @@ type watch struct {
 	// toldWaiting: its one waiting event was queued (seeGone). Nothing
 	// resets it.
 	toldWaiting bool
-	judgment    // what it knows between looks (watchrun.go)
+	// snapNext is when its next snapshot may be read: they are whole
+	// reads of the page, at most one each minSnapGap, and less often the
+	// longer one takes (takeSnap).
+	snapNext time.Time
+	judgment // what it knows between looks (watchrun.go)
 }
 
 func (w *watch) info(now time.Time, q *watchQueue) WatchInfo {
@@ -340,10 +401,16 @@ func (m *Manager) SetWatch(ctx context.Context, sessionID, tokenID, agent string
 		return WatchInfo{}, ErrNotRunning
 	}
 	mode, width, height := l.sess.Mode, l.sess.Width, l.sess.Height
+	sources := m.watchSources
 	m.mu.Unlock()
 	var err error
 	if spec, err = spec.normalize(mode, width, height); err != nil {
 		return WatchInfo{}, err
+	}
+	if spec.Kind == WatchElement && sources != nil {
+		if err := sources.CheckElement(mode, spec.Target); err != nil {
+			return WatchInfo{}, &WatchError{err.Error()}
+		}
 	}
 
 	m.mu.Lock()
@@ -397,7 +464,14 @@ func (m *Manager) SetWatch(ctx context.Context, sessionID, tokenID, agent string
 	w.created, w.expires, w.next = now, now.Add(spec.Life), now.Add(spec.Every)
 	w.expiry = time.AfterFunc(spec.Life, func() { m.expireWatches(l) })
 	m.runWatchesLocked(l, w.spec.Kind.source())
-	return w.info(now, q), nil
+	return m.withDoorbell(w.info(now, q)), nil
+}
+
+// withDoorbell says, of a watch set with Webhook, whether the admin's
+// switch for it is on.
+func (m *Manager) withDoorbell(i WatchInfo) WatchInfo {
+	i.WebhookActive = i.Webhook && m.doorbell != nil && m.doorbell.WatchFiredOn()
+	return i
 }
 
 // WatchLabel names a watch's kind in fixed words, for the activity log.
@@ -417,7 +491,7 @@ func (m *Manager) Watches(sessionID, tokenID string) []WatchInfo {
 	var out []WatchInfo
 	for _, w := range l.watches {
 		if w.tokenID == tokenID && w.admitted {
-			out = append(out, w.info(now, l.queues[tokenID]))
+			out = append(out, m.withDoorbell(w.info(now, l.queues[tokenID])))
 		}
 	}
 	return out
@@ -476,7 +550,7 @@ func (m *Manager) RenewWatch(ctx context.Context, sessionID, tokenID, id string,
 	now := m.now()
 	w.expires = now.Add(life)
 	w.expiry.Reset(life)
-	return w.info(now, l.queues[tokenID]), nil
+	return m.withDoorbell(w.info(now, l.queues[tokenID])), nil
 }
 
 // dropWatchLocked takes a watch out of its session, if it is still

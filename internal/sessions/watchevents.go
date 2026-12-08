@@ -42,6 +42,8 @@ const (
 	noShotCancelled = "the screenshot was cut short: an agent's call, a person, a pause or a stop came first"
 	noShotFailed    = "the screenshot couldn't be taken"
 	noShotTooLarge  = "the screenshot is too large to keep"
+	noSnapCancelled = "the snapshot was cut short: an agent's call, a person, a pause or a stop came first"
+	noSnapFailed    = "the snapshot couldn't be read"
 )
 
 // SessionEvent is what a session watch (WatchSession) is told, in a
@@ -108,6 +110,16 @@ type WatchEvent struct {
 	// ScreenshotRegion is what it shows, nil for the whole screen.
 	ScreenshotMissing string
 	ScreenshotRegion  *Region
+	// Files names the downloads a download watch fired for, at most
+	// maxEventFiles: page text, cleaned and scrubbed, fenced where shown.
+	Files []string
+	// Snapshot is the page's elements as text with refs, fenced, for a
+	// watch set with Snapshot; SnapshotMissing says why there is none,
+	// and SnapshotSkippedBusy that it was skipped, as the read slots
+	// were for agents' calls or the watch had just read one.
+	Snapshot            string
+	SnapshotMissing     string
+	SnapshotSkippedBusy bool
 	// Unread is how many events the session's end dropped unread (its
 	// final event).
 	Unread int
@@ -120,20 +132,36 @@ type event struct {
 	// cond is the agent's condition as queued, scrubbed whole and not yet
 	// cut; before says what comes before it, and after what comes after.
 	before, cond, after string
-	// pending: its screenshot is being taken. It and every event after it
-	// wait to be read until it is done, so a token reads in order.
+	// pending: its screenshot or snapshot is being taken, waits of them.
+	// It and every event after it wait to be read until both are done,
+	// so a token reads in order.
 	pending bool
+	waits   int
 	shot    []byte
+	// files are the downloads' names, and snap the snapshot, each
+	// scrubbed as it is queued and again as it is read.
+	files []string
+	snap  string
 }
 
 func (e *event) size() int {
-	return eventOverhead + len(e.before) + len(e.cond) + len(e.after) + len(e.shot)
+	n := eventOverhead + len(e.before) + len(e.cond) + len(e.after) + len(e.shot) + len(e.snap)
+	for _, f := range e.files {
+		n += len(f)
+	}
+	return n
 }
 
 // read is e as its token reads it, scrubbed and cut.
 func (e *event) read(sc *scrub.Scrubber) WatchEvent {
 	out := e.WatchEvent
 	out.HasScreenshot, out.ScreenshotBytes = e.shot != nil, len(e.shot)
+	for _, f := range e.files {
+		out.Files = append(out.Files, sc.String(f))
+	}
+	if e.snap != "" {
+		out.Snapshot = sc.String(e.snap)
+	}
 	if e.cond != "" {
 		out.What = e.before + strconv.Quote(cutRunes(strings.Join(strings.Fields(sc.String(e.cond)), " "), quotedRunes)) + e.after
 	}
@@ -161,6 +189,9 @@ type watchQueue struct {
 	// token has been looked up again (awake) end a hibernation.
 	polledAt, setAt time.Time
 	polls, awake    int
+	// rang is the cursor of the last event that rang the doorbell: until
+	// the token reads past it, no other does.
+	rang uint64
 	// changed is closed, and replaced, when there is something to read
 	// or the queue is gone.
 	changed chan struct{}
@@ -311,6 +342,36 @@ func (m *Manager) evictLocked(l *live, e *event) {
 	e.shot, e.ScreenshotEvicted = nil, true
 }
 
+// waitDone ends one of e's waits, for its screenshot or its
+// snapshot.
+func (e *event) waitDone() {
+	e.waits--
+	e.pending = e.waits > 0
+}
+
+// finishSnapLocked ends e's wait for its snapshot: text, scrubbed now as
+// well as when it is read, or why there is none. It does nothing to an
+// event no longer queued: read, dropped, revoked or ended, so nothing
+// read outlives the session's secrets (endWatchesLocked).
+func (m *Manager) finishSnapLocked(l *live, sessionID, tokenID string, e *event, text, missing string, busy bool) {
+	q := l.queues[tokenID]
+	if q == nil || !e.pending || !slices.Contains(q.events, e) {
+		return
+	}
+	e.waitDone()
+	switch {
+	case text != "":
+		e.snap = m.secrets.For(sessionID).String(text)
+		m.addBytesLocked(l, len(e.snap))
+		m.boundBytesLocked(l)
+	case busy:
+		e.SnapshotSkippedBusy = true
+	default:
+		e.SnapshotMissing = missing
+	}
+	q.wake()
+}
+
 // finishShotLocked ends e's wait for its screenshot: shot, or why there
 // is none (missing). It does nothing to an event no longer queued: read,
 // dropped, revoked or ended.
@@ -319,7 +380,7 @@ func (m *Manager) finishShotLocked(l *live, tokenID string, e *event, shot []byt
 	if q == nil || !e.pending || !slices.Contains(q.events, e) {
 		return
 	}
-	e.pending = false
+	e.waitDone()
 	if len(shot) > maxSessionBytes/2 {
 		shot, missing = nil, noShotTooLarge
 	}
@@ -391,15 +452,37 @@ func (m *Manager) fireLocked(l *live, w *watch, now time.Time, e *event) {
 	}
 	w.fired++
 	w.firedAt = now
-	e.pending = w.spec.Screenshot
-	if e.pending {
+	if w.spec.Screenshot {
+		e.waits++
 		e.ScreenshotRegion = w.spec.Region // never changed once set
 	}
+	if w.spec.Snapshot {
+		e.waits++
+	}
+	e.pending = e.waits > 0
+	sc := m.secrets.For(l.sess.ID)
+	for i, f := range e.files {
+		e.files[i] = sc.String(f)
+	}
 	m.queueForLocked(l, w, now, e)
+	m.ringLocked(l, w, e)
 	l.noteFiredLocked(now)
 	if w.spec.Once {
 		m.dropWatchLocked(l, w)
 		l.noteLocked(now, KindTrigger, watchEndedOnce)
+	}
+}
+
+// ringLocked rings the admin's webhook for an event w queued, if w was
+// set with webhook: once for the token's unread events, so not again
+// until it has read past the one that rang.
+func (m *Manager) ringLocked(l *live, w *watch, e *event) {
+	q := l.queues[w.tokenID]
+	if !w.spec.Webhook || m.doorbell == nil || q == nil || e.Cursor == 0 || q.rang > q.received {
+		return
+	}
+	if m.doorbell.WatchFired(l.sess.Profile, w.id, e.Cursor) {
+		q.rang = e.Cursor
 	}
 }
 
