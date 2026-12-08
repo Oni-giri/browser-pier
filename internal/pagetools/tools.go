@@ -339,7 +339,7 @@ func leaseError(err error) error {
 	switch {
 	case errors.Is(err, sessions.ErrHumanDriving):
 		return &Error{Status: http.StatusConflict, Msg: "a person is driving this browser from the live view; wait until they hand it back"}
-	case errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrSessionHeld), errors.Is(err, sessions.ErrTookControl):
+	case errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrSessionHeld), errors.Is(err, sessions.ErrFillHeld), errors.Is(err, sessions.ErrTookControl):
 		return &Error{Status: http.StatusConflict, Msg: err.Error()}
 	case errors.Is(err, sessions.ErrNotRunning), errors.Is(err, sessions.ErrStopping):
 		return &Error{Status: http.StatusConflict, Msg: "the session isn't running"}

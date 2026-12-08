@@ -272,8 +272,16 @@ type live struct {
 	// firedRun is how many firings the last entry of the log counts, if
 	// it is one ("Watch fired (×12)").
 	firedRun int
-	// holds counts HoldSession holds: page calls wait while there is one.
-	holds int
+	// holds counts HoldSession and FillHold holds: page calls wait while
+	// there is one. fillHolds counts the FillHold ones, which also keep
+	// agents' input and CDP connections, and a person's Take control,
+	// off (fill.go).
+	holds     int
+	fillHolds int
+	// fillsLocked: a credential fill saw the page move to another site
+	// while it typed; no fill until a person has had the browser through
+	// a handoff (LockFills).
+	fillsLocked bool
 	// generation changes each time a person takes the browser.
 	generation uint64
 	// human is set while a person has control from the live view, and
@@ -1555,6 +1563,9 @@ func (m *Manager) Attach(ctx context.Context, id, tokenID, agent string) (contex
 	if l.human {
 		return nil, nil, ErrHumanDriving
 	}
+	if l.fillHolds > 0 {
+		return nil, nil, ErrFillHeld
+	}
 	cctx, cancel := context.WithCancel(ctx)
 	c := &conn{tokenID: tokenID, agent: agent, cancel: cancel}
 	if l.conns == nil {
@@ -1573,6 +1584,7 @@ func (m *Manager) Attach(ctx context.Context, id, tokenID, agent string) (contex
 			if m.live[l.sess.Profile] == l {
 				m.agentActedLocked(l)
 			}
+			m.inputsDone.Broadcast() // FillHold waits for connections to go
 			m.mu.Unlock()
 		})
 	}, nil
@@ -1949,6 +1961,9 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 	}
 	l.lastActivity = m.now() // idle time starts at hand-back
 	if l.human && l.humanHelpEpoch == epoch {
+		// A person had the browser for this handoff: they have seen
+		// where it is, so fills may go on (LockFills).
+		l.fillsLocked = false
 		done = m.beginReleaseLocked(l, id)
 	}
 	return done, nil

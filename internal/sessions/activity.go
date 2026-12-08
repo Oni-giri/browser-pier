@@ -94,6 +94,9 @@ type Activity struct {
 	// only, cleaned, scrubbed and cut to 80 characters. What never holds
 	// it.
 	Title string
+	// Origin is the site a credential fill was for (NoteFill), in ASCII,
+	// shown apart from What, never as a link. What never holds it.
+	Origin string
 	// Attention marks an entry waiting for a person, such as a handoff.
 	Attention bool
 	// FromPage: What holds words a page chose, a downloaded file's name;
@@ -111,7 +114,7 @@ type Activity struct {
 // entrySize is what an entry counts for against maxActivityBytes and the
 // kept runs' cap.
 func entrySize(a Activity) int {
-	return entryOverhead + len(a.Agent) + len(a.What) + len(a.Title) + len(a.TokenID) + len(a.Tool) + len(a.CallID)
+	return entryOverhead + len(a.Agent) + len(a.What) + len(a.Title) + len(a.Origin) + len(a.TokenID) + len(a.Tool) + len(a.CallID)
 }
 
 // Note adds to a live session's activity log; it does nothing once the
@@ -280,6 +283,7 @@ func cutRunes(s string, n int) string {
 func shown(sc *scrub.Scrubber, a Activity) Activity {
 	a.What = cutRunes(sc.String(a.What), maxEntryRunes)
 	a.Title = cutRunes(sc.String(a.Title), shownTitleRunes)
+	a.Origin = sc.String(a.Origin)
 	return a
 }
 

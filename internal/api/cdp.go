@@ -112,6 +112,10 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "a person is driving this browser from the live view; wait until they hand it back")
 		return
 	}
+	if errors.Is(err, sessions.ErrFillHeld) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "the session isn't running (it may have stopped, or a person has it)")
 		return

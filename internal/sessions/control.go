@@ -97,6 +97,8 @@ func inputRefusal(l *live, gen *uint64) error {
 		return ErrNotRunning
 	case l.human || l.sess.State == NeedsHelp:
 		return ErrHumanDriving
+	case l.fillHolds > 0:
+		return ErrFillHeld
 	case gen != nil && *gen != l.generation:
 		return ErrPersonHadIt
 	}
@@ -295,6 +297,9 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	}
 	if l.human {
 		return 0, ErrHumanDriving // one person at a time
+	}
+	if l.fillHolds > 0 {
+		return 0, ErrFillHeld // a credential fill is checking or typing
 	}
 	now := m.now()
 	breakOff, breakReads := false, false
