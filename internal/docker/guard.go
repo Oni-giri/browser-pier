@@ -99,10 +99,13 @@ func (c *Client) guardCreate(kind createKind, opts client.ContainerCreateOptions
 // The envelope's constants, restated here rather than taken from the
 // builders.
 const (
-	guardStopTimeout = 30      // seconds, browsers only
-	guardShmSize     = 1 << 30 // /dev/shm of a browser, 1 GiB
-	guardCheckCmd    = "sandbox-check"
-	guardNoNewPrivs  = "no-new-privileges:true"
+	guardStopTimeout = 30 // seconds, browsers only
+	// guardVaultPolicyTarget is where a browser's password manager policy
+	// goes, read-only, beside the image's own.
+	guardVaultPolicyTarget = "/etc/chromium/policies/managed/browserpier-vault.json"
+	guardShmSize           = 1 << 30 // /dev/shm of a browser, 1 GiB
+	guardCheckCmd          = "sandbox-check"
+	guardNoNewPrivs        = "no-new-privileges:true"
 	// The proxy test's (PROJ-154): its command, its one environment
 	// variable, and its hard limits, memory with no swap on top.
 	guardProxyCheckCmd   = "proxy-check"
@@ -200,7 +203,7 @@ var guardNamed = map[reflect.Type][]string{
 	reflect.TypeFor[container.HostConfig](): {"CapDrop", "CapAdd", "SecurityOpt", "Mounts", "NetworkMode", "UsernsMode",
 		"ShmSize", "Init"},
 	reflect.TypeFor[container.Resources](): {"Memory", "MemorySwap", "PidsLimit"},
-	reflect.TypeFor[mount.Mount]():         {"Type", "Source", "Target"},
+	reflect.TypeFor[mount.Mount]():         {"Type", "Source", "Target", "ReadOnly"},
 }
 
 // embeddedSeccomp is the security option that applies the embedded seccomp
@@ -323,11 +326,17 @@ func (g guard) browser(c *Client, o client.ContainerCreateOptions, apparmor stri
 		return g.refuse("HostConfig.ShmSize", "isn't 1 GiB")
 	}
 	dir := filepath.Join(c.hostDataDir, "profiles", profile)
-	return g.mounts(host.Mounts, map[string]string{
-		"/profile":         filepath.Join(dir, "chrome"),
-		"/run/browserpier": filepath.Join(dir, "run"),
-		"/files":           filepath.Join(dir, "files"),
-	}, profileMounts)
+	want := map[string]mountWant{
+		"/profile":         {source: filepath.Join(dir, "chrome")},
+		"/run/browserpier": {source: filepath.Join(dir, "run")},
+		"/files":           {source: filepath.Join(dir, "files")},
+	}
+	// A profile with a vault login also gets the password manager policy:
+	// the one file, read-only, from BrowserPier's own folder.
+	if slices.ContainsFunc(host.Mounts, func(m mount.Mount) bool { return m.Target == guardVaultPolicyTarget }) {
+		want[guardVaultPolicyTarget] = mountWant{source: filepath.Join(c.hostDataDir, "policies", "browserpier-vault.json"), readOnly: true}
+	}
+	return g.mounts(host.Mounts, want, profileMounts)
 }
 
 func (g guard) sandboxCheck(c *Client, o client.ContainerCreateOptions) error {
@@ -404,8 +413,8 @@ func (g guard) proxyTest(c *Client, o client.ContainerCreateOptions) error {
 	if err := g.hostDataDir(c); err != nil {
 		return err
 	}
-	return g.mounts(host.Mounts, map[string]string{
-		"/run/browserpier": filepath.Join(c.hostDataDir, "proxytest"),
+	return g.mounts(host.Mounts, map[string]mountWant{
+		"/run/browserpier": {source: filepath.Join(c.hostDataDir, "proxytest")},
 	}, proxyTestMounts)
 }
 
@@ -612,13 +621,21 @@ func (g guard) securityOpt(c *Client, opts []string) (string, error) {
 type mountWords struct{ count, target, source string }
 
 var (
-	profileMounts   = mountWords{"aren't exactly the profile's three folders", "isn't one of the profile's folders", "isn't the profile's folder"}
+	profileMounts   = mountWords{"aren't exactly the profile's three folders (and, with a vault login, its policy)", "isn't one of the profile's folders", "isn't the profile's folder"}
 	proxyTestMounts = mountWords{"aren't exactly the proxy test's own folder", "isn't where the proxy test's folder goes", "isn't the proxy test's folder"}
 )
 
+// mountWant is a mount the guard expects at a target: where it comes
+// from, and whether it is read-only.
+type mountWant struct {
+	source   string
+	readOnly bool
+}
+
 // mounts checks bind mounts: exactly want's targets, each from its
-// source, every other field of the mount unset.
-func (g guard) mounts(got []mount.Mount, want map[string]string, words mountWords) error {
+// source, read-only exactly when want says so, every other field of the
+// mount unset.
+func (g guard) mounts(got []mount.Mount, want map[string]mountWant, words mountWords) error {
 	const field = "HostConfig.Mounts"
 	if len(got) != len(want) {
 		return g.refuse(field, words.count)
@@ -632,13 +649,19 @@ func (g guard) mounts(got []mount.Mount, want map[string]string, words mountWord
 		if m.Type != mount.TypeBind {
 			return g.refuse(name+".Type", "isn't bind")
 		}
-		src, ok := want[m.Target]
+		w, ok := want[m.Target]
 		if !ok || seen[m.Target] {
 			return g.refuse(name+".Target", words.target)
 		}
 		seen[m.Target] = true
-		if filepath.Clean(m.Source) != filepath.Clean(src) {
+		if filepath.Clean(m.Source) != filepath.Clean(w.source) {
 			return g.refuse(name+".Source", words.source)
+		}
+		switch {
+		case m.ReadOnly && !w.readOnly:
+			return g.refuse(name+".ReadOnly", "is set")
+		case !m.ReadOnly && w.readOnly:
+			return g.refuse(name+".ReadOnly", "isn't set: the policy must be read-only")
 		}
 	}
 	return nil

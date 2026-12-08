@@ -19,6 +19,7 @@ The reference for the web UI (PROJ-11), the handoff page (PROJ-10) and the landi
 | Landing page (marketing site) | `screens/landing.html` | separate site | `screenshots/landing.png` |
 | Export cookies (modal over Profiles: reading, domains, localStorage left out, nothing to export) | `screens/profiles.html?props={"cookieExport":"review"}` (also `reading`, `leftout`, `empty`) | `POST /profiles/{name}/export-cookies` (modal, htmx) | `screenshots/profiles-export-cookies.png` |
 | Recordings: indicator, list, player, handoff line, settings (PROJ-23) | `screens/recordings.html` | `/profiles/{name}/recordings/{session}` and cells on other screens | none yet |
+| Vault: Settings → Vault, a profile's Login cell, the login picker, the profile page's Login row | `screens/vault.html` | `/settings#vault`, `/profiles/{name}/edit#login`, `/profiles/{name}/login` | none yet |
 
 Every screen also has a dark version with the same file name in `screens-dark/` and `screenshots-dark/` (plus `screenshots-dark/profiles-table.png`). See **Dark mode** below.
 
@@ -94,6 +95,10 @@ The whole UI rests on one split: **blue is the agents' side, orange is you.**
 ## Recordings
 
 Session recordings (PROJ-23) are the agents' side, so they are **blue**: the "Recording" pill beside the status, and the recorded stretches on the player's timeline. A profile that records but isn't recording right now shows a neutral "Recording paused" pill (well background, hollow dot). Never orange: a recording isn't a person being needed; nor red: it isn't a failure. Stretches with nothing recorded are hatched in `line-strong` on the timeline, and the player names the reason in words ("A person had control here. Nothing was recorded."). The video frame is a real page, so it isn't themed, like the live view.
+
+## Vault logins
+
+Settings → Vault and a profile's login are the admin's side of the vault, so they follow the setting rules: a green pill when set or linked, the plain grey one when not, and **red** only for what failed: a test that failed, the last vault error, a link whose item left the vault ("Broken"). Cautions ("Linking a login hides passwords saved in this profile's Chromium", "Restart it to use the login", a test's warnings) are neutral notices. Never orange: nothing here waits for a person. Secrets are write-only fields (a "Saved · type to replace" placeholder, never the value), a setting from the environment is a disabled field naming its variable, and the picker shows an item's name, addresses (mono: you copy them) and which fields are set as plain pills, never a value. See `screens/vault.html`.
 
 ## Profile icons
 

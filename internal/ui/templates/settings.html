@@ -142,6 +142,41 @@
       {{end}}
     </section>
     {{end}}
+    {{with .Vault}}
+    <section class="cell span-12" id="vault" aria-labelledby="vault-title">
+      <div class="cell-head" style="align-items:flex-start">
+        <div><h2 class="cell-title big" id="vault-title" style="margin:0">Vault</h2>
+        <p class="small" style="margin:2px 0 0;color:var(--ink-2)">Vaultwarden or Bitwarden logins you link to profiles, for BrowserPier to fill without agents seeing them. Use an account of its own, with the logins shared to it in an organization collection. Agents can’t see or change this.</p></div>
+        {{if .Complete}}<span class="pill running">Set</span>{{else}}<span class="pill">Not set</span>{{end}}
+      </div>
+      {{if and $.Data.Error (eq $.Data.ErrorFor "vault")}}<p class="errors" role="alert" style="margin-top:14px">{{$.Data.Error}}</p>{{end}}
+      {{with .TestErr}}<p class="errors" role="alert" style="margin-top:14px">The test failed: {{.}}</p>{{end}}
+      {{with .Test}}
+      <div class="notice" role="status" style="margin:14px 0 0"><b>Connected.</b> {{.Items}} {{plural .Items "login" "logins"}} BrowserPier can use, in {{.Collections}} {{plural .Collections "collection" "collections"}}.</div>
+      {{range .Warnings}}<p class="notice" style="margin:8px 0 0">{{.}}</p>{{end}}
+      {{end}}
+      {{with .LastError}}{{if .Message}}<p class="errors" style="margin:14px 0 0">Last vault error, {{ago .At}}: {{.Message}}</p>{{end}}{{end}}
+      <form method="post" action="/settings/vault" style="margin-top:14px" data-busy="Saving…" autocomplete="off">
+        <div class="two">
+          <label class="field" style="margin:0"><span class="label">Vault URL</span>{{if .Locked.URL}}<input class="input mono" value="{{.URL}}" disabled><span class="hint">Set by <code>BROWSERPIER_VAULT_URL</code>.</span>{{else}}<input class="input mono" name="url" value="{{.URL}}" placeholder="https://vault.example.com" spellcheck="false" maxlength="2048"><span class="hint">https://, or http:// on this machine, your network or Tailscale.</span>{{end}}</label>
+          <label class="field" style="margin:0"><span class="label">Account email</span>{{if .Locked.Email}}<input class="input" value="{{.Email}}" disabled><span class="hint">Set by <code>BROWSERPIER_VAULT_EMAIL</code>.</span>{{else}}<input class="input" name="email" type="email" value="{{.Email}}" placeholder="browserpier@example.com" spellcheck="false" maxlength="254"><span class="hint">BrowserPier’s own account’s.</span>{{end}}</label>
+        </div>
+        <div class="two" style="margin-top:16px">
+          <label class="field" style="margin:0"><span class="label">API key client_id</span>{{if .Locked.ClientID}}<input class="input mono" value="{{.ClientID}}" disabled><span class="hint">Set by <code>BROWSERPIER_VAULT_CLIENT_ID</code>.</span>{{else}}<input class="input mono" name="client_id" value="{{.ClientID}}" placeholder="user.xxxxxxxx-xxxx-…" spellcheck="false" maxlength="64"><span class="hint">Account settings → Security → Keys → View API key.</span>{{end}}</label>
+          <label class="field" style="margin:0"><span class="label">API key client_secret</span>{{if .Locked.ClientSecret}}<input class="input" value="Set by the environment" disabled><span class="hint">Set by <code>BROWSERPIER_VAULT_CLIENT_SECRET</code>.</span>{{else}}<input class="input mono" name="client_secret" type="password" value="" placeholder="{{if .SecretSet}}Saved · type to replace{{else}}Not set{{end}}" autocomplete="new-password" spellcheck="false" maxlength="256"><span class="hint">{{if .SecretSet}}Saved. Leave empty to keep it.{{else}}Never shown again once saved.{{end}}</span>{{end}}</label>
+        </div>
+        <label class="field" style="margin:16px 0 0;max-width:calc(50% - 7px)"><span class="label">Master password</span>{{if .Locked.MasterPassword}}<input class="input" value="Set by the environment" disabled><span class="hint">Set by <code>BROWSERPIER_VAULT_MASTER_PASSWORD</code>.</span>{{else}}<input class="input" name="master_password" type="password" value="" placeholder="{{if .PasswordSet}}Saved · type to replace{{else}}Not set{{end}}" autocomplete="new-password" maxlength="1024"><span class="hint">{{if .PasswordSet}}Saved. Leave empty to keep it.{{else}}Unlocks the account’s keys in memory. Stored on this server like a proxy’s password.{{end}}</span>{{end}}</label>
+        <div class="actions" style="margin-top:16px">
+          <button class="btn primary" type="submit">Save</button>
+          <button class="btn" type="submit" form="vault-test"{{if not .Complete}} disabled{{end}}>Test connection</button>
+          {{if .Saved}}<button class="btn danger-text" type="submit" form="vault-remove">Remove</button>{{end}}
+        </div>
+      </form>
+      <form id="vault-test" method="post" action="/settings/vault/test" data-busy="Testing…"></form>
+      <form id="vault-remove" method="post" action="/settings/vault/remove" data-busy="Removing…"></form>
+      <p class="caption" style="margin:14px 0 0">Give the account <b>Can view, except passwords</b> (or Can view) on the collection, never Can edit. TOTP codes go by this server’s clock: keep it right. Details in the deploy guide.</p>
+    </section>
+    {{end}}
 
     <section class="cell span-12 appearance" aria-labelledby="look-title">
       <div><h2 class="cell-title big" id="look-title" style="margin:0">Appearance</h2>

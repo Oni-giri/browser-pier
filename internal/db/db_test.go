@@ -314,3 +314,67 @@ func TestPaceIsHumanForExistingProfiles(t *testing.T) {
 		t.Fatalf("human-paced profiles after migrating: %d, %v; want 2", n, err)
 	}
 }
+
+// TestProfileLogins: a profile's linked logins are one per item and one
+// per label whatever its case, and go with the profile; sessions from
+// before were started without the password manager policy.
+func TestProfileLogins(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := migrationsBefore(t, "CREATE TABLE profile_logins")
+	for i, q := range migrations[:before] {
+		if _, err := d.ExecContext(ctx, q); err != nil {
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := d.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d;
+		INSERT INTO profiles (name, default_mode, auto_stop_minutes, screen_width, screen_height, proxy, handoff_policy, created_at, updated_at) VALUES
+			('google', 'visual', 15, 1440, 900, '', 'pin', 0, 0), ('github', 'api', 15, 1440, 900, '', 'link', 0, 0);
+		INSERT INTO sessions (id, profile, state, mode, created_at, updated_at) VALUES ('s1', 'google', 'running', 'visual', 0, 0)`, before)); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.Close()
+
+	d, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	var off int
+	if err := d.QueryRowContext(ctx, `SELECT password_manager_disabled FROM sessions WHERE id = 's1'`).Scan(&off); err != nil || off != 0 {
+		t.Fatalf("an existing session: %d, %v", off, err)
+	}
+	link := func(profile, item, label string) error {
+		_, err := d.ExecContext(ctx, `INSERT INTO profile_logins (profile_name, item_id, label) VALUES (?, ?, ?)`, profile, item, label)
+		return err
+	}
+	if err := link("google", "item-1", "login 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := link("google", "item-1", "login 2"); err == nil {
+		t.Fatal("the same item twice on one profile")
+	}
+	if err := link("google", "item-2", "LOGIN 1"); err == nil {
+		t.Fatal("the same label, in another case, twice on one profile")
+	}
+	if err := link("github", "item-1", "login 1"); err != nil {
+		t.Fatalf("another profile can link the same item and label: %v", err)
+	}
+	if err := link("nobody", "item-3", "login 1"); err == nil {
+		t.Fatal("a login linked to no profile")
+	}
+	if _, err := d.ExecContext(ctx, `DELETE FROM profiles WHERE name = 'google'`); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM profile_logins WHERE profile_name = 'google'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("a deleted profile's logins: %d, %v", n, err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM profile_logins`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the other profile's login: %d, %v", n, err)
+	}
+}

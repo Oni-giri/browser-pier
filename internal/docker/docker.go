@@ -120,7 +120,27 @@ type BrowserSpec struct {
 	MountCheck string
 	// Env adds BROWSERPIER_* settings for the entrypoint (location and so on).
 	Env []string
+	// VaultPolicy is the host path of the policy turning off Chromium's
+	// password manager (VaultPolicyPath under the data dir), mounted
+	// read-only at VaultPolicyTarget, for a profile with a vault login;
+	// "" for none.
+	VaultPolicy string
 }
+
+// The managed policy a browser gets when its profile has a login in the
+// vault: Chromium's password manager off, so it neither offers the
+// passwords saved in the profile nor saves the ones BrowserPier fills.
+const (
+	// VaultPolicyPath is the policy's file, under the data dir: in a
+	// folder of BrowserPier's own, never mounted whole into a browser.
+	VaultPolicyPath = "policies/browserpier-vault.json"
+	// VaultPolicyTarget is where it is mounted, read-only, beside the
+	// image's own policies.
+	VaultPolicyTarget = "/etc/chromium/policies/managed/browserpier-vault.json"
+)
+
+// VaultPolicyJSON is the policy file's content.
+var VaultPolicyJSON = []byte(`{"PasswordManagerEnabled": false}` + "\n")
 
 // Container is a browser container as Docker lists it.
 type Container struct {
@@ -376,6 +396,9 @@ func browserConfig(image, seccompOpt, apparmorOpt string, spec BrowserSpec) (*co
 		CapAdd:      []string{"SYS_CHROOT"},
 		ShmSize:     shmSize,
 		Init:        &initProc,
+	}
+	if spec.VaultPolicy != "" {
+		host.Mounts = append(host.Mounts, mount.Mount{Type: mount.TypeBind, Source: spec.VaultPolicy, Target: VaultPolicyTarget, ReadOnly: true})
 	}
 	if apparmorOpt != "" {
 		host.SecurityOpt = append(host.SecurityOpt, apparmorOpt)

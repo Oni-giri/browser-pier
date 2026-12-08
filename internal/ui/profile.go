@@ -47,6 +47,8 @@ type profilePageData struct {
 	liveRec *recording.Index
 	// Losing: the session may be recorded, but nothing is kept for now.
 	Losing bool
+	// Login is the profile's vault login, nil when no vault can be set up.
+	Login *loginStatus
 }
 
 // LogLink is the player at the moment of an agent log entry, while the
@@ -132,7 +134,8 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 			mem[b.Profile] = b.Bytes
 		}
 	}
-	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name), Captures: u.captures(name)}
+	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name), Captures: u.captures(name),
+		Login: u.loginStatus(ctx, name, false)}
 	if u.o.Recordings != nil {
 		d.RetentionDays = int(u.o.Recordings.Limits().Retention / (24 * time.Hour))
 		if d.Live() {

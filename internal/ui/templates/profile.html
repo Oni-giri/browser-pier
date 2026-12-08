@@ -98,7 +98,13 @@
     <div><dt>{{if .Held}}Held by a watch{{else}}In use by{{end}}</dt><dd>{{.Agent}}</dd></div>
     <div><dt>Handoff</dt><dd>{{.PolicyLabel}}</dd></div>
     <div><dt>Ads and trackers</dt><dd{{if .BlockedRead}} class="num"{{end}}>{{.AdsLabel}}</dd></div>
+    {{with .Login}}<div><dt>Login</dt><dd>{{if .Link}}<a href="/profiles/{{$.Name}}/edit#login">{{.Link.Label}}</a>{{else}}None{{end}}</dd></div>{{end}}
   </dl>
+  {{with .Login}}{{if .Link}}
+  {{if .Restart}}<p class="notice" style="margin:12px 0 0">Started before its login was linked: restart the browser to use the login.</p>{{end}}
+  {{if not .Configured}}<p class="notice" style="margin:12px 0 0">Its login can’t be used: no vault is set up.</p>{{end}}
+  {{with .LastError}}{{if .Message}}<p class="errors" style="margin:12px 0 0">Last vault error, {{ago .At}}: {{.Message}}</p>{{end}}{{end}}
+  {{end}}{{end}}
 </section>
 <section class="cell" aria-labelledby="log-title">
   <div class="cell-head"><h2 class="cell-title" id="log-title">Agent log</h2><a class="cell-link" href="/profiles/{{.Name}}/log">{{if .LogMore}}All entries{{else}}Full log{{end}} →</a></div>

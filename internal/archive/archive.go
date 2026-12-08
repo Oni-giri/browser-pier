@@ -74,6 +74,17 @@ type Profile struct {
 	// from the folder and Import writes it back, drawn again: Export's
 	// caller needn't set it.
 	Icon []byte `json:"icon_png,omitempty"`
+	// Logins are the profile's links to logins in the admin's vault: each
+	// item's ID and label, nothing else, never a credential or a value.
+	// On a BrowserPier whose vault doesn't share the item, the link shows
+	// as broken until the admin links another.
+	Logins []Login `json:"logins,omitempty"`
+}
+
+// Login is a link to a vault login as an archive carries it.
+type Login struct {
+	ItemID string `json:"item_id"`
+	Label  string `json:"label"`
 }
 
 // MinPassphrase and MaxPassphrase bound an export's passphrase.
