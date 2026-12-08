@@ -6,13 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/scrub"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
@@ -53,7 +53,9 @@ func (a *API) cdpTicket(w http.ResponseWriter, r *http.Request) {
 //	/cdp/{profile}/devtools/...      a target's WebSocket
 //
 // It needs a running API-mode session: in Visual mode no CDP client may
-// attach to the page, so the proxy refuses.
+// attach to the page, so the proxy refuses. What the browser sends back
+// is scrubbed of the secrets BrowserPier filled (relayCDP), the /json
+// answers included.
 func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 	tok, _ := auth.TokenFromContext(r.Context())
 	profile := r.PathValue("profile")
@@ -120,21 +122,9 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 	byTok := sessions.WithCall(r.Context(), a.m.NewCall(tok.ID, tok.Name, "cdp"))
 	a.m.NoteFor(byTok, s.ID, tok.Name, "Connected over CDP")
 	defer a.m.NoteFor(byTok, s.ID, tok.Name, "Disconnected")
-	proxy := &httputil.ReverseProxy{
-		Transport: controlTransport(sock),
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL = &url.URL{Scheme: "http", Host: "control", Path: "/cdp" + target}
-			pr.Out.Host = "control"
-			// Nothing of the agent's credentials goes to the browser.
-			pr.Out.Header.Del("Authorization")
-			pr.Out.Header.Del("Cookie")
-			pr.Out.Header.Del("Origin")
-		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			a.browserUnreachable(w, r, profile, s.ID, "proxying CDP", err)
-		},
-	}
-	proxy.ServeHTTP(w, r.WithContext(ctx))
+	// The secrets BrowserPier filled into the token's browsers come out of
+	// what the browser sends back (SPEC §8, Filled secrets).
+	a.relayCDP(ctx, w, r, sock, target, func() *scrub.Scrubber { return a.m.Scrubber(tok.Allows) })
 }
 
 // WatchRevocations closes the CDP connections, and breaks off the page
@@ -245,5 +235,14 @@ func (a *API) cdpJSON(w http.ResponseWriter, r *http.Request, profile, path stri
 		writeError(w, http.StatusInternalServerError, "couldn't make a ticket")
 		return
 	}
-	writeJSON(w, http.StatusOK, body)
+	// A tab's title or URL may echo a filled secret.
+	out, err := json.Marshal(body)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "unexpected answer from the browser")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(append(a.m.Scrubber(tok.Allows).JSON(out), '\n'))
 }

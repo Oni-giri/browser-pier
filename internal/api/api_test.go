@@ -99,8 +99,21 @@ func (b *browser) handler() http.Handler {
 				return
 			}
 			var call struct {
-				ID     int64  `json:"id"`
-				Method string `json:"method"`
+				ID     int64           `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if typ == websocket.MessageText && json.Unmarshal(msg, &call) == nil && call.Method == "Test.echo" {
+				// Its params back as its result, as JSON (the relay's tests).
+				out, _ := json.Marshal(map[string]any{"id": call.ID, "result": call.Params})
+				_ = conn.Write(r.Context(), typ, out)
+				continue
+			}
+			if typ == websocket.MessageText && json.Unmarshal(msg, &call) == nil && call.Method == "Test.big" {
+				var n int
+				_ = json.Unmarshal(call.Params, &n)
+				_ = conn.Write(r.Context(), typ, []byte(`"`+strings.Repeat("x", n)+`"`))
+				continue
 			}
 			if json.Unmarshal(msg, &call) == nil && call.Method != "" {
 				b.mu.Lock()

@@ -151,8 +151,10 @@ func (a *API) Register(mux Router) {
 	}
 	// Many CDP clients can't set headers, so the CDP proxy also takes a
 	// ticket as ?ticket=; never the token, which a proxy in front could log.
-	// It isn't scrubbed: raw CDP is full control of the browser, which can
-	// read any field's value (SPEC §11).
+	// It scrubs what the browser sends back itself, message by message
+	// (relayCDP), rather than as an agent route: raw CDP is full control of
+	// the browser, so an agent set on it could still read a filled value
+	// some other way (a screenshot, say; SPEC §11).
 	proxied := func(h http.HandlerFunc) http.Handler { return a.web.RequireTokenOrCDPTicket(h) }
 	mux.Handle("GET /cdp/{profile}", proxied(a.cdp))
 	mux.Handle("GET /cdp/{profile}/{path...}", proxied(a.cdp))
