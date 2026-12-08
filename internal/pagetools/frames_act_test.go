@@ -141,6 +141,28 @@ func TestActInFramesSeesWhatCovers(t *testing.T) {
 	}
 }
 
+// An error page in the page's process, in the way, isn't one snapshot
+// reads: its advice is a foreign frame's.
+func TestActAdviceForAnErrorFrameInTheWay(t *testing.T) {
+	f := newFixture(t)
+	p := newConsentPage(f.fb)
+	p.frame.remoteURL = ""
+	p.frame.docURL, p.frame.frameDoc = "chrome-error://chromewebdata/", el("#document", "RootWebArea", "", box(0, 0, 1280, 300),
+		el("button", "button", "Reload", box(10, 10, 100, 30)))
+	f.fb.addTab("https://news.example/", p.doc, true)
+	r := f.refs()
+	if r["Reload"] != "" {
+		t.Fatalf("the error page was read: %v", r)
+	}
+	_, err := f.act(Step{Action: "click", Ref: r["Yes, I agree"]})
+	if !isStatus(err, http.StatusConflict) {
+		t.Fatalf("got %v", err)
+	}
+	if msg := err.Error(); strings.Contains(msg, coveredByLocalFrame) || !strings.Contains(msg, coveredByFrame) {
+		t.Errorf("advice:\n%s", msg)
+	}
+}
+
 func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
 
 // A same-process iframe in the way gets advice of its own: snapshot reads

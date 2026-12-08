@@ -710,7 +710,9 @@ func (c *call) describeFrame(ctx context.Context, obj string) (what string, fram
 		if frame {
 			raw := ""
 			if cd := d.Node.ContentDocument; cd != nil {
-				raw, local = cd.DocumentURL, true
+				// An error page in the page's process isn't read
+				// (errorDoc): not one snapshot reads either.
+				raw, local = cd.DocumentURL, !strings.HasPrefix(cd.DocumentURL, "chrome-error:")
 			}
 			if raw == "" {
 				raw = c.frameURL(ctx, d.Node.FrameID)
