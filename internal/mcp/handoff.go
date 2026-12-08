@@ -28,7 +28,7 @@ func (s *Server) addHandoffTools(srv *sdk.Server) {
 		"Only for tokens the admin allowed to request logins; list_profiles shows which fields a profile's login has. Click into the field first. " +
 		"BrowserPier checks the page (the site must be the login's, the field of the kind asked), then asks a person to approve, as a handoff: " +
 		"they allow it once, allow it always for this page, say no, or do it themselves; you're paused meanwhile and get the result as wait_for_handoff's: filled, refused, fill_failed, or done/cant if they did it. " +
-		"Once they chose Always, the same request on the same page fills at once, without asking, and the answer says so. " +
+		"Once they chose Always, the same request on the same page fills at once, without asking (unless you give require), and the answer says so. " +
 		"You never see the value, and it is hidden from everything BrowserPier returns. At most 10 requests per profile in 10 minutes, refused ones included."}, s.fillCredential)
 }
 

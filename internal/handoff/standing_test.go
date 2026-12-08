@@ -218,6 +218,18 @@ func TestStandingApprovalScope(t *testing.T) {
 	if f.fillsAtOnce("t2", fence.CredentialPassword) {
 		t.Error("another token's request filled at once")
 	}
+	// An agent that raises the check is answered by a person.
+	for _, require := range []profiles.HandoffPolicy{profiles.PolicyPIN, profiles.PolicySignIn} {
+		f.svc.fills = nil
+		ans, err := f.svc.RequestCredential(context.Background(), CredentialRequest{SessionID: f.sess.ID, TokenID: "t1", Agent: "claude",
+			Field: fence.CredentialPassword, Require: require, PINSet: true})
+		if err != nil || ans.Standing != nil {
+			t.Fatalf("require %s: %+v, %v", require, ans, err)
+		}
+		if _, err := f.svc.Withdraw(context.Background(), ans.Handoff, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 	set("mode", "api")
 	if f.fillsAtOnce("t1", fence.CredentialPassword) {
 		t.Error("an API mode approval filled in Visual mode")

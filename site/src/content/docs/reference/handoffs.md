@@ -82,7 +82,7 @@ Click into the field first. BrowserPier checks the page before it asks anyone: o
 
 `202 Accepted` with `{"handoff": {…}, "prompt": "Fill the password for https://accounts.example.com"}`. The handoff is a [handoff object](#the-handoff-object) with `reason` `credential` and `field`. Send its `url` to the person, then [wait for it](#wait-for-the-hand-back) as for any handoff. The person answers **No**, **Allow once**, **Always** or **I'll do it myself**; the statuses below say which.
 
-`200 OK` when the person chose **Always** for this request before: BrowserPier fills the field at once, and no handoff opens.
+`200 OK` when the person chose **Always** for this request before: BrowserPier fills the field at once, and no handoff opens. Send `require` to have a person asked all the same.
 
 ```json
 {"status": "filled", "standing": true, "field": "password", "origin": "https://accounts.example.com", "message": "BrowserPier filled the password for https://accounts.example.com at once: …"}

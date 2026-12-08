@@ -153,8 +153,9 @@ type StandingFill struct {
 }
 
 // RequestCredential checks the page as the request asks. If a standing
-// approval of the token's is for that page (standingFor), it fills the
-// field at once (fillStanding); otherwise it opens a credential approval
+// approval of the token's is for that page (standingFor) and the request
+// raises no check (Require), it fills the field at once (fillStanding);
+// otherwise it opens a credential approval
 // for it, returning it and the link's token. The caller has checked the
 // token's scope and its vault fills switch; every request from there on
 // counts against the profile's limit, refused ones too. Refusals are
@@ -198,8 +199,12 @@ func (s *Service) RequestCredential(ctx context.Context, r CredentialRequest) (C
 		s.m.NoteFill(sess.ID, r.Agent, "Refused a "+fieldWords[r.Field]+" fill before asking you: the page didn't pass the check", t.origin, false)
 		return CredentialAnswer{}, err
 	}
+	// A standing approval answers only a request that raises no check: an
+	// agent that asks for the PIN or the admin's sign-in (require) is
+	// answered by a person, as it asked.
+	raised := r.Require == profiles.PolicyPIN || r.Require == profiles.PolicySignIn
 	sc := scope{tokenID: r.TokenID, profile: sess.Profile, itemID: login.ItemID, origin: t.origin, path: t.path, field: r.Field, mode: sess.Mode}
-	if id := s.standingFor(ctx, sc, item); id != "" {
+	if id := s.standingFor(ctx, sc, item); id != "" && !raised {
 		out := s.fillStanding(ctx, sess, item, id, sc, r.Agent)
 		return CredentialAnswer{Standing: &out}, nil
 	}
