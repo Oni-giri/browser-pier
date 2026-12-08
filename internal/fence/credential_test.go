@@ -45,6 +45,10 @@ func TestClassifyCredentialField(t *testing.T) {
 		{"maxlength 8", in("text", CredentialField{Autocomplete: "one-time-code", MaxLength: 8}), CredentialTOTP},
 		{"split digit box", in("text", CredentialField{Autocomplete: "one-time-code", MaxLength: 1}), ""},
 		{"maxlength 5", in("tel", CredentialField{Name: "otp", MaxLength: 5}), ""},
+		{"split password box named otp", in("password", CredentialField{Name: "otp_1", MaxLength: 1}), ""},
+		{"split password box labelled", in("password", CredentialField{Label: "Verification code digit 1", MaxLength: 4}), ""},
+		{"split password box unnamed", in("password", CredentialField{Name: "d1", MaxLength: 1}), ""},
+		{"password with a maxlength", in("password", CredentialField{Name: "pin", MaxLength: 4}), CredentialPassword},
 		{"email one-time-code", in("email", CredentialField{Autocomplete: "one-time-code"}), ""},
 		{"promo code", in("text", CredentialField{Name: "promo_code"}), ""},
 

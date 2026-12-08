@@ -46,7 +46,9 @@ type CredentialField struct {
 // own document: not in a frame, not behind a closed shadow root.
 //
 //   - password: type=password, unless autocomplete says new-password or
-//     one-time-code.
+//     one-time-code, its name, ID, label or placeholder names a one-time
+//     or 2FA code, or its maxlength is 1: a split code box is no
+//     password field, even one TOTP refuses.
 //   - totp: a text, tel, number or password input whose autocomplete says
 //     one-time-code or whose name, ID, label or placeholder names a
 //     one-time or 2FA code, and whose maxlength, if any, is at least 6:
@@ -65,7 +67,8 @@ func ClassifyCredentialField(f CredentialField) CredentialKind {
 	switch {
 	case isTOTP(typ, auto, names, f.MaxLength):
 		return CredentialTOTP
-	case typ == "password" && !slices.Contains(auto, "new-password") && !slices.Contains(auto, "one-time-code"):
+	case typ == "password" && !slices.Contains(auto, "new-password") && !slices.Contains(auto, "one-time-code") &&
+		!totpName.MatchString(names) && f.MaxLength != 1:
 		return CredentialPassword
 	case isUsername(typ, auto, names) && !Secret(f.Type, f.Autocomplete, f.Name+" "+f.ID+" "+f.Label+" "+f.Placeholder):
 		return CredentialUsername
