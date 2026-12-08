@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
+	"github.com/Oni-giri/browser-pier/internal/fence"
+	"github.com/Oni-giri/browser-pier/internal/handoff"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/vault"
 )
@@ -183,5 +185,18 @@ func TestAgentsCantOpenACredentialHandoff(t *testing.T) {
 	var e struct{ Error string }
 	if code := f.call(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/handoff", `{"reason":"credential","detail":"type my password","require":"signin"}`, &e); code != http.StatusBadRequest {
 		t.Fatalf("%d %q", code, e.Error)
+	}
+}
+
+// A standing approval's fill answers with its status: filled says so,
+// fill_failed says why, in BrowserPier's words.
+func TestStandingFillAnswers(t *testing.T) {
+	ok := standingOut(handoff.StandingFill{Status: handoff.Filled, Origin: "https://login.example", Field: fence.CredentialPassword})
+	if ok.Status != "filled" || !ok.Standing || ok.Field != "password" || ok.Note != "" || !strings.Contains(ok.Message, "filled the password for https://login.example at once") {
+		t.Errorf("filled: %+v", ok)
+	}
+	bad := standingOut(handoff.StandingFill{Status: handoff.FillFailed, Note: "the page moved as the 2FA code was read", Origin: "https://login.example", Field: fence.CredentialTOTP})
+	if bad.Status != "fill_failed" || bad.Field != "totp" || bad.Note == "" || !strings.Contains(bad.Message, "The fill failed (the page moved as the 2FA code was read)") {
+		t.Errorf("failed: %+v", bad)
 	}
 }
