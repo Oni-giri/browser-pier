@@ -9,8 +9,8 @@
 // Target.getTargets, Target.attachToTarget (flat), Page.getFrameTree,
 // Page.createIsolatedWorld, Runtime.evaluate (the world's bootstrap),
 // Runtime.callFunctionOn (in that world) and Target.detachFromTarget.
-// Insert adds Input.dispatchKeyEvent and Input.insertText, on a list of
-// its own, so a read can never send input.
+// Insert drops Target.getTargets and adds Input.dispatchKeyEvent and
+// Input.insertText, on a list of its own, so a read can never send input.
 //
 // Why the page's own view, and not X: in Visual mode, the address bar
 // (ctrl+l), its suggestions, a permission prompt and an HTTP sign-in
@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/cdp"
@@ -34,7 +35,7 @@ var readList = cdp.NewAllowList("fill check",
 	"Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate", "Runtime.callFunctionOn")
 
 var insertList = cdp.NewAllowList("fill insert",
-	"Target.getTargets", "Target.attachToTarget", "Target.detachFromTarget",
+	"Target.attachToTarget", "Target.detachFromTarget",
 	"Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate", "Runtime.callFunctionOn",
 	"Input.dispatchKeyEvent", "Input.insertText")
 
@@ -74,13 +75,19 @@ type Element struct {
 }
 
 // pageState is read in the isolated world: the page's own functions,
-// which the page's scripts can't wrap there.
+// which the page's scripts can't wrap there. Only the input types that
+// take typed text count, so a date, a time or a type added later fails
+// closed; str keeps an SVG element's non-string type from breaking the
+// result. document.activeElement stops at an <iframe> on purpose and
+// doesn't enter open shadow roots yet (phase 2): both read as not a text
+// field.
 const pageState = `(() => {
   const a = document.activeElement;
-  const textInput = a instanceof HTMLInputElement && !['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'hidden', 'range', 'color'].includes(a.type);
-  const editable = !!a && !a.disabled && !a.readOnly && (textInput || a instanceof HTMLTextAreaElement || a.isContentEditable);
+  const str = v => typeof v === 'string' ? v : '';
+  const textInput = a instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'search', 'url', 'number'].includes(a.type);
+  const editable = !!a && !a.disabled && !a.readOnly && (textInput || a instanceof HTMLTextAreaElement || a.isContentEditable === true);
   return {doc: location.href, visible: document.visibilityState === 'visible', focused: document.hasFocus(),
-    active: {tag: a ? a.tagName.toLowerCase() : '', type: a && a.type || '', autocomplete: a && a.autocomplete || '', editable}};
+    active: {tag: a ? str(a.tagName).toLowerCase() : '', type: a ? str(a.type) : '', autocomplete: a ? str(a.autocomplete) : '', editable}};
 })()`
 
 // Read reads every page of the browser whose control socket is sock.
@@ -188,7 +195,7 @@ func Keyboard(pages []Page) (Page, error) {
 	var found []Page
 	for _, p := range pages {
 		if p.Err != "" {
-			return Page{}, fmt.Errorf("%w: %s: %s", ErrUnread, p.URL, p.Err)
+			return Page{}, fmt.Errorf("%w: target %s: %s", ErrUnread, p.TargetID, p.Err)
 		}
 		if p.Focused && p.Visible {
 			found = append(found, p)
@@ -203,8 +210,14 @@ func Keyboard(pages []Page) (Page, error) {
 	return Page{}, fmt.Errorf("%d pages say they have the keyboard", len(found))
 }
 
-// ErrNotEditable: the page's focused element isn't a text field.
-var ErrNotEditable = errors.New("the focused element isn't a text field")
+var (
+	// ErrNotEditable: the page's focused element isn't a text field. It
+	// never names the element: the tag is the page's to choose.
+	ErrNotEditable = errors.New("the focused element isn't a text field")
+	// ErrBadText: Insert was given no text, or a line break, which could
+	// submit the form.
+	ErrBadText = errors.New("the text is empty or has a line break")
+)
 
 // Insert replaces the text of the focused field of an API-mode page
 // (targetID) with text: the selectAll editing command, then
@@ -212,6 +225,9 @@ var ErrNotEditable = errors.New("the focused element isn't a text field")
 // page whatever has the browser's keyboard, the address bar included.
 // The field must already have the page's focus.
 func Insert(ctx context.Context, sock, targetID, text string) error {
+	if text == "" || strings.ContainsAny(text, "\r\n") {
+		return ErrBadText
+	}
 	c, err := cdp.Dial(ctx, sock, insertList, cdp.Options{})
 	if err != nil {
 		return err
@@ -227,20 +243,35 @@ func Insert(ctx context.Context, sock, targetID, text string) error {
 		return err
 	}
 	if !active.Editable {
-		return fmt.Errorf("%w (a %s)", ErrNotEditable, active.Tag)
+		return ErrNotEditable
 	}
-	const ctrl = 2
-	key := map[string]any{"key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": ctrl}
-	down := map[string]any{"type": "rawKeyDown", "commands": []string{"selectAll"}}
-	for k, v := range key {
-		down[k] = v
-	}
-	if err := t.Call(ctx, "Input.dispatchKeyEvent", down, nil); err != nil {
-		return err
-	}
-	key["type"] = "keyUp"
-	if err := t.Call(ctx, "Input.dispatchKeyEvent", key, nil); err != nil {
+	if err := selectAll(ctx, t); err != nil {
 		return err
 	}
 	return t.Call(ctx, "Input.insertText", map[string]any{"text": text}, nil)
+}
+
+// releaseTimeout bounds the key-up, which a cancel doesn't cut short.
+const releaseTimeout = 2 * time.Second
+
+// selectAll presses ctrl+a with the selectAll editing command. Once the
+// key-down may have gone out, even if its answer never came, the key-up
+// follows on a context of its own, so a cancel never leaves a key down.
+func selectAll(ctx context.Context, t *cdp.Target) error {
+	key := func(typ string) map[string]any {
+		const ctrl = 2
+		return map[string]any{"type": typ, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": ctrl}
+	}
+	down := key("rawKeyDown")
+	down["commands"] = []string{"selectAll"}
+	err := t.Call(ctx, "Input.dispatchKeyEvent", down, nil)
+	if errors.Is(err, cdp.ErrNotSent) {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if uerr := t.Call(rctx, "Input.dispatchKeyEvent", key("keyUp"), nil); err == nil {
+		err = uerr
+	}
+	return err
 }
