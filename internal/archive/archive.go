@@ -97,14 +97,7 @@ var skipped = map[string]bool{
 // to w. Only regular files and folders are read, through os.Root, so
 // links the browser planted can't take it outside dir.
 func Export(w io.Writer, dir string, m Manifest, passphrase string) error {
-	if len(passphrase) < MinPassphrase || len(passphrase) > MaxPassphrase {
-		return fmt.Errorf("use a passphrase of %d to %d characters", MinPassphrase, MaxPassphrase)
-	}
-	r, err := age.NewScryptRecipient(passphrase)
-	if err != nil {
-		return err
-	}
-	enc, err := age.Encrypt(w, r)
+	enc, err := Encrypt(w, passphrase)
 	if err != nil {
 		return err
 	}
@@ -132,6 +125,22 @@ func Export(w io.Writer, dir string, m Manifest, passphrase string) error {
 		return err
 	}
 	return enc.Close()
+}
+
+// Encrypt returns a writer that encrypts what is written to it to w with
+// age and passphrase (scrypt), which `age -d` opens. The passphrase must
+// be MinPassphrase to MaxPassphrase bytes long. Close writes the last
+// authenticated chunk: a stream cut off before it fails to decrypt, so
+// nothing cut short can pass for whole.
+func Encrypt(w io.Writer, passphrase string) (io.WriteCloser, error) {
+	if len(passphrase) < MinPassphrase || len(passphrase) > MaxPassphrase {
+		return nil, fmt.Errorf("use a passphrase of %d to %d characters", MinPassphrase, MaxPassphrase)
+	}
+	r, err := age.NewScryptRecipient(passphrase)
+	if err != nil {
+		return nil, err
+	}
+	return age.Encrypt(w, r)
 }
 
 // readIcon reads dir's cached icon, nil if it has none or it can't be
