@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,15 @@ type fakeVault struct {
 	err  error
 	// password, if set, is the password instead of credPassword.
 	password string
+	// onSecret, if set, runs as a value is read, before it is returned.
+	onSecret func()
+}
+
+// reading sets onSecret.
+func (v *fakeVault) reading(f func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.onSecret = f
 }
 
 func (v *fakeVault) Configured(context.Context) bool { return true }
@@ -52,6 +62,12 @@ func (v *fakeVault) Summary(_ context.Context, id string) (vault.ItemSummary, er
 }
 
 func (v *fakeVault) GetSecret(_ context.Context, id string, field vault.Field) (string, error) {
+	v.mu.Lock()
+	on := v.onSecret
+	v.mu.Unlock()
+	if on != nil {
+		on()
+	}
 	switch field {
 	case vault.FieldUsername:
 		return "ada@example.com", nil
@@ -468,6 +484,109 @@ func TestTheSecondCheckMustSeeTheSameOrigin(t *testing.T) {
 	if f.m.SecretCount(f.sess.ID) != 0 {
 		t.Error("registered without typing")
 	}
+}
+
+// TestAllowOnceOwnsTheApprovalUntilItEnds: once the person allows the
+// fill, neither the approval's time running out nor an admin handing it
+// back ends it while BrowserPier fills: they join the fill's end.
+func TestAllowOnceOwnsTheApprovalUntilItEnds(t *testing.T) {
+	f := newCredFixture(t, profiles.ModeVisual)
+	var late atomic.Int64
+	f.svc.now = func() time.Time { return time.Now().Add(time.Duration(late.Load())) }
+	h, _, err := f.request(fence.CredentialPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reading, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.vault.reading(func() {
+		once.Do(func() { close(reading) })
+		<-goOn
+	})
+	type answer struct {
+		h   Handoff
+		err error
+	}
+	allowed := make(chan answer, 1)
+	go func() {
+		got, err := f.svc.AllowOnce(context.Background(), h)
+		allowed <- answer{got, err}
+	}()
+	<-reading
+
+	// The approval's time is up while the vault is read: a read, the
+	// sweep and an admin's Done, hand back all find its end under way.
+	ctx := context.Background()
+	late.Store(int64(Lifetime + time.Second))
+	if got, err := f.svc.Get(ctx, h.ID); err != nil || got.Status != Pending {
+		t.Fatalf("read during the fill: %s, %v", got.Status, err)
+	}
+	f.svc.sweep(ctx)
+	fctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	got, err := f.svc.Finish(fctx, h, Done, "")
+	cancel()
+	if !errors.Is(err, ErrHandingBack) || got.Status != Pending {
+		t.Fatalf("Finish during the fill: %s, %v", got.Status, err)
+	}
+	if st := f.stored(h.ID); st != Pending {
+		t.Fatalf("ended as %s under the fill", st)
+	}
+	if s, _ := f.m.Live("google"); s.State != sessions.NeedsHelp {
+		t.Fatalf("session %s under the fill: handed back to the agent", s.State)
+	}
+
+	close(goOn)
+	a := <-allowed
+	if a.err != nil || a.h.Status != Filled {
+		t.Fatalf("allow once: %s (%s), %v", a.h.Status, a.h.Note, a.err)
+	}
+	if st := f.stored(h.ID); st != Filled {
+		t.Fatalf("stored %s", st)
+	}
+	f.page.mu.Lock()
+	typed := len(f.page.typed)
+	f.page.mu.Unlock()
+	if typed != 1 {
+		t.Fatalf("typed %d times", typed)
+	}
+	for _, a := range f.m.Activity(f.sess.ID) {
+		if a.What == finishedNotes[Expired] || a.What == finishedNotes[Done] {
+			t.Errorf("the activity log says %q", a.What)
+		}
+	}
+}
+
+// TestTheValueIsReadBeforeTheLastCheck: the page is checked after the
+// value is read from the vault (which may wait for a fresh TOTP code),
+// right before it is typed, so a page that moves meanwhile is caught, and
+// the value read for it is dropped: neither registered nor typed.
+func TestTheValueIsReadBeforeTheLastCheck(t *testing.T) {
+	f := newCredFixture(t, profiles.ModeVisual)
+	h, token, err := f.request(fence.CredentialPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.vault.reading(func() {
+		f.page.set(func(s, _ map[string]any) {
+			s["doc"], s["origin"] = "https://evil.example/login", "https://evil.example"
+			s["active"].(map[string]any)["form_origin"] = "https://evil.example"
+		})
+	})
+	r := f.answer(f.unlocked(token), token, ChoiceAllow)
+	got, _ := f.svc.Get(context.Background(), h.ID)
+	if got.Status != FillFailed || !strings.Contains(got.Note, "isn't for https://evil.example") {
+		t.Fatalf("status %s: %q", got.Status, got.Note)
+	}
+	f.page.mu.Lock()
+	typed := len(f.page.typed)
+	f.page.mu.Unlock()
+	if typed != 0 {
+		t.Fatal("typed into the page that moved")
+	}
+	if f.m.SecretCount(f.sess.ID) != 0 {
+		t.Error("registered a value that wasn't typed")
+	}
+	f.noLeaks(r.body, got.Note)
 }
 
 func TestAfterTyping(t *testing.T) {
