@@ -10,7 +10,7 @@
 {{end}}
 
 {{define "fields"}}
-<form method="post" action="/profiles/{{.Name}}/export-cookies/download" data-download="Exporting. The download starts in a moment.">
+<form method="post" action="/profiles/{{.Name}}/export-cookies/download" data-download="Exporting. The download starts in a moment." data-tick-one="domain">
   <input type="hidden" name="back" value="{{.Back}}">
   <div class="dlg-head">
     <div>
