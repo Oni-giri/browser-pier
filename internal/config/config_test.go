@@ -4,6 +4,8 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	"github.com/Oni-giri/browser-pier/internal/vault"
 )
 
 func env(m map[string]string) func(string) (string, bool) {
@@ -194,6 +196,41 @@ func TestUsernsMode(t *testing.T) {
 		_, err := load(env(map[string]string{"BROWSERPIER_USERNS_MODE": v}))
 		if err == nil || !strings.HasPrefix(err.Error(), "BROWSERPIER_USERNS_MODE: ") {
 			t.Errorf("%q: %v", v, err)
+		}
+	}
+}
+
+func TestVault(t *testing.T) {
+	c, err := load(env(map[string]string{
+		"BROWSERPIER_VAULT_URL":             "https://vault.example.com",
+		"BROWSERPIER_VAULT_EMAIL":           " pier@example.com ",
+		"BROWSERPIER_VAULT_CLIENT_ID":       "user.22222222-2222-4222-8222-222222222222",
+		"BROWSERPIER_VAULT_CLIENT_SECRET":   "s3cret",
+		"BROWSERPIER_VAULT_MASTER_PASSWORD": "master pw",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Vault.URL != "https://vault.example.com" || c.Vault.Email != "pier@example.com" || c.Vault.ClientSecret != "s3cret" || c.Vault.MasterPassword != "master pw" {
+		t.Fatalf("vault %+v", c.Vault)
+	}
+	if c, _ := load(env(nil)); c.Vault != (vault.Config{}) {
+		t.Fatalf("unset: %+v", c.Vault)
+	}
+	for k, v := range map[string]string{
+		"BROWSERPIER_VAULT_URL":             "https://user:canary-pw@vault.example.com",
+		"BROWSERPIER_VAULT_CLIENT_ID":       "organization.canary-pw",
+		"BROWSERPIER_VAULT_EMAIL":           "canary-pw",
+		"BROWSERPIER_VAULT_CLIENT_SECRET":   strings.Repeat("canary-pw", 40),
+		"BROWSERPIER_VAULT_MASTER_PASSWORD": strings.Repeat("canary-pw", 200),
+	} {
+		_, err := load(env(map[string]string{k: v}))
+		if err == nil {
+			t.Errorf("%s accepted", k)
+			continue
+		}
+		if strings.Contains(err.Error(), "canary-pw") {
+			t.Errorf("%s: the error echoes the value: %v", k, err)
 		}
 	}
 }
