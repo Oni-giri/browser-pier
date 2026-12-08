@@ -46,7 +46,7 @@ func TestFillCheckVisual(t *testing.T) {
 	t.Run("focus", func(t *testing.T) { focusCases(t, b, sock, site) })
 	t.Run("tabs", func(t *testing.T) { visibleTabsVisual(t, b, sock, site) })
 	t.Run("xdotool", func(t *testing.T) { xdotoolFromStdin(t, b, det) })
-	t.Run("secret", func(t *testing.T) { secretEndpoint(t, b, det) })
+	t.Run("secret", func(t *testing.T) { secretEndpoint(t, b, browsertest.NewDetector(t, host)) })
 }
 
 // detectorAndChecker: the CDP detector sees nothing while the checker
