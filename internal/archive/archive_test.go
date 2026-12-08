@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -440,5 +441,32 @@ func TestArchiveNeverExportsOrImportsAllowSoundCapture(t *testing.T) {
 	}
 	if p.Record {
 		t.Fatal("imported profile has Record=true")
+	}
+}
+
+// TestRoundTripCarriesLoginLinksOnly: an archive carries a profile's vault
+// logins as item IDs and labels, nothing else of them.
+func TestRoundTripCarriesLoginLinksOnly(t *testing.T) {
+	logins := []Login{{ItemID: "aaaaaaaa-0000-4000-8000-000000000001", Label: "login 1"}}
+	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{Name: "mail", DefaultMode: "visual", Width: 1440, Height: 900, Logins: logins}}
+	var buf bytes.Buffer
+	if err := Export(&buf, profileDir(t), m, pass); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Import(bytes.NewReader(buf.Bytes()), pass, filepath.Join(t.TempDir(), "imported"), DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Profile.Logins, logins) {
+		t.Fatalf("logins %+v", got.Profile.Logins)
+	}
+	raw, err := json.Marshal(got.Profile.Logins[0])
+	if err != nil || string(raw) != `{"item_id":"aaaaaaaa-0000-4000-8000-000000000001","label":"login 1"}` {
+		t.Fatalf("a login is written as %s", raw)
+	}
+	// A profile without one writes no logins key at all.
+	b, _ := json.Marshal(Profile{Name: "x"})
+	if strings.Contains(string(b), "logins") {
+		t.Fatalf("an unlinked profile: %s", b)
 	}
 }
