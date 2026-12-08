@@ -86,8 +86,10 @@ const (
 // under Chromium's audio seccomp sandbox; 17 adds the entrypoint's GET /audio
 // endpoint for streaming the null sink's monitor as Opus in Ogg; 18 adds the
 // entrypoint's GET /video endpoint for streaming H.264 video with mono Opus
-// audio in fragmented MP4 (whole screen or cropped region).
-const Spec = "18"
+// audio in fragmented MP4 (whole screen or cropped region); 19 adds the
+// entrypoint's GET /audio/level, which sound and silent watches read: an
+// older one answers 404, so those watches would never fire.
+const Spec = "19"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
