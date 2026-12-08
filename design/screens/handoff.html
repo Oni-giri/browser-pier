@@ -82,14 +82,38 @@ input:focus,textarea:focus{outline:none;box-shadow:0 0 0 1px #2F6BFF,0 0 0 4px r
         <sc-if value="{{isAPI}}" hint-placeholder-val="{{false}}">
           <p style="margin: 0; padding: 10px 12px; border-radius: 8px; background: #F1F5F9; font-size: 13px; line-height: 1.45; color: #475569">In API mode the agent’s own browser connection could still read what’s typed; BrowserPier hides it from what it returns, but can’t stop an agent that tries to read it.</p>
         </sc-if>
+        <sc-if value="{{alwaysOffered}}" hint-placeholder-val="{{true}}">
+          <p style="margin: 0; padding: 10px 12px; border-radius: 8px; background: #F1F5F9; font-size: 13px; line-height: 1.45; color: #475569"><b style="font-weight: 500; color: #0F172A">Always:</b> This agent can fill your {{fieldLabel}} on this page whenever it asks.<sc-if value="{{isAPI}}" hint-placeholder-val="{{false}}"> In API mode, it can also read it.</sc-if></p>
+        </sc-if>
       </section>
       <div style="flex: 1"></div>
       <div style="display: flex; flex-direction: column; gap: 16px">
         <div style="display: flex; gap: 8px">
           <button type="button" onClick="{{refuse}}" style="flex: 1; min-height: 50px; background: #FFFFFF; border: 0; border-radius: 12px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-family: inherit; font-size: 16px; font-weight: 500; cursor: pointer">No</button>
           <button type="button" onClick="{{allow}}" style="flex: 1; min-height: 50px; background: #0F172A; border: 0; border-radius: 12px; color: #FFFFFF; font-family: inherit; font-size: 16px; font-weight: 500; cursor: pointer">Allow once</button>
+          <sc-if value="{{alwaysOffered}}" hint-placeholder-val="{{true}}"><button type="button" onClick="{{always}}" style="flex: 1; min-height: 50px; background: #0F172A; border: 0; border-radius: 12px; color: #FFFFFF; font-family: inherit; font-size: 16px; font-weight: 500; cursor: pointer">Always</button></sc-if>
         </div>
         <button type="button" onClick="{{self}}" style="min-height: 46px; background: transparent; border: 0; border-radius: 12px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-family: inherit; font-size: 15px; font-weight: 500; cursor: pointer">I’ll do it myself</button>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- Always for a 2FA code: a second, explicit step (the server takes Always for a 2FA code only with it). Back returns to the question. -->
+  <sc-if value="{{isConfirm}}" hint-placeholder-val="{{false}}">
+    <div style="position: relative; flex: 1; padding: 12px 20px 24px; display: flex; flex-direction: column; gap: 16px">
+      <section style="padding: 18px; background: #FFFFFF; border-radius: 16px; box-shadow: 0 0 0 1px #E2E8F0, 0 8px 24px rgba(15,23,42,0.06); display: flex; flex-direction: column; gap: 12px">
+        <div style="display: flex; align-items: center; gap: 10px">
+          <span aria-hidden="true" style="width: 30px; height: 30px; border-radius: 50%; background: #2F6BFF; display: flex; align-items: center; justify-content: center; color: #FFFFFF; font-size: 11px; font-weight: 600">RB</span>
+          <span style="flex: 1; display: flex; flex-direction: column"><span style="font-size: 14px; font-weight: 500">Always fill your 2FA code?</span><span style="font-size: 12px; color: #64748B">google</span></span>
+          <span style="padding: 2px 8px; border-radius: 999px; background: #FFF1EB; color: #C2410C; font-size: 11px; font-weight: 500">Login from the vault</span>
+        </div>
+        <p style="margin: 0; font-size: 15px; font-weight: 500">This lets the agent finish a login without you.</p>
+        <p style="margin: 0; font-size: 13px; line-height: 1.45; color: #475569">research-bot could then fill your 2FA code on <code style="font-family: 'Geist Mono', ui-monospace, monospace; font-size: 13px">https://accounts.google.com</code> whenever it asks, without asking you. You can revoke it on the profile’s page in BrowserPier.</p>
+      </section>
+      <div style="flex: 1"></div>
+      <div style="display: flex; gap: 8px">
+        <button type="button" onClick="{{back}}" style="flex: 1; min-height: 50px; background: #FFFFFF; border: 0; border-radius: 12px; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; font-family: inherit; font-size: 16px; font-weight: 500; cursor: pointer">Back</button>
+        <button type="button" onClick="{{confirmAlways}}" style="flex: 1; min-height: 50px; background: #0F172A; border: 0; border-radius: 12px; color: #FFFFFF; font-family: inherit; font-size: 16px; font-weight: 500; cursor: pointer">Always fill it</button>
       </div>
     </div>
   </sc-if>
@@ -181,7 +205,7 @@ input:focus,textarea:focus{outline:none;box-shadow:0 0 0 1px #2F6BFF,0 0 0 4px r
   </sc-if>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"start":{"editor":"enum","options":["pin","approve","control","done","auto","cancelled","expired","filled","refused","fill_failed"],"default":"pin"},"field":{"editor":"enum","options":["password","username","totp"],"default":"password"},"mode":{"editor":"enum","options":["visual","api"],"default":"visual"},"pinError":{"editor":"boolean","default":false},"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"$preview":{"width":390,"height":844}}'>
+<script type="text/x-dc" data-dc-script data-props='{"start":{"editor":"enum","options":["pin","approve","confirm","control","done","auto","cancelled","expired","filled","refused","fill_failed"],"default":"pin"},"field":{"editor":"enum","options":["password","username","totp"],"default":"password"},"mode":{"editor":"enum","options":["visual","api"],"default":"visual"},"always":{"editor":"boolean","default":true},"pinError":{"editor":"boolean","default":false},"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"$preview":{"width":390,"height":844}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
@@ -240,17 +264,24 @@ class Component extends DCLogic {
       ...this.chooserVals(),
       isPin: step === 'pin', isControl: step === 'control',
       isFinished: ['done', 'auto', 'cancelled', 'expired', 'filled', 'refused', 'fill_failed'].includes(step),
-      isApprove: step === 'approve', isAPI: (this.props.mode || 'visual') === 'api', isTOTP: this.props.field === 'totp',
+      isApprove: step === 'approve', isConfirm: step === 'confirm',
+      // Always is offered unless the profile's policy is Full sign-in or the item asks for the master password again.
+      alwaysOffered: this.props.always ?? true,
+      isAPI: (this.props.mode || 'visual') === 'api', isTOTP: this.props.field === 'totp',
       fieldLabel: { password: 'password', username: 'username', totp: '2FA code' }[this.props.field || 'password'],
       modeLabel: (this.props.mode || 'visual') === 'api' ? 'API' : 'Visual',
       isExpired: step === 'expired',
-      showTimer: step === 'pin' || step === 'control' || step === 'approve',
+      showTimer: step === 'pin' || step === 'control' || step === 'approve' || step === 'confirm',
       pinWrong: wrong, pinOk: !wrong, cells,
       endTitle: e.t, endBody: e.b, endFg: e.fg, endIcon: e.i,
       unlock: () => this.setState({ step: 'control' }),
       done: () => this.setState({ step: 'done' }),
       cant: () => this.setState({ step: 'cancelled' }),
       allow: () => this.setState({ step: 'filled' }),
+      // Always for a 2FA code asks once more first.
+      always: () => this.setState({ step: this.props.field === 'totp' ? 'confirm' : 'filled' }),
+      confirmAlways: () => this.setState({ step: 'filled' }),
+      back: () => this.setState({ step: 'approve' }),
       refuse: () => this.setState({ step: 'refused' }),
       self: () => this.setState({ step: 'control' })
     };
