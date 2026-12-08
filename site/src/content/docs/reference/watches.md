@@ -24,7 +24,7 @@ Creates a watch on a running session. It fires when its condition becomes true, 
 | `region` | object | no | `{"x", "y", "w", "h"}` in screen pixels for `changed`, `still` and attached screenshots. Defaults to the screen (minus taskbar for screen watches). |
 | `percent` | integer | no | With `changed`: percentage of pixels that must change (1 to 99, default 10). |
 | `for_s` | integer | with `still` or `silent` | Seconds the screen or region must stay unchanged, or the browser silent (1 to 3600). |
-| `every_s` | integer | with `timer` | Period in seconds (at least 5 when `screenshot` is `true`). |
+| `every_s` | integer | with `timer` | Period in seconds (at least 5 when `screenshot` or `snapshot` is `true`). |
 | `interval_s` | integer | no | Polling interval in seconds (default 2; `text` in Visual mode and `element` default to 10, minimum 5). |
 | `cooldown_s` | integer | no | Minimum seconds between firings (default 10; `0` for none). |
 | `once` | boolean | no | End the watch after its first event. |
