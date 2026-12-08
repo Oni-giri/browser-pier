@@ -511,6 +511,12 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 			typ = append(typ, 3)
 			name = append(name, s("#text"))
 			value = append(value, s(n.text))
+		case "#shadow-root":
+			// Laid out by its host (give it no box): innerText, and so
+			// pageText, doesn't see what is in it.
+			typ = append(typ, 11)
+			name = append(name, s("#document-fragment"))
+			value = append(value, -1)
 		default:
 			typ = append(typ, 1)
 			name = append(name, s(strings.ToUpper(n.tag)))

@@ -382,3 +382,80 @@ func TestObjectGoneIsNoRefusal(t *testing.T) {
 	}
 	checkSent(t, f.fb)
 }
+
+// shadowHost is a host element whose shadow root (open or closed: the
+// DOM snapshot holds both) has kids; innerText, and the fake's hastext,
+// doesn't see them.
+func shadowHost(b *[4]float64, kids ...*fnode) (host, root *fnode) {
+	root = &fnode{tag: "#shadow-root", kids: kids}
+	return el("div", "", "", b, root), root
+}
+
+// snapshots counts the DOM snapshots the fake browser was sent.
+func snapshots(f *fixture) int {
+	n := 0
+	for _, m := range f.fb.Received() {
+		if m.Method == "DOMSnapshot.captureSnapshot" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestWaitForTextInAShadowRoot: text in a shadow root, which innerText
+// doesn't see, is found in the DOM snapshot, ignoring case and runs of
+// spaces; hidden text in one isn't.
+func TestWaitForTextInAShadowRoot(t *testing.T) {
+	f := newFixture(t)
+	host, _ := shadowHost(box(0, 100, 400, 40),
+		el("p", "paragraph", "", box(0, 100, 400, 20), txt("Order", box(0, 100, 50, 20)), el("b", "", "", box(50, 100, 80, 20), txt("confirmed", box(50, 100, 80, 20))).with(func(n *fnode) { n.display = "inline" })),
+		el("p", "paragraph", "", nil, txt("Hidden in the shadow", nil)).with(func(n *fnode) { n.display = "none" }))
+	f.fb.addTab("https://example.com/", el("#document", "RootWebArea", "", box(0, 0, 1280, 800), host), true)
+	out, err := f.waitIn(WaitIn{Text: "ORDER   confirmed"})
+	if err != nil || !strings.HasPrefix(out, "already true when wait started") {
+		t.Fatalf("%v %q", err, out)
+	}
+	out, err = f.waitIn(WaitIn{Text: "hidden in the shadow", TimeoutMS: 100})
+	if err != nil || !strings.HasPrefix(out, "timed out") {
+		t.Fatalf("hidden text: %v %q", err, out)
+	}
+	checkSent(t, f.fb)
+}
+
+// TestWaitForTextAppearingInAShadowRoot: text a script puts in a shadow
+// root during the wait is seen, with a DOM snapshot at most every four
+// polls while innerText is read on each.
+func TestWaitForTextAppearingInAShadowRoot(t *testing.T) {
+	f := newFixture(t)
+	host, root := shadowHost(box(0, 100, 400, 40))
+	doc := el("#document", "RootWebArea", "", box(0, 0, 1280, 800), host)
+	f.fb.addTab("https://example.com/", doc, true)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		f.fb.mu.Lock()
+		defer f.fb.mu.Unlock()
+		root.kids = append(root.kids, el("p", "paragraph", "", box(0, 100, 400, 20), txt("Payment received", box(0, 100, 200, 20))))
+		number(doc)
+	}()
+	out, err := f.waitIn(WaitIn{Text: "payment received", TimeoutMS: 5000})
+	if err != nil || !strings.HasPrefix(out, "waited ") {
+		t.Fatalf("%v %q", err, out)
+	}
+	if n, polls := snapshots(f), looks(f, "hastext"); n > polls/4+2 {
+		t.Errorf("%d DOM snapshots for %d looks", n, polls)
+	}
+	checkSent(t, f.fb)
+}
+
+// TestWaitForTextOutsideShadowsReadsNoSnapshot: text innerText sees
+// needs no DOM snapshot.
+func TestWaitForTextOutsideShadowsReadsNoSnapshot(t *testing.T) {
+	f := newFixture(t)
+	f.fb.addTab("https://example.com/", loginPage(), true)
+	if out, err := f.waitIn(WaitIn{Text: "far below"}); err != nil || !strings.HasPrefix(out, "already true") {
+		t.Fatalf("%v %q", err, out)
+	}
+	if n := snapshots(f); n != 0 {
+		t.Errorf("%d DOM snapshots for text innerText sees", n)
+	}
+}

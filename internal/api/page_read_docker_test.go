@@ -5,7 +5,9 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"os/exec"
 	"regexp"
@@ -539,4 +541,48 @@ func lineWith(s, what string) string {
 		}
 	}
 	return ""
+}
+
+// servePages serves pages (path → HTML) where the browser container
+// reaches this machine, for tests whose pages the shared site lacks.
+func servePages(t *testing.T, pages map[string]string) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	for path, body := range pages {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, body)
+		})
+	}
+	ln, err := net.Listen("tcp", ":0") //nolint:gosec // the browser container reaches it over the bridge
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return fmt.Sprintf("http://%s:%d", browsertest.SiteHost(t), ln.Addr().(*net.TCPAddr).Port)
+}
+
+// TestWaitForTextInAClosedShadowRoot: wait_for sees text a script puts
+// in a closed shadow root, which no script of BrowserPier's can see into,
+// and not hidden text in one.
+func TestWaitForTextInAClosedShadowRoot(t *testing.T) {
+	a := newRealAPI(t)
+	base := servePages(t, map[string]string{
+		"/shadow-later": `<!doctype html><title>Shadow later</title><p>Light text</p><div id="h"></div><script>
+const r = document.getElementById('h').attachShadow({mode: 'closed'});
+r.innerHTML = '<p style="display:none">SHADOW-HIDDEN</p>';
+setTimeout(() => { r.innerHTML += '<p>Shadow <b>arrived</b> now</p>'; }, 800);
+</script>`,
+	})
+	s := a.startAPIBrowser(t, "sw")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/shadow-later"})
+	out := a.mustTool(s.ID, "wait", map[string]any{"text": "shadow ARRIVED now", "timeout_ms": 5000})
+	if !strings.HasPrefix(out, "waited ") {
+		t.Fatalf("shadow text: %q", out)
+	}
+	if out := a.mustTool(s.ID, "wait", map[string]any{"text": "shadow-hidden", "timeout_ms": 1000}); !strings.HasPrefix(out, "timed out") {
+		t.Errorf("hidden shadow text: %q", out)
+	}
 }
