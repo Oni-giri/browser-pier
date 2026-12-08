@@ -301,6 +301,10 @@ func TestExceptionsCompile(t *testing.T) {
 ||other-list.example.com^
 @@||earlier-list.example.org^
 0.0.0.0 kept.example.com
+||bücher.de^
+@@||BÜCHER.DE^
+||münchen.example^
+@@||XN--MNCHEN-3YA.example^
 `)
 	b := newListServer(t, "@@||other-list.example.com^\n||earlier-list.example.org^\n||kept.example.org^\n")
 	l, _, lg := newLists(t, t.TempDir(), a.URL, b.URL)
@@ -308,10 +312,10 @@ func TestExceptionsCompile(t *testing.T) {
 	if got := strings.Join(l.Set().Names(), " "); got != "kept.example.com kept.example.org" {
 		t.Errorf("set %q", got)
 	}
-	if st := l.Stats(); st.Names != 6 || st.Exceptions != 4 || st.Lines != 10 {
+	if st := l.Stats(); st.Names != 8 || st.Exceptions != 6 || st.Lines != 14 {
 		t.Errorf("stats %+v", st)
 	}
-	if !strings.Contains(lg.String(), "exceptions=4") {
+	if !strings.Contains(lg.String(), "exceptions=6") {
 		t.Errorf("the compile log doesn't count exceptions: %s", lg)
 	}
 }
