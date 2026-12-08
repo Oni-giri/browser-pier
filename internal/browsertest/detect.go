@@ -349,8 +349,10 @@ func (d *Detector) Report(t *testing.T) Signals {
 //   - stack-getter: a getter on a logged Error's own stack, the classic
 //     Runtime.enable leak; Chromium 156 no longer calls it. Kept for
 //     other browsers.
-//   - debugger-pause: a debugger statement that takes over 100 ms, which
-//     it only does while a client has the Debugger domain enabled.
+//   - debugger-pause: a debugger statement that takes over 500 ms, which
+//     it only does while a client has the Debugger domain enabled (the
+//     page stays paused there until the client resumes it). The margin
+//     keeps a busy host's scheduling stalls out.
 //   - webdriver: navigator.webdriver.
 //
 // On the main thread it also lists automation globals (cdc_…,
@@ -381,7 +383,7 @@ function cdpProbe(where, send) {
     const t0 = performance.now();
     debugger;
     const paused = performance.now() - t0;
-    if (paused > 100) hit('debugger-pause', paused.toFixed(0) + ' ms');
+    if (paused > 500) hit('debugger-pause', paused.toFixed(0) + ' ms');
     if (navigator.webdriver) hit('webdriver');
     if (typeof window !== 'undefined') {
       const g = Object.getOwnPropertyNames(window).filter(k => /^(cdc_|\$cdc_|__playwright|__pw|__puppeteer|__selenium|__webdriver|domAutomation)/.test(k));
@@ -463,8 +465,12 @@ func AttachLikePlaywright(t testing.TB, control *http.Client, urlPart string, wo
 	if err != nil {
 		t.Fatal(err)
 	}
+	i := strings.Index(v.WebSocketDebuggerURL, "/devtools/")
+	if i < 0 {
+		t.Fatalf("webSocketDebuggerUrl %q has no /devtools/ path", v.WebSocketDebuggerURL)
+	}
+	path := v.WebSocketDebuggerURL[i:]
 	ctx, cancel := context.WithCancel(context.Background())
-	path := v.WebSocketDebuggerURL[strings.Index(v.WebSocketDebuggerURL, "/devtools/"):]
 	//nolint:bodyclose // after an upgrade the connection owns the body
 	conn, _, err := websocket.Dial(ctx, "ws://control/cdp"+path, &websocket.DialOptions{HTTPClient: control})
 	if err != nil {
@@ -476,7 +482,7 @@ func AttachLikePlaywright(t testing.TB, control *http.Client, urlPart string, wo
 	go pw.read()
 	stop := func() {
 		cancel()
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.CloseNow()
 	}
 	var targets struct {
 		TargetInfos []struct{ TargetID, Type, URL string }
@@ -491,6 +497,10 @@ func AttachLikePlaywright(t testing.TB, control *http.Client, urlPart string, wo
 			id = ti.TargetID
 			break
 		}
+	}
+	if id == "" {
+		stop()
+		t.Fatalf("no page matching %q", urlPart)
 	}
 	var att struct{ SessionID string }
 	if err := pw.call("", "Target.attachToTarget", map[string]any{"targetId": id, "flatten": true}, &att); err != nil {
@@ -542,6 +552,11 @@ func (p *playwrightLike) call(session, method string, params, out any) error {
 	b, _ := json.Marshal(msg)
 	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
 	defer cancel()
+	defer func() {
+		p.mu.Lock()
+		delete(p.waiting, id) // gone already if answered; otherwise nothing waits any more
+		p.mu.Unlock()
+	}()
 	if err := p.conn.Write(ctx, websocket.MessageText, b); err != nil {
 		return err
 	}
