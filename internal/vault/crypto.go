@@ -169,7 +169,12 @@ func parseEncString(s string) (encString, error) {
 		}
 		return encString{typ: encRSAOAEPSHA1, data: data}, nil
 	}
-	return encString{}, fmt.Errorf("an encrypted value is of a type BrowserPier doesn't read (%.4q)", head)
+	// Only a type number is quoted: a value that isn't an EncString at
+	// all could be plaintext.
+	if head != "" && len(head) <= 2 && strings.Trim(head, "0123456789") == "" {
+		return encString{}, fmt.Errorf("an encrypted value is of a type BrowserPier doesn't read (type %s)", head)
+	}
+	return encString{}, errors.New("an encrypted value is of a type BrowserPier doesn't read")
 }
 
 // decryptSym opens a type 2 EncString with k. The MAC is checked, in

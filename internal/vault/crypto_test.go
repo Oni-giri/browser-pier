@@ -230,4 +230,18 @@ func TestUnknownEncStringTypesAreRefused(t *testing.T) {
 	if _, err := decryptRSA(good, testRSA()); err == nil {
 		t.Error("a type 2 value was taken as RSA")
 	}
+	// An unknown type is named by its number only, never by text that
+	// could be a value stored unencrypted.
+	if _, err := decryptSym("7."+body, k); err == nil || !strings.Contains(err.Error(), "(type 7)") {
+		t.Errorf("type 7: %v", err)
+	}
+	for _, c := range []struct{ value, canary string }{{"secret.value", "secret"}, {"123.value", "123"}, {"ab.value", "ab"}, {".value", "(type"}} {
+		_, err := decryptSym(c.value, k)
+		if err == nil {
+			t.Fatalf("%q was decrypted", c.value)
+		}
+		if strings.Contains(err.Error(), c.canary) {
+			t.Errorf("%q: the error quotes it: %v", c.value, err)
+		}
+	}
 }
