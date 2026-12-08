@@ -34,7 +34,7 @@ Tick the sites you need, type a passphrase of at least 10 characters twice, and 
 
 The file is encrypted with age as BrowserPier writes it. There is no unencrypted download, and nothing is written to the server's disk. If the download is cut off, the file won't decrypt.
 
-What you read stays in memory for your admin session only, for 10 minutes, until you download it. After that, or from another device, choose **Export cookies (JSON)…** again.
+What you read stays in memory for your admin session only, for 10 minutes, until you download it or sign out. After that, or from another device, choose **Export cookies (JSON)…** again.
 
 ## 3. Decrypt it with age
 
@@ -100,7 +100,8 @@ To seed another BrowserPier profile instead, upload the decrypted JSON with **Pr
 |---|---|
 | **Stop github's browser before exporting its cookies.** | The browser is running. Stop it, then export. |
 | **github is busy right now. Try again in a moment.** | The profile is being exported or imported. Wait for that to finish. |
-| **That export expired (exports are kept for 10 minutes).** | Choose **Export cookies (JSON)…** again, from the same device. |
+| **Reading github's cookies was stopped. Try again in a moment.** | BrowserPier was shutting down while it read the profile. Export again once it's back. |
+| **That export expired (exports are kept for 10 minutes). Choose Export cookies (JSON) again.** | Choose **Export cookies (JSON)…** again, from the same device. Signing out also drops an export that wasn't downloaded. |
 | **Use a passphrase of at least 10 characters.** | Type a longer passphrase, in both boxes. |
 | `age: error: incorrect passphrase` | The passphrase is wrong. Try again, or export again with a new one. |
 | `age: error: failed to decrypt and authenticate payload chunk, file may be corrupted or tampered with` | The download was cut off. Delete the file and what age wrote, then download again. |
