@@ -539,7 +539,8 @@ func (s *Service) Pending(ctx context.Context) ([]Handoff, error) {
 }
 
 // Stats counts the handoffs asked for since a time, and the median time
-// people took to answer the ones they did (done or can't).
+// people took to answer the ones they did: done or can't, or a credential
+// approval allowed (filled or fill_failed) or refused.
 func (s *Service) Stats(ctx context.Context, since time.Time) (count int, median time.Duration, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT status, finished_at - created_at FROM handoffs WHERE created_at >= ?`, since.UnixMilli())
 	if err != nil {
@@ -554,7 +555,8 @@ func (s *Service) Stats(ctx context.Context, since time.Time) (count int, median
 			return 0, 0, err
 		}
 		count++
-		if status == Done || status == Cant { // a person answered
+		switch status {
+		case Done, Cant, Filled, FillFailed, Refused: // a person answered
 			took = append(took, ms)
 		}
 	}

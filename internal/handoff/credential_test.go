@@ -802,3 +802,32 @@ func TestFailedFillsNeverLeakTheValue(t *testing.T) {
 		})
 	}
 }
+
+// An approval the person answered counts towards the median time to
+// answer; one withdrawn before an answer doesn't.
+func TestStatsCountAnsweredApprovals(t *testing.T) {
+	f := newCredFixture(t, profiles.ModeVisual)
+	ctx := context.Background()
+	start := time.Now()
+	h, _, err := f.request(fence.CredentialPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc.now = func() time.Time { return h.CreatedAt.Add(30 * time.Second) }
+	if got, err := f.svc.Decline(ctx, h); err != nil || got.Status != Refused {
+		t.Fatalf("no: %s, %v", got.Status, err)
+	}
+	f.svc.now = time.Now
+	h2, _, err := f.request(fence.CredentialPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc.now = func() time.Time { return h2.CreatedAt.Add(5 * time.Minute) }
+	if _, err := f.svc.Withdraw(ctx, h2, ""); err != nil {
+		t.Fatal(err)
+	}
+	n, median, err := f.svc.Stats(ctx, start.Add(-time.Minute))
+	if err != nil || n != 2 || median < 29*time.Second || median > 31*time.Second {
+		t.Fatalf("stats: %d, %s, %v", n, median, err)
+	}
+}
