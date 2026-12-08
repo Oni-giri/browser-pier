@@ -383,7 +383,31 @@ What can see it:
 Considered and left as they are:
 - **`NetworkPredictionOptions`** (preloading): no HTTP request reached the typed address's host before Return in any of the runs (connections weren't timed, so a bare preconnect wouldn't show), and turning prediction off would change what pages' speculation rules get, which a page can notice. Kept at Chromium's default.
 - **`UrlKeyedAnonymizedDataCollectionEnabled`**: off by default in Chromium, and it reports to Google only for a signed-in, synced profile. Nothing to change.
-- **The start page:** a new profile's first tab still opens `start.duckduckgo.com` (PROJ-127, separate). The runs also saw Chromium ask for `accounts.google.com`, `update.googleapis.com` and `connectivitycheck.gstatic.com` on its own (refused by the test's proxy, so not measured further; PROJ-192).
+- **The start page:** a new profile's first tab still opens `start.duckduckgo.com` (PROJ-127, separate). The runs also saw Chromium ask for `accounts.google.com`, `update.googleapis.com` and `connectivitycheck.gstatic.com` on its own: see Background requests, below.
+
+## Background requests
+
+Besides what pages and people ask for, Chromium contacts a few Google services on its own, though the image already passes `--disable-component-update` and `--disable-background-networking`. Measured with `TestMeasureBackgroundRequests` (`go test -tags 'docker measure' -run TestMeasureBackgroundRequests -v ./images/chromium/`, 2026-12-08, Chromium 156.0.8078.129), which runs the image behind the suggestion test's isolated proxy, which refuses every host but the test's own, with Chromium writing a net log that names each request's URL. The phases: a new profile, its first address opened, then left idle for 150 s; two addresses and a word typed into the address bar at human pace; then an https address whose certificate fails.
+
+| Host | Request | What asks | When | Decision |
+|---|---|---|---|---|
+| `clients2.google.com:80` | `GET /time/1/current` | Network time, which only Chromium's own "your clock is wrong" error page uses | once, at start | **Off**: `BrowserNetworkTimeQueriesEnabled: false` |
+| `connectivitycheck.gstatic.com:80` | `GET /generate_204` | Captive portal detection, after a certificate error | at each certificate error | **Off**: `AlternateErrorPagesEnabled: false` |
+| `accounts.google.com:443` | `POST /ListAccounts` | The list of Google accounts signed in to the profile's cookies, for browser sign-in | at start, then retried while refused (about 1, 4, 12, 35 and 110 s later) | Kept: no policy stops it |
+| `update.googleapis.com:443`, and `:80` beside it | `POST /service/update2/json` | The component updater, asking about one component: the on-device AI model (`ceofaddefefcbblgcgnibnonglccbfja`, at version `0.0.0.0`, with `updatedisabled: true`, so nothing installs). The request names the Docker host's kernel version, memory and CPU features | at start and a minute later | Kept: no policy stops it |
+| `redirector.gvt1.com:443` | `GET /edgedl/chrome/dict/fr-fr-3-0.bdic` | The spell-check dictionary for the interface language (here French) | once at start, until the profile has it | Kept: a person's Chromium fetches it too, and it gives the live view its spell-check |
+
+Typing sent nothing else: search suggestions are already off (above). A new profile's first tab, `start.duckduckgo.com`, is a separate matter. With the two policies, the same phases saw neither `clients2.google.com` nor `connectivitycheck.gstatic.com`, and the rest unchanged; `TestBrowserAsksForNoBackgroundHost` checks that (idle for a minute, a typed address, a certificate error), and that the proxy still sees `accounts.google.com`, so the check can't pass by seeing nothing.
+
+What can see the two that are off:
+- **Not pages.** Pages read the container's clock, which is the host's; the network time only feeds Chromium's own clock error page. Captive portal detection only changes Chromium's own error pages. `AlternateErrorPagesEnabled: false` also turns off Chromium's suggestions and DNS probe on a navigation error page, which pages can't see either and which a container, whose names the forwarder resolves, has no use for. No web API reports either, and a page can't read `chrome://policy` (above). `TestBrowserEnvironment`, `TestVisualModeLooksLikeAPerson` and `TestPageToolsStayQuiet` pass with them.
+- **A person**, only in cases a browser container never meets: behind a captive portal (hotel Wi-Fi), Chromium would no longer offer the portal's sign-in page after a certificate error, and the container's network is the forwarder, never a portal; with a clock far off, the clock error page would go by Chromium's build date alone; a navigation error page no longer suggests a fix. Both policies show on `chrome://policy`.
+
+Tried and left out, since they changed nothing measured:
+- **`BrowserSignin: 0`, `SyncDisabled: true`:** `ListAccounts` went on with either (5 attempts in 100 s). The image starts Chromium without Google API keys (the entrypoint runs the binary, not Debian's wrapper that sets them), so browser sign-in and sync can't work anyway.
+- **`ComponentUpdatesEnabled: false`, `GenAILocalFoundationalModelSettings: 1`:** the update check went on, 4 attempts in 80 s with either, as without.
+
+Limits: refused at its first connection, each request shows only its first attempt. Through a working proxy, `ListAccounts` gets its answer once, carrying the profile's Google cookies as in any Chromium; the component check gets "no update"; and the dictionary downloads once, possibly from another host the redirector names. All of it goes through the profile's proxy, like a page.
 
 ## Fixed along the way
 

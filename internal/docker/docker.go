@@ -88,8 +88,11 @@ const (
 // entrypoint's GET /video endpoint for streaming H.264 video with mono Opus
 // audio in fragmented MP4 (whole screen or cropped region); 19 adds the
 // entrypoint's GET /audio/level, which sound and silent watches read: an
-// older one answers 404, so those watches would never fire.
-const Spec = "19"
+// older one answers 404, so those watches would never fire; 20 turns off,
+// by managed policy, Chromium's network time query at start and its captive
+// portal check on a certificate error: a browser from an older image would
+// keep asking Google for both on its own.
+const Spec = "20"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
