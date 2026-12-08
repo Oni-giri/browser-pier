@@ -4,5 +4,7 @@
   "PromptForDownloadLocation": false,
   "DnsOverHttpsMode": "off",
   "RestoreOnStartup": 1,
-  "SearchSuggestEnabled": false
+  "SearchSuggestEnabled": false,
+  "BrowserNetworkTimeQueriesEnabled": false,
+  "AlternateErrorPagesEnabled": false
 }
