@@ -375,6 +375,10 @@ func TestOpeningTheApprovalGivesNoControl(t *testing.T) {
 	if strings.Contains(r.body, "/login") || strings.Contains(r.body, "data-offer") {
 		t.Error("the approval page shows the path, or the live view")
 	}
+	// Once its time is up, the page asks how the approval ended.
+	if !strings.Contains(r.body, `data-ending-status="/h/`+token+`/status"`) {
+		t.Error("the approval page doesn't ask its status once its time is up")
+	}
 	for _, path := range []string{"/offer", "/ice", "/chooser"} {
 		method := http.MethodGet
 		if path == "/offer" {
