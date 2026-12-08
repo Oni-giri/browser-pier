@@ -25,7 +25,9 @@ const tokenUsage = `usage:
   browserpier token revoke ID
 
 -vault-fills lets the agent ask you to fill passwords and 2FA codes from
-the vault; each use still needs your approval. Off by default.
+the vault; each use still needs your approval unless you chose Always.
+Off by default. Turning it off, or revoking the token, deletes the
+token's standing approvals (Always).
 
 For setups without the web UI, e.g. docker exec browserpier browserpier token create claude`
 
