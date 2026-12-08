@@ -345,6 +345,7 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	l.human, l.holder = true, holder
 	if l.sess.State == NeedsHelp {
 		l.humanHelpEpoch = l.sess.helpEpoch
+		l.hadHelpEpoch = l.sess.helpEpoch
 	} else {
 		l.humanHelpEpoch = 0
 	}

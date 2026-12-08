@@ -213,6 +213,41 @@ func TestFillsLockedUntilAPersonHadTheBrowser(t *testing.T) {
 	if f.m.FillsLocked(s.ID) {
 		t.Error("still locked after a person had the browser through a handoff")
 	}
+
+	// One a person took over and handed back before it ended unlocks it
+	// too.
+	f.m.LockFills(s.ID)
+	if epoch, err = f.m.OpenHelp(s.ID); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := f.m.TakeControlTurnByLink(s.ID, HandoffHolder("h3"), epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ended, err := f.m.ReleaseTurn(context.Background(), s.ID, gen); err != nil || !ended {
+		t.Fatalf("hand-back: %t, %v", ended, err)
+	}
+	if s, _ := f.m.Get(context.Background(), s.ID); s.HumanControl {
+		t.Fatal("still in control after the hand-back")
+	}
+	if done, err := f.m.EndHandoff(s.ID, epoch); err != nil || done != nil {
+		t.Fatalf("end: %v, %v", done, err)
+	}
+	if f.m.FillsLocked(s.ID) {
+		t.Error("still locked after a person had the browser and handed it back before the handoff ended")
+	}
+
+	// A person's control before the handoff, not for it, doesn't.
+	f.m.LockFills(s.ID)
+	if epoch, err = f.m.OpenHelp(s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.EndHandoff(s.ID, epoch); err != nil {
+		t.Fatal(err)
+	}
+	if !f.m.FillsLocked(s.ID) {
+		t.Error("unlocked by a person who had the browser for an earlier handoff")
+	}
 }
 
 func TestNoteFillKeepsTheOriginApart(t *testing.T) {

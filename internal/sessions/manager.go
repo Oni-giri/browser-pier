@@ -298,6 +298,11 @@ type live struct {
 	// Running. EndHandoff only ends control taken for its own epoch, so
 	// an agent handoff never drops a person's direct takeover.
 	humanHelpEpoch uint64
+	// hadHelpEpoch is the last helpEpoch under which a person took
+	// control, kept once they hand back: a person who had the browser
+	// for a handoff has seen where it is, even if they handed it back
+	// before the handoff ended (EndHandoff, LockFills).
+	hadHelpEpoch uint64
 	// releasing is set while ReleaseControl empties the clipboard, before
 	// human is cleared; humanInputs counts the person's inputs under way
 	// (HumanInput), which it waits for first.
@@ -1960,10 +1965,13 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 		return nil, ErrHandoffEnded
 	}
 	l.lastActivity = m.now() // idle time starts at hand-back
-	if l.human && l.humanHelpEpoch == epoch {
-		// A person had the browser for this handoff: they have seen
-		// where it is, so fills may go on (LockFills).
+	if l.hadHelpEpoch == epoch {
+		// A person had the browser for this handoff, still or before
+		// they handed it back: they have seen where it is, so fills may
+		// go on (LockFills).
 		l.fillsLocked = false
+	}
+	if l.human && l.humanHelpEpoch == epoch {
 		done = m.beginReleaseLocked(l, id)
 	}
 	return done, nil
