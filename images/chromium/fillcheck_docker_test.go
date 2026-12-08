@@ -9,6 +9,7 @@ package chromium
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -88,14 +89,21 @@ func detectorAndChecker(t *testing.T, b *browser, sock string, det *browsertest.
 	det.ResetCDP()
 	reads := 0
 	for start := time.Now(); time.Since(start) < 3*time.Second; reads++ {
-		if _, err := fillcheck.Read(ctx(t, 10), sock); err != nil {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := fillcheck.Read(rctx, sock)
+		cancel()
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	m, w = det.CDPTicks()
+	det.WaitCDPTicks(t, m+25) // and the report batch after the last read
 	t.Logf("checker: %d reads back to back in 3 s; the detector ran %d checks on its main thread and %d in its worker meanwhile, and saw %v", reads, m, w, det.CDPKinds())
 	if k := det.CDPKinds(); len(k) > 0 {
 		t.Errorf("reading back to back, the checker was detected: %v (%v)", k, det.CDPHits())
+	}
+	if a := attachedPages(t, sock); len(a) > 0 {
+		t.Errorf("after reading back to back, attached to %v", a)
 	}
 
 	// Positive controls: Runtime and Page enabled on the page, then on
@@ -103,9 +111,11 @@ func detectorAndChecker(t *testing.T, b *browser, sock string, det *browsertest.
 	for _, workers := range []bool{false, true} {
 		time.Sleep(time.Second) // reports from before come in
 		det.ResetCDP()
-		detach := browsertest.AttachLikePlaywright(t, b.http, "/cdp", workers)
-		det.WaitCDPTicks(t, 25)
-		detach()
+		func() {
+			detach := browsertest.AttachLikePlaywright(t, b.http, "/cdp", workers)
+			defer detach()
+			det.WaitCDPTicks(t, 25)
+		}()
 		got := det.CDPKinds()
 		t.Logf("Playwright-like client (workers %t): the detector saw %v: %v", workers, got, det.CDPHits())
 		if !slices.Contains(got, "prepare-stack@main") {
@@ -166,6 +176,12 @@ func focusCases(t *testing.T, b *browser, sock string, site *fillSite) {
 		if tagOf(kb.URL) != landed {
 			t.Errorf("%s: the checker says the keyboard is %q's, but the keys went to %q", name, tagOf(kb.URL), landed)
 		}
+		if wantPage == "" && !errors.Is(kerr, fillcheck.ErrNoKeyboard) {
+			t.Errorf("%s: the checker says %v, want %v", name, kerr, fillcheck.ErrNoKeyboard)
+		}
+		if wantPage != "" && kerr != nil {
+			t.Errorf("%s: the checker says %v, want %q", name, kerr, wantPage)
+		}
 		if kerr == nil && kb.Active.Editable != inField {
 			t.Errorf("%s: the checker says the focused element is a text field %t, but the keys reached the field %t", name, kb.Active.Editable, inField)
 		}
@@ -174,17 +190,22 @@ func focusCases(t *testing.T, b *browser, sock string, site *fillSite) {
 		}
 	}
 
+	// What takes the keyboard from the page makes it report losing focus.
+	unfocused := func() { site.wait(t, "main", func(s fieldState) bool { return !s.Focused }) }
+
 	check("page focused", "main")
 
 	key("ctrl+l")
+	unfocused()
 	check("1 address bar (ctrl+l)", "")
 	key("Escape")
 	key("Escape")
 	refocus()
 
 	key("ctrl+l")
+	unfocused()
 	b.input(t, "/input/type", fmt.Sprintf(`{"text": %q, "pace": "instant"}`, strings.SplitN(strings.TrimPrefix(site.URL, "http://"), ".", 2)[0]))
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond) // the suggestions show
 	check("2 address bar suggestions", "")
 	key("Escape")
 	key("Escape")
@@ -192,14 +213,14 @@ func focusCases(t *testing.T, b *browser, sock string, site *fillSite) {
 
 	click(640, main.Top+230) // #perm
 	site.waitEvent(t, "asking")
-	time.Sleep(time.Second) // the prompt shows
+	unfocused() // the prompt shows
 	check("3 permission prompt", "")
 	key("Escape")
 	site.waitEvent(t, "notification default")
 	refocus()
 
 	open(t, b, site.URL+"/auth")
-	time.Sleep(1500 * time.Millisecond)
+	signInDialog(t, sock)
 	check("4 HTTP sign-in dialog", "")
 	// Where the keys went: the dialog's Username field. Send it.
 	key("Tab")
@@ -225,7 +246,7 @@ func focusCases(t *testing.T, b *browser, sock string, site *fillSite) {
 		t.Errorf("with the pop-up open, X focus is on a %q window", x.FocusRole)
 	}
 	key("ctrl+w")
-	time.Sleep(time.Second)
+	site.wait(t, "main", func(s fieldState) bool { return s.Focused })
 	t.Logf("pop-up closed: X %s; the opener reports %+v", xLook(t, b), site.state("main"))
 	// The opener gets the keyboard back, on the button that opened the
 	// pop-up, not on its text field.
@@ -239,7 +260,7 @@ func visibleTabsVisual(t *testing.T, b *browser, sock string, site *fillSite) {
 	open(t, b, site.URL+"/field?tag=tab1")
 	tab1 := site.wait(t, "tab1", func(s fieldState) bool { return s.Focused })
 	key("ctrl+t")
-	time.Sleep(500 * time.Millisecond)
+	site.wait(t, "tab1", func(s fieldState) bool { return !s.Visible })
 	open(t, b, site.URL+"/field?tag=tab2")
 	site.wait(t, "tab2", func(s fieldState) bool { return s.Focused })
 	n := 0
@@ -279,7 +300,7 @@ func visibleTabsVisual(t *testing.T, b *browser, sock string, site *fillSite) {
 	t.Logf("pop-up: X %s", xLook(t, b))
 	state("a pop-up from the first tab", "popup")
 	key("ctrl+w")
-	time.Sleep(time.Second)
+	site.wait(t, "tab1", func(s fieldState) bool { return s.Focused })
 	t.Logf("pop-up closed: X %s; the opener reports %+v", xLook(t, b), site.state("tab1"))
 	state("pop-up closed", "tab1")
 }
@@ -414,6 +435,9 @@ func TestFillCheckAPI(t *testing.T) {
 	time.Sleep(600 * time.Millisecond)
 	got2, inField := site.landed("zq2")
 	t.Logf("after Insert: keys typed with xdotool reached %q (its field %t; the field has %q)", got2, inField, site.state("api").Value)
+	if got2 != "" {
+		t.Errorf("after Insert, keys typed with xdotool reached %q", got2)
+	}
 
 	visibleTabsAPI(t, c, sock, site)
 }
@@ -453,7 +477,7 @@ func visibleTabsAPI(t *testing.T, c *cdp.Conn, sock string, site *fillSite) {
 	if err := c.Call(ctx(t, 10), "", "Target.activateTarget", map[string]any{"targetId": first}, nil); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(500 * time.Millisecond)
+	site.wait(t, "api", func(s fieldState) bool { return s.Visible })
 	if v := visible("the first tab activated"); !slices.Equal(v, []string{"api"}) {
 		t.Errorf("with the first tab activated, visible: %v", v)
 	}
@@ -469,8 +493,7 @@ func visibleTabsAPI(t *testing.T, c *cdp.Conn, sock string, site *fillSite) {
 		}
 	}
 	page.Detach()
-	site.wait(t, "popup", func(fieldState) bool { return true })
-	time.Sleep(500 * time.Millisecond)
+	site.wait(t, "popup", func(s fieldState) bool { return s.Visible })
 	v := visible("a pop-up from the first tab")
 	t.Logf("API, a pop-up from the first tab: visible %v", v)
 	if !slices.Contains(v, "popup") {
@@ -592,6 +615,22 @@ func attachedPages(t *testing.T, sock string) []string {
 		}
 	}
 	return out
+}
+
+// signInDialog waits until a tab shows an HTTP sign-in dialog: its
+// document is then Chromium's error page.
+func signInDialog(t *testing.T, sock string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if slices.ContainsFunc(mustRead(t, sock), func(p fillcheck.Page) bool { return p.DocURL == "chrome-error://chromewebdata/" }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no sign-in dialog")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func waitValue(t *testing.T, det *browsertest.Detector, want string) {
