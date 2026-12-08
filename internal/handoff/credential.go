@@ -531,9 +531,9 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 }
 
 // value reads the field's value from the vault: a TOTP's code, at least
-// vault.MinCodeLife from expiry. A value with a control character (a line
-// break would submit the form, a tab move to the next field) or over 256
-// characters is refused.
+// vault.MinCodeLife from expiry. A value that isn't valid UTF-8, has a
+// control character (a line break would submit the form, a tab move to
+// the next field) or is over 256 characters is refused.
 func (s *Service) value(ctx context.Context, itemID string, k fence.CredentialKind) (string, error) {
 	raw, err := s.vault.GetSecret(ctx, itemID, vaultField[k])
 	if err != nil {
@@ -548,8 +548,8 @@ func (s *Service) value(ctx context.Context, itemID string, k fence.CredentialKi
 			return "", errors.New("waiting for a fresh 2FA code was cut short")
 		}
 	}
-	if raw == "" || utf8.RuneCountInString(raw) > 256 || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
-		return "", errors.New("the login's " + fieldWords[k] + " is empty, over 256 characters, or has a line break, a tab or another control character")
+	if raw == "" || !utf8.ValidString(raw) || utf8.RuneCountInString(raw) > 256 || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return "", errors.New("the login's " + fieldWords[k] + " is empty, over 256 characters, not valid text, or has a line break, a tab or another control character")
 	}
 	return raw, nil
 }
@@ -565,7 +565,8 @@ var afterRetry = 300 * time.Millisecond
 //     code units as the value, else failed (it cut the value: maxlength);
 //   - the same origin, another address or the focus elsewhere: the page
 //     moved on after the last key (it submitted itself): filled;
-//   - another origin the login is for: the same, filled;
+//   - another origin the login is for, one the page's address has (not
+//     a sandboxed page's "null"): the same, filled;
 //   - another origin: failed. In Visual mode keys are typed one by one,
 //     and the page may have moved while they were, so where the rest went
 //     is unknown: fills into the browser stop until a person has had it
@@ -592,7 +593,8 @@ func (s *Service) judgeAfter(ctx context.Context, sess sessions.Session, item va
 			return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: t.origin, attention: true}
 		}
 		return filled
-	case after.Origin == t.origin, item.MatchesAny(after.URL):
+	case after.Origin == t.origin,
+		after.Origin != "" && after.Origin != "null" && Origin(after.URL) == after.Origin && item.MatchesAny(after.URL):
 		return filled
 	}
 	moved := t.origin + " → " + printable(after.Origin)

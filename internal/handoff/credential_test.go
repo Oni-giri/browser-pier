@@ -605,8 +605,12 @@ func TestAfterTyping(t *testing.T) {
 			"active": map[string]any{"editable": true, "value_length": 4}}, FillFailed, false},
 		{"submitted on the same site", profiles.ModeVisual, map[string]any{"origin": "https://accounts.example.com", "doc": "https://accounts.example.com/home",
 			"active": map[string]any{"tag": "body"}}, Filled, false},
-		{"submitted to the login's site", profiles.ModeVisual, map[string]any{"origin": "https://accounts.example.com:443", "doc": "https://accounts.example.com/next",
+		{"submitted to another site of the login's", profiles.ModeVisual, map[string]any{"origin": "https://sso.example.com", "doc": "https://sso.example.com/next",
 			"active": map[string]any{}}, Filled, false},
+		{"a sandboxed page at an address of the login's", profiles.ModeVisual, map[string]any{"origin": "null", "doc": "https://sso.example.com/next",
+			"active": map[string]any{}}, FillFailed, true},
+		{"an origin its address doesn't have", profiles.ModeVisual, map[string]any{"origin": "https://evil.example", "doc": "https://sso.example.com/next",
+			"active": map[string]any{}}, FillFailed, true},
 		{"moved to another site while typing", profiles.ModeVisual, map[string]any{"origin": "https://evil.example", "doc": "https://evil.example/",
 			"active": map[string]any{"editable": true, "value_length": 3}}, FillFailed, true},
 		{"moved to another site after the insert", profiles.ModeAPI, map[string]any{"origin": "https://evil.example", "doc": "https://evil.example/",
@@ -614,6 +618,7 @@ func TestAfterTyping(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCredFixture(t, c.mode)
+			f.vault.item.URIs = append(f.vault.item.URIs, vault.URI{Value: "https://sso.example.com"})
 			h, token, err := f.request(fence.CredentialPassword)
 			if err != nil {
 				t.Fatal(err)
@@ -632,7 +637,7 @@ func TestAfterTyping(t *testing.T) {
 			if c.locked {
 				var named bool
 				for _, a := range f.m.Activity(f.sess.ID) {
-					named = named || a.Origin == "https://accounts.example.com → https://evil.example"
+					named = named || a.Origin == "https://accounts.example.com → "+c.after["origin"].(string)
 				}
 				if !named {
 					t.Errorf("the warning doesn't name both origins: %+v", f.m.Activity(f.sess.ID))
@@ -773,6 +778,7 @@ func TestFailedFillsNeverLeakTheValue(t *testing.T) {
 		{"the entrypoint fails to type", func(f *credFixture) { f.page.secret = http.StatusInternalServerError }, "typing the password failed", true},
 		{"a value with a line break", func(f *credFixture) { f.vault.password = credPassword + "\nsubmit" }, "line break", false},
 		{"a value too long to type", func(f *credFixture) { f.vault.password = strings.Repeat(credPassword, 20) }, "over 256 characters", false},
+		{"a value that isn't valid UTF-8", func(f *credFixture) { f.vault.password = credPassword + "\xff" }, "not valid text", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCredFixture(t, profiles.ModeVisual)
