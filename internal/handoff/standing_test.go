@@ -393,6 +393,92 @@ func TestAlwaysForA2FACodeTakesASecondStep(t *testing.T) {
 	}
 }
 
+// TestAForgedAlwaysNeverGetsTheConfirmation: Always for a 2FA code
+// posted without its confirmation where Always isn't offered (Full
+// sign-in, an item that reprompts), or on an approval answered already,
+// is refused as such, never shown the confirmation step.
+func TestAForgedAlwaysNeverGetsTheConfirmation(t *testing.T) {
+	ctx := context.Background()
+	totp := func(f *credFixture) {
+		f.vault.mu.Lock()
+		f.vault.item.HasTOTP = true
+		f.vault.mu.Unlock()
+		f.page.set(func(s, after map[string]any) {
+			s["active"] = map[string]any{"tag": "input", "type": "text", "autocomplete": "one-time-code", "editable": true, "max_length": 6, "rendered": true}
+			after["active"] = map[string]any{"editable": true, "value_length": 6}
+		})
+	}
+	confirmation := "This lets the agent finish a login without you."
+
+	t.Run("an item that reprompts", func(t *testing.T) {
+		f := newCredFixture(t, profiles.ModeVisual)
+		totp(f)
+		f.vault.mu.Lock()
+		f.vault.item.Reprompt = true
+		f.vault.mu.Unlock()
+		h, token, err := f.request(fence.CredentialTOTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.svc.AllowAlways(ctx, h, false); !errors.Is(err, ErrNoAlways) {
+			t.Fatalf("unconfirmed: %v", err)
+		}
+		r := f.answer(f.unlocked(token), token, ChoiceAlways)
+		if r.code != http.StatusConflict || strings.Contains(r.body, confirmation) {
+			t.Fatalf("a forged Always: %d %s", r.code, r.body)
+		}
+		if got, _ := f.svc.Get(ctx, h.ID); got.Choice != "" || got.Status != Pending || f.typedCount() != 0 {
+			t.Fatalf("after: %s %s, typed %d", got.Choice, got.Status, f.typedCount())
+		}
+	})
+
+	t.Run("Full sign-in", func(t *testing.T) {
+		f := newCredFixture(t, profiles.ModeVisual)
+		totp(f)
+		prof, err := f.m.Profiles().Get(ctx, "google")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prof.HandoffPolicy = profiles.PolicySignIn
+		if _, err := f.m.Profiles().Update(ctx, prof); err != nil {
+			t.Fatal(err)
+		}
+		h, _, err := f.request(fence.CredentialTOTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.svc.AllowAlways(ctx, h, false); !errors.Is(err, ErrNoAlways) {
+			t.Fatalf("unconfirmed: %v", err)
+		}
+	})
+
+	t.Run("answered already", func(t *testing.T) {
+		f := newCredFixture(t, profiles.ModeVisual)
+		totp(f)
+		h, token, err := f.request(fence.CredentialTOTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := f.unlocked(token)
+		if r := f.answer(c, token, ChoiceSelf); r.code != http.StatusSeeOther {
+			t.Fatalf("I'll do it myself: %d %s", r.code, r.body)
+		}
+		cur, err := f.svc.Get(ctx, h.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.svc.AllowAlways(ctx, cur, false); !errors.Is(err, ErrChosen) {
+			t.Fatalf("unconfirmed, answered already: %v", err)
+		}
+		if r := f.answer(c, token, ChoiceAlways); r.code != http.StatusSeeOther || strings.Contains(r.body, confirmation) {
+			t.Fatalf("a forged Always after I'll do it myself: %d %s", r.code, r.body)
+		}
+		if got, _ := f.svc.Get(ctx, h.ID); got.Choice != ChoiceSelf || f.typedCount() != 0 || len(f.standing()) != 0 {
+			t.Fatalf("after: %s, typed %d", got.Choice, f.typedCount())
+		}
+	})
+}
+
 // TestAStandingFillChecksAgainBeforeTyping: the value is read first, out
 // of any hold; then whatever may have changed is checked again, under
 // the hold, before anything is typed: a page that moved (another site,

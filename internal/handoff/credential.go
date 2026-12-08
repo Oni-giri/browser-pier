@@ -467,15 +467,19 @@ func (s *Service) AlwaysOffered(ctx context.Context, h Handoff) bool {
 // profile, item, origin, path, field and mode, under which the same
 // request fills at once from then on (standing.go). For a 2FA code,
 // which would let the agent finish a login on its own, the person must
-// have confirmed it, a second step (ErrConfirm without). Where Always
-// isn't offered (AlwaysOffered) it answers ErrNoAlways, and nothing is
-// recorded.
+// have confirmed it, a second step (ErrConfirm without). An approval
+// answered already answers ErrChosen, and one where Always isn't offered
+// (AlwaysOffered) ErrNoAlways, both before the confirmation is asked for,
+// so a forged Always never gets as far as that step; nothing is recorded.
 func (s *Service) AllowAlways(ctx context.Context, h Handoff, confirmed bool) (Handoff, error) {
-	if h.Field == fence.CredentialTOTP && !confirmed {
-		return h, ErrConfirm
+	if h.Status != Pending || h.Choice != "" {
+		return h, ErrChosen
 	}
 	if !s.AlwaysOffered(ctx, h) {
 		return h, ErrNoAlways
+	}
+	if h.Field == fence.CredentialTOTP && !confirmed {
+		return h, ErrConfirm
 	}
 	return s.allow(ctx, h, ChoiceAlways)
 }
