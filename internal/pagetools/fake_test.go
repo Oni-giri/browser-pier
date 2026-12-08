@@ -1,6 +1,7 @@
 package pagetools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -40,15 +41,19 @@ type fnode struct {
 	paint   int
 	// cursor is the node's own cursor ("" inherits its parent's, as the
 	// computed style does; auto at the top).
-	cursor  string
-	value   *string // the DOM snapshot's inputValue
-	kids    []*fnode
-	backend int64
-	parent  *fnode
+	cursor string
+	// position is the computed position ("" for static).
+	position string
+	value    *string // the DOM snapshot's inputValue
+	kids     []*fnode
+	backend  int64
+	parent   *fnode
 
 	// An iframe's document: docURL if it is in the page's process,
 	// remoteURL if out of it (a target of its own, as from another site).
+	// frameDoc is an in-process iframe's whole document (docURL its URL).
 	docURL, remoteURL string
+	frameDoc          *fnode
 }
 
 func box(x, y, w, h float64) *[4]float64 { return &[4]float64{x, y, w, h} }
@@ -115,6 +120,8 @@ type fakeBrowser struct {
 	fails    map[string]string
 	// eval answers isolated-world scripts the fake doesn't know.
 	eval func(tab *ftab, expr string) (any, error)
+	// extract answers extract's page function, given its arguments.
+	extract func(tab *ftab, args []any) (any, error)
 	// challenge is what jsPageInfo reports of a Cloudflare challenge
 	// widget on a page, by URL (PROJ-120); none: null.
 	challenge map[string]map[string]any
@@ -179,6 +186,9 @@ func number(doc *fnode) {
 		next = max(next, n.backend) + 1
 		for _, k := range n.kids {
 			walk(k, n)
+		}
+		if n.frameDoc != nil {
+			walk(n.frameDoc, nil) // a document of its own
 		}
 	}
 	walk(doc, nil)
@@ -418,7 +428,23 @@ func (fb *fakeBrowser) onGlobal(tb *ftab, p map[string]any) (any, error) {
 		fb.mainRuns++
 	}
 	fn := p["functionDeclaration"].(string)
+	if strings.Contains(fn, "/*bp:extract*/") && fb.extract != nil {
+		var args []any
+		raw, _ := p["arguments"].([]any)
+		for _, a := range raw {
+			args = append(args, a.(map[string]any)["value"])
+		}
+		v, err := fb.extract(tb, args)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": map[string]any{"type": "object", "value": v}}, nil
+	}
 	expr := strings.TrimSuffix(strings.TrimPrefix(fn, "function() { return (\n"), "\n); }")
+	if expr == "globalThis" {
+		// A handle on the world's global, as EvalObject gets it.
+		return map[string]any{"result": map[string]any{"type": "object", "objectId": id}}, nil
+	}
 	v, err := fb.evaluate(tb, expr)
 	if err != nil {
 		return nil, err
@@ -469,7 +495,8 @@ func pageText(n *fnode) string {
 	return s
 }
 
-// snapshot is DOMSnapshot.captureSnapshot of tb's document.
+// snapshot is DOMSnapshot.captureSnapshot of tb's document, then the
+// documents of its in-process iframes.
 func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 	names, _ := p["computedStyles"].([]any)
 	var strs []string
@@ -482,97 +509,117 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 		strs = append(strs, v)
 		return idx[v]
 	}
-	var parent, typ, name, value []int
-	var back []int64
-	var attrs [][]int
-	inputIdx, inputVal := []int{}, []int{}
-	subIdx, subVal := []int{}, []int{}
-	var subDocs []any
-	var lnode []int
-	var styles [][]int
-	var bounds [][4]float64
-	var paints []int
-	var walk func(n *fnode, p int, cursor string)
-	walk = func(n *fnode, p int, cursor string) {
-		if n.cursor != "" {
-			cursor = n.cursor
-		}
-		i := len(parent)
-		parent = append(parent, p)
-		switch n.tag {
-		case "#document":
-			typ = append(typ, 9)
-			name = append(name, s("#document"))
-			value = append(value, -1)
-		case "#text":
-			typ = append(typ, 3)
-			name = append(name, s("#text"))
-			value = append(value, s(n.text))
-		default:
-			typ = append(typ, 1)
-			name = append(name, s(strings.ToUpper(n.tag)))
-			value = append(value, -1)
-		}
-		back = append(back, n.backend)
-		var a []int
-		for _, v := range n.attrs {
-			a = append(a, s(v))
-		}
-		attrs = append(attrs, a)
-		if n.value != nil {
-			inputIdx = append(inputIdx, i)
-			inputVal = append(inputVal, s(*n.value))
-		}
-		if n.docURL != "" {
-			// An in-process iframe's document lives in documents[1..].
-			subIdx = append(subIdx, i)
-			subVal = append(subVal, 1+len(subDocs))
-			subDocs = append(subDocs, map[string]any{"documentURL": s(n.docURL)})
-		}
-		if n.box != nil {
-			lnode = append(lnode, i)
-			// The styles asked for, in order, up to the first the fake
-			// doesn't know.
-			var st []int
-		styles:
-			for _, name := range names {
-				v := map[string]string{"display": n.display, "visibility": n.visib, "pointer-events": n.pointer, "z-index": n.zIndex, "cursor": cursor}
-				val, ok := v[name.(string)]
-				switch {
-				case !ok:
-					break styles
-				case val == "":
-					val = "auto"
-				}
-				st = append(st, s(val))
+	var docs []any
+	// build adds a document (root, with its URL and title) and, as it
+	// meets them, its iframes' documents; it returns its index.
+	var build func(root *fnode, url, title, frameID string, scroll [2]float64, top bool) int
+	build = func(root *fnode, url, title, frameID string, scroll [2]float64, top bool) int {
+		at := len(docs)
+		docs = append(docs, nil)
+		var parent, typ, name, value []int
+		var back []int64
+		var attrs [][]int
+		inputIdx, inputVal := []int{}, []int{}
+		subIdx, subVal := []int{}, []int{}
+		var lnode []int
+		var styles [][]int
+		var bounds [][4]float64
+		var paints []int
+		var walk func(n *fnode, p int, cursor string)
+		walk = func(n *fnode, p int, cursor string) {
+			if n.cursor != "" {
+				cursor = n.cursor
 			}
-			styles = append(styles, st)
-			bounds = append(bounds, *n.box)
-			paints = append(paints, n.paint)
+			i := len(parent)
+			parent = append(parent, p)
+			switch n.tag {
+			case "#document":
+				typ = append(typ, 9)
+				name = append(name, s("#document"))
+				value = append(value, -1)
+			case "#text":
+				typ = append(typ, 3)
+				name = append(name, s("#text"))
+				value = append(value, s(n.text))
+			case "#shadow-root":
+				// Laid out by its host (give it no box): innerText, and so
+				// pageText, doesn't see what is in it.
+				typ = append(typ, 11)
+				name = append(name, s("#document-fragment"))
+				value = append(value, -1)
+			default:
+				typ = append(typ, 1)
+				name = append(name, s(strings.ToUpper(n.tag)))
+				value = append(value, -1)
+			}
+			back = append(back, n.backend)
+			var a []int
+			for _, v := range n.attrs {
+				a = append(a, s(v))
+			}
+			attrs = append(attrs, a)
+			if n.value != nil {
+				inputIdx = append(inputIdx, i)
+				inputVal = append(inputVal, s(*n.value))
+			}
+			switch {
+			case n.frameDoc != nil:
+				// An in-process iframe's whole document.
+				subIdx = append(subIdx, i)
+				subVal = append(subVal, build(n.frameDoc, n.docURL, "", "F-"+n.docURL, [2]float64{}, false))
+			case n.docURL != "":
+				// Only its URL.
+				subIdx = append(subIdx, i)
+				subVal = append(subVal, len(docs))
+				docs = append(docs, map[string]any{"documentURL": s(n.docURL)})
+			}
+			if n.box != nil {
+				lnode = append(lnode, i)
+				// The styles asked for, in order, up to the first the fake
+				// doesn't know.
+				var st []int
+			styles:
+				for _, name := range names {
+					v := map[string]string{"display": n.display, "visibility": n.visib, "pointer-events": n.pointer, "z-index": n.zIndex, "cursor": cursor, "position": cmp.Or(n.position, "static")}
+					val, ok := v[name.(string)]
+					switch {
+					case !ok:
+						break styles
+					case val == "":
+						val = "auto"
+					}
+					st = append(st, s(val))
+				}
+				styles = append(styles, st)
+				bounds = append(bounds, *n.box)
+				paints = append(paints, n.paint)
+			}
+			for _, k := range n.kids {
+				walk(k, i, cursor)
+			}
 		}
-		for _, k := range n.kids {
-			walk(k, i, cursor)
+		walk(root, -1, "auto")
+		layout := map[string]any{"nodeIndex": lnode, "styles": styles, "bounds": bounds}
+		if inc, _ := p["includePaintOrder"].(bool); inc {
+			layout["paintOrders"] = paints
 		}
-	}
-	walk(tb.doc, -1, "auto")
-	layout := map[string]any{"nodeIndex": lnode, "styles": styles, "bounds": bounds}
-	if inc, _ := p["includePaintOrder"].(bool); inc {
-		layout["paintOrders"] = paints
-	}
-	if fb.bigDOM > 0 {
-		for len(back) < fb.bigDOM {
-			back = append(back, 0)
+		if top && fb.bigDOM > 0 {
+			for len(back) < fb.bigDOM {
+				back = append(back, 0)
+			}
 		}
+		docs[at] = map[string]any{
+			"documentURL": s(url), "title": s(title), "frameId": s(frameID),
+			"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
+				"backendNodeId": back, "attributes": attrs,
+				"inputValue":           map[string]any{"index": inputIdx, "value": inputVal},
+				"contentDocumentIndex": map[string]any{"index": subIdx, "value": subVal}},
+			"layout":        layout,
+			"scrollOffsetX": scroll[0], "scrollOffsetY": scroll[1],
+		}
+		return at
 	}
-	docs := append([]any{map[string]any{
-		"documentURL": s(tb.url), "title": s(tb.title), "frameId": s("F-" + tb.id),
-		"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
-			"backendNodeId": back, "attributes": attrs,
-			"inputValue":           map[string]any{"index": inputIdx, "value": inputVal},
-			"contentDocumentIndex": map[string]any{"index": subIdx, "value": subVal}},
-		"layout":        layout,
-		"scrollOffsetX": tb.scroll[0], "scrollOffsetY": tb.scroll[1],
-	}}, subDocs...)
+	build(tb.doc, tb.url, tb.title, "F-"+tb.id, tb.scroll, true)
 	return map[string]any{
 		"documents": docs,
 		"strings":   strs,

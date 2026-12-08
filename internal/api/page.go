@@ -23,6 +23,7 @@ func (a *API) registerPageTools(mux Router) {
 	mux.Handle("POST /api/sessions/{id}/navigate", c("navigate", pageTool(a, (*pagetools.Tools).Navigate)))
 	mux.Handle("POST /api/sessions/{id}/act", c("act", pageToolNotice(a, (*pagetools.Tools).Act)))
 	mux.Handle("POST /api/sessions/{id}/wait", t(pageTool(a, (*pagetools.Tools).WaitFor)))
+	mux.Handle("POST /api/sessions/{id}/extract", t(pageTool(a, (*pagetools.Tools).Extract)))
 	mux.Handle("GET /api/sessions/{id}/tabs", t(pageTool(a, (*pagetools.Tools).Tabs)))
 	mux.Handle("POST /api/sessions/{id}/tabs", c("tabs", pageTool(a, (*pagetools.Tools).Tabs)))
 	mux.Handle("POST /api/sessions/{id}/content", t(a.content))

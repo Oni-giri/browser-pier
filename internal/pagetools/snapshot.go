@@ -31,8 +31,9 @@ type SnapshotIn struct {
 
 // Snapshot reads the active tab: its URL and title, then, within the
 // budget, its controls with refs and its text, the open modal first, then
-// what is in view, the main content and the rest. A marker says what was
-// left out.
+// the controls on top of the page (in a fixed box such as a cookie bar,
+// or an open popover), then what is in view, the main content and the
+// rest. A marker says what was left out.
 func (t *Tools) Snapshot(ctx context.Context, s sessions.Session, who Caller, in SnapshotIn) (string, error) {
 	budget := DefaultMaxChars
 	if in.MaxChars != nil {

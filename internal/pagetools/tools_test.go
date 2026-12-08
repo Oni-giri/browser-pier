@@ -991,3 +991,166 @@ func TestUnreachableBrowserHidesSocketPath(t *testing.T) {
 		t.Fatalf("expected raw transport error in server log, got %q", logs.String())
 	}
 }
+
+// fixed is n with position:fixed.
+func fixed(n *fnode) *fnode { n.position = "fixed"; return n }
+
+// lineTierOf is the tier a snapshot lists want in; it fails unless want is
+// listed exactly once.
+func lineTierOf(t *testing.T, out, want string) string {
+	t.Helper()
+	var tier, at string
+	n := 0
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "-- ") && strings.HasSuffix(l, " --") {
+			tier = strings.Trim(l, "- ")
+			continue
+		}
+		if strings.Contains(l, want) {
+			n++
+			at = tier
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%s listed %d times in\n%s", want, n, out)
+	}
+	return at
+}
+
+const overlayTier = "on top of the page"
+
+// A long page's cookie bar, fixed at the bottom of the viewport and last
+// in the document, comes before the 200 controls in view.
+func TestSnapshotPutsAFixedBarFirst(t *testing.T) {
+	f := newFixture(t)
+	var kids []*fnode
+	for i := range 200 {
+		kids = append(kids, el("button", "button", fmt.Sprintf("Item %d", i), box(float64(10+(i%10)*120), float64(10+(i/10)*35), 100, 30)))
+	}
+	bar := fixed(el("div", "", "", box(0, 740, 1280, 60),
+		txt("We use cookies", box(10, 750, 200, 20)),
+		el("button", "button", "Accept", box(900, 750, 100, 30)),
+		el("button", "button", "Reject", box(1010, 750, 100, 30))))
+	kids = append(kids, bar)
+	f.fb.addTab("https://example.com/", el("#document", "RootWebArea", "", box(0, 0, 1280, 800), kids...), true)
+	out := f.mustSnapshot(nil)
+	for _, name := range []string{`button "Accept"`, `button "Reject"`} {
+		if tier := lineTierOf(t, out, name); tier != overlayTier {
+			t.Errorf("%s is %q, not %q:\n%s", name, tier, overlayTier, out)
+		}
+	}
+	if i, j := strings.Index(out, `button "Accept"`), strings.Index(out, `button "Item 0"`); i < 0 || j < 0 || i > j {
+		t.Errorf("Accept doesn't come before the controls in view:\n%s", out)
+	}
+	// Its text stays with the rest of what is in view.
+	out = f.mustSnapshot(new(MaxMaxChars))
+	if tier := lineTierOf(t, out, "We use cookies"); tier != "in view" {
+		t.Errorf("the bar's text is %q:\n%s", tier, out)
+	}
+	checkSent(t, f.fb)
+}
+
+// A fixed header, navigation or banner, and a sticky bar, aren't
+// promoted: they would come first on every page. Neither is a closed
+// popover, which isn't shown at all; an open one is.
+func TestSnapshotOverlayTierLeavesOutBarsAndClosedPopovers(t *testing.T) {
+	f := newFixture(t)
+	sticky := el("div", "", "", box(0, 300, 1280, 40), el("button", "button", "Sticky", box(10, 300, 80, 30)))
+	sticky.position = "sticky"
+	doc := el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
+		fixed(el("header", "banner", "", box(0, 0, 1280, 40), el("button", "button", "In header", box(10, 5, 80, 30)))),
+		fixed(el("nav", "navigation", "", box(0, 40, 1280, 40), el("a", "link", "In nav", box(10, 45, 80, 30)))),
+		// A banner by its role attribute, and one the AX tree alone says.
+		fixed(el("div", "banner", "", box(0, 80, 1280, 40), el("button", "button", "Role attr", box(10, 85, 80, 30))).attr("role", "banner")),
+		fixed(el("div", "banner", "", box(0, 120, 1280, 40), el("button", "button", "AX banner", box(10, 125, 80, 30)))),
+		// A fixed box inside a header: still the header's.
+		el("header", "", "", box(0, 160, 1280, 40), fixed(el("div", "", "", box(0, 160, 300, 40), el("button", "button", "Header menu", box(10, 165, 80, 30))))),
+		sticky,
+		el("div", "", "", box(0, 400, 300, 200), el("button", "button", "Open popover", box(10, 410, 80, 30))).attr("popover", ""),
+		el("div", "", "", nil, el("button", "button", "Closed popover", nil)).attr("popover", "auto"),
+		el("button", "button", "Plain", box(10, 650, 80, 30)),
+	)
+	f.fb.addTab("https://example.com/", doc, true)
+	out := f.mustSnapshot(nil)
+	for _, name := range []string{"In header", "In nav", "Role attr", "AX banner", "Header menu", "Sticky", "Plain"} {
+		if tier := lineTierOf(t, out, `"`+name+`"`); tier != "in view" {
+			t.Errorf("%s is %q, not in view:\n%s", name, tier, out)
+		}
+	}
+	if tier := lineTierOf(t, out, `"Open popover"`); tier != overlayTier {
+		t.Errorf("the open popover is %q:\n%s", tier, out)
+	}
+	if strings.Contains(out, "Closed popover") {
+		t.Errorf("a closed popover is listed:\n%s", out)
+	}
+}
+
+// A box gives the overlay tier at most maxOverlayPerBox controls, all
+// boxes maxOverlay together; the rest are in view, each listed once, and
+// what is left out is counted right.
+func TestSnapshotOverlayTierCaps(t *testing.T) {
+	f := newFixture(t)
+	var kids []*fnode
+	name := func(b, i int) string { return fmt.Sprintf("Box%d-%d", b, i) }
+	for b := range 3 {
+		var buttons []*fnode
+		for i := range 12 {
+			buttons = append(buttons, el("button", "button", name(b, i), box(float64(10+i*100), float64(10+b*50), 90, 30)))
+		}
+		kids = append(kids, fixed(el("div", "", "", box(0, float64(b*50), 1280, 45), buttons...)))
+	}
+	f.fb.addTab("https://example.com/", el("#document", "RootWebArea", "", box(0, 0, 1280, 800), kids...), true)
+	out := f.mustSnapshot(new(MaxMaxChars))
+	overlay := 0
+	for b := range 3 {
+		for i := range 12 {
+			tier := lineTierOf(t, out, `"`+name(b, i)+`"`)
+			want := "in view"
+			if i < maxOverlayPerBox && b*maxOverlayPerBox+i < maxOverlay {
+				want = overlayTier
+			}
+			if tier != want {
+				t.Errorf("%s is %q, want %q", name(b, i), tier, want)
+			}
+			if tier == overlayTier {
+				overlay++
+			}
+		}
+	}
+	if overlay != maxOverlay {
+		t.Errorf("%d controls on top of the page, want %d", overlay, maxOverlay)
+	}
+	// A small budget: the omitted count is each control once.
+	small := 400
+	out = f.mustSnapshot(&small)
+	m := regexp.MustCompile(`…\((\d+) controls omitted; use find\)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no omission marker:\n%s", out)
+	}
+	if shown := len(refRE.FindAllString(envelope(t, out).content, -1)); fmt.Sprint(36-shown) != m[1] {
+		t.Errorf("shown %d of 36 controls, marker says %s omitted:\n%s", shown, m[1], out)
+	}
+}
+
+// The open modal still comes first; a fixed box inside it is the modal's.
+func TestSnapshotModalBeforeOverlay(t *testing.T) {
+	f := newFixture(t)
+	doc := el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
+		el("button", "button", "Page", box(10, 10, 80, 30)),
+		fixed(el("div", "", "", box(0, 740, 1280, 60), el("button", "button", "Bar", box(10, 750, 80, 30)))),
+		fixed(el("dialog", "dialog", "Sign in", box(300, 200, 400, 300),
+			fixed(el("div", "", "", box(300, 450, 400, 40), el("button", "button", "Close", box(310, 455, 80, 30)))),
+		).with(func(n *fnode) { n.props = map[string]string{"modal": "true"} })),
+	)
+	f.fb.addTab("https://example.com/", doc, true)
+	out := f.mustSnapshot(nil)
+	order := []string{"-- in the open dialog --", `button "Close"`, "-- " + overlayTier + " --", `button "Bar"`, "-- in view --", `button "Page"`}
+	at := 0
+	for _, w := range order {
+		i := strings.Index(out[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in\n%s", w, out)
+		}
+		at += i
+	}
+}

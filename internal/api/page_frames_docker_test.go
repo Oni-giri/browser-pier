@@ -61,3 +61,41 @@ func TestPageToolsConsentFrame(t *testing.T) {
 		t.Error("the covered button was clicked")
 	}
 }
+
+// TestContentAndWaitReadSameProcessFrames: page_content renders an
+// iframe in the page's process (srcdoc, same origin) in its place, a
+// nested one too, and not a hidden one; wait_for sees text a script puts
+// in one; snapshot still lists it as one line.
+func TestContentAndWaitReadSameProcessFrames(t *testing.T) {
+	a := newRealAPI(t)
+	base := servePages(t, map[string]string{
+		"/framed": `<!doctype html><title>Framed</title><h1>Article</h1>
+<iframe id="f" width="400" height="300" srcdoc="<h2>Comments</h2><p>FRAME-TEXT</p><p style='display:none'>FRAME-HIDDEN</p><iframe srcdoc='<p>NESTED-FRAME-TEXT</p>'></iframe>"></iframe>
+<iframe style="display:none" srcdoc="<p>HIDDEN-FRAME-TEXT</p>"></iframe>
+<p>After the frames.</p>
+<script>setTimeout(() => { const d = document.getElementById('f').contentDocument; d.body.insertAdjacentHTML('beforeend', '<p>FRAME-LATER</p>'); }, 1200);</script>`,
+	})
+	s := a.startAPIBrowser(t, "fr")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/framed"})
+	md := a.contentText(s.ID, map[string]any{"format": "markdown"})
+	for _, want := range []string{"# Article", "## Comments", "FRAME-TEXT", "NESTED-FRAME-TEXT", "After the frames."} {
+		if !inFence(md, want) {
+			t.Errorf("markdown: %q isn't in the fence:\n%s", want, md)
+		}
+	}
+	for _, gone := range []string{"FRAME-HIDDEN", "HIDDEN-FRAME-TEXT"} {
+		if strings.Contains(md, gone) {
+			t.Errorf("markdown has %s:\n%s", gone, md)
+		}
+	}
+	out := a.mustTool(s.ID, "wait", map[string]any{"text": "frame-later", "timeout_ms": 5000})
+	if !strings.HasPrefix(out, "waited ") {
+		t.Errorf("wait for text in the frame: %q", out)
+	}
+	if out := a.mustTool(s.ID, "wait", map[string]any{"text": "hidden-frame-text", "timeout_ms": 500}); !strings.HasPrefix(out, "timed out") {
+		t.Errorf("hidden frame: %q", out)
+	}
+	if snap := a.mustTool(s.ID, "snapshot", nil); !strings.Contains(snap, " (not read)") || strings.Contains(snap, "FRAME-TEXT") {
+		t.Errorf("snapshot:\n%s", snap)
+	}
+}

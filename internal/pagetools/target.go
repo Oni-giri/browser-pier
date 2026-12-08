@@ -321,7 +321,7 @@ func (c *call) readTarget(ctx context.Context, t target) (*targetRead, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(d.s.Documents[0].Nodes.BackendNodeID) > maxDOMNodes {
+	if len(d.doc().Nodes.BackendNodeID) > maxDOMNodes {
 		return nil, errTargetTooLarge
 	}
 	nodes, err := c.readAX(ctx)
@@ -408,7 +408,7 @@ func visibleElement(n *axNode, d *dom) (int, bool) {
 		return 0, false
 	}
 	ni, ok := d.byBack[n.Backend]
-	if !ok || d.s.Documents[0].Nodes.NodeType[ni] != 1 {
+	if !ok || d.doc().Nodes.NodeType[ni] != 1 {
 		return 0, false
 	}
 	if _, shown := d.shown(ni); !shown {
@@ -442,7 +442,7 @@ func matchRole(ctx context.Context, t target, nodes []axNode, d *dom, r *targetR
 // target for those would match the whole page.
 func matchGeneric(t target, d *dom, gs *generics, r *targetRead) {
 	for _, ni := range gs.order {
-		cd := candidate{backend: d.s.Documents[0].Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
+		cd := candidate{backend: d.doc().Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
 		r.near = append(r.near, cd)
 		if !t.hasName || strings.Contains(fold(collapse(cd.name)), t.name) {
 			r.matches = append(r.matches, cd)
@@ -542,7 +542,7 @@ func matchText(ctx context.Context, t target, nodes []axNode, d *dom, gs *generi
 		}
 	}
 	genericCand := func(ni int) candidate {
-		return candidate{backend: d.s.Documents[0].Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
+		return candidate{backend: d.doc().Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
 	}
 	err := axWalk(ctx, nodes, func(n *axNode) bool {
 		role := n.Role.String()
@@ -573,7 +573,7 @@ func matchText(ctx context.Context, t target, nodes []axNode, d *dom, gs *generi
 				}
 			}
 			s := n.Name.String()
-			if doc := d.s.Documents[0].Nodes; doc.NodeType[ni] == 3 {
+			if doc := d.doc().Nodes; doc.NodeType[ni] == 3 {
 				s = d.str(doc.NodeValue[ni])
 			}
 			pt.add(cutBytes(s, maxNodeText), d.block(ni))

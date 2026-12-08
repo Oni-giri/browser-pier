@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,7 @@ var toolArgs = map[string]map[string]any{
 	"snapshot":         {"session_id": "s1"},
 	"visual_snapshot":  {"session_id": "s1", "query": "x"},
 	"find":             {"session_id": "s1", "text": "x"},
+	"extract":          {"session_id": "s1", "schema": map[string]any{"title": "h1"}},
 	"navigate":         {"session_id": "s1", "url": "https://example.com/"},
 	"act":              {"session_id": "s1", "steps": []map[string]any{{"action": "click", "ref": "a1"}}},
 	"wait_for":         {"session_id": "s1", "text": "x", "timeout_ms": 100},
@@ -77,11 +79,14 @@ type leakyAPI struct {
 	calls int
 	ok    bool   // answer 200 with the secret in every field, not an error
 	text  string // if set, the answer's text instead of the secret
+	body  string // the last request's body
 }
 
-func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
 	l.mu.Lock()
 	l.calls++
+	l.body = string(body)
 	ok := l.ok
 	l.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")

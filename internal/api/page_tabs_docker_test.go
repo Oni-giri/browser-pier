@@ -181,6 +181,8 @@ func TestPageToolsStayQuiet(t *testing.T) {
 		// (PROJ-122).
 		{"wait", map[string]any{"load": true, "timeout_ms": 300}, nil},
 		{"tabs", map[string]any{}, nil},
+		// extract reads by selector in the isolated world.
+		{"extract", map[string]any{"schema": map[string]any{"heading": "h1", "links": []any{"a@href"}, "fields": []any{"input@title"}}}, nil},
 	}
 	// Each batch goes through w.Quiet, which tells a busy machine's
 	// console-slow from one the calls cause with a control batch.

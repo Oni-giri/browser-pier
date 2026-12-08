@@ -21,6 +21,7 @@ var pageTools = map[string]map[string]any{
 	"act":      {"steps": []any{map[string]any{"action": "press", "keys": "Enter"}}},
 	"wait_for": {"text": "x"},
 	"tabs":     {},
+	"extract":  {"schema": map[string]any{"title": "h1"}},
 }
 
 func TestPageToolsAreAPIModeOnly(t *testing.T) {
@@ -170,5 +171,31 @@ func TestActStepsMatchREST(t *testing.T) {
 	var st pagetools.Step
 	if err := json.Unmarshal(raw, &st); err != nil || st.CoverWaitMS == nil || *st.CoverWaitMS != 0 {
 		t.Errorf("cover_wait_ms 0 became %s", raw)
+	}
+}
+
+// TestExtractKeepsTheSchemasOrder: extract's schema reaches the API as the
+// agent wrote it, so the answer's fields come in the agent's order.
+func TestExtractKeepsTheSchemasOrder(t *testing.T) {
+	cs, api := leakyServer(t, true)
+	api.mu.Lock()
+	api.ok = true
+	api.mu.Unlock()
+	args := json.RawMessage(`{"session_id": "s1", "schema": {"zeta": "h1", "alpha": ["li", {"b": "a@href", "a": "span"}]}}`)
+	if _, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "extract", Arguments: args}); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	body := api.body
+	api.mu.Unlock()
+	var sent struct {
+		Schema json.RawMessage `json:"schema"`
+	}
+	if err := json.Unmarshal([]byte(body), &sent); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	compact := strings.Join(strings.Fields(string(sent.Schema)), "")
+	if compact != `{"zeta":"h1","alpha":["li",{"b":"a@href","a":"span"}]}` {
+		t.Errorf("the API got %s", sent.Schema)
 	}
 }

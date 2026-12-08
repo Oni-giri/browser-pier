@@ -324,7 +324,7 @@ func linkParents(items []item, d *dom) {
 	}
 	// near[n] is the nearest item at or above node n, plus one; 0 not
 	// known yet, -1 none.
-	near := make([]int32, len(d.s.Documents[0].Nodes.ParentIndex))
+	near := make([]int32, len(d.doc().Nodes.ParentIndex))
 	nearest := func(n int) int {
 		var path []int
 		res := -1
