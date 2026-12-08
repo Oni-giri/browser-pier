@@ -410,13 +410,13 @@ func (s *Sources) Downloads(_ context.Context, sess sessions.Session) ([]session
 }
 
 // cleanName is a download's name on one line, without what a reader
-// wouldn't see, at most maxFileName bytes.
+// wouldn't see, at most maxFileName bytes, a cut one's "…" included.
 func cleanName(name string) string {
 	name = strings.Join(strings.Fields(fence.Clean(name)), " ")
 	if len(name) <= maxFileName {
 		return name
 	}
-	cut := maxFileName
+	cut := maxFileName - len("…")
 	for cut > 0 && !utf8.RuneStart(name[cut]) {
 		cut--
 	}

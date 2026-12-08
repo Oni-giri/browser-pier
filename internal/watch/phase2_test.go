@@ -94,7 +94,7 @@ func TestDownloads(t *testing.T) {
 	var names []string
 	for _, f := range got {
 		names = append(names, f.Name)
-		if len(f.Name) > maxFileName+len("…") || !utf8.ValidString(f.Name) {
+		if len(f.Name) > maxFileName || !utf8.ValidString(f.Name) {
 			t.Errorf("name too long or cut mid-character: %q", f.Name)
 		}
 	}

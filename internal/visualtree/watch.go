@@ -75,13 +75,35 @@ func ParseElement(s string) (Element, error) {
 	if rest == "" || (rest[0] != '"' && rest[0] != '\'') {
 		return Element{}, bad
 	}
-	q := rest[0]
-	end := strings.IndexByte(rest[1:], q)
-	if end < 0 || strings.TrimSpace(rest[end+2:]) != "]" {
+	name, rest, ok := unquote(rest)
+	if !ok || strings.TrimSpace(rest) != "]" {
 		return Element{}, bad
 	}
-	e.name, e.hasName = strings.ToLower(clean(strings.TrimSuffix(rest[1:end+1], "…"))), true
+	// As the page tools compare a name: without a trailing "…", a
+	// snapshot's mark of a cut one.
+	e.name, e.hasName = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(clean(name), "…"))), true
 	return e, nil
+}
+
+// unquote reads a quoted string at the start of s (its first byte is the
+// quote, " or '), where a backslash escapes the next character, as a
+// snapshot writes \" in a name, and returns the rest after the closing
+// quote: the page tools' reading of a target's name.
+func unquote(s string) (v, rest string, ok bool) {
+	q := s[0]
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '\\' && i+1 < len(s):
+			i++
+			b.WriteByte(s[i])
+		case c == q:
+			return b.String(), s[i+1:], true
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return "", "", false
 }
 
 // matches reports whether node n is a visible element e names: visible

@@ -261,16 +261,17 @@ func (n *Notifier) enqueue(kind Kind, profile string, p payload, live func() boo
 			"limit", FloodLimit, "window", FloodWindow.String())
 		return false
 	}
-	n.mu.Unlock()
+	// Sent with n.mu held, without waiting, so no other event is queued
+	// between the half-full check above and this one.
 	body := p.marshal()
 	select {
 	case n.queue <- delivery{kind: kind, id: p.ID, profile: profile, body: body, gen: gen, live: live}:
+		n.mu.Unlock()
 	default:
 		if n.flood[kind] != nil {
-			n.mu.Lock()
 			n.giveFloodSlot(kind, profile)
-			n.mu.Unlock()
 		}
+		n.mu.Unlock()
 		n.log.Warn("webhook event dropped: the queue is full", "event", kind, "id", p.ID, "profile", profile)
 		return false
 	}
