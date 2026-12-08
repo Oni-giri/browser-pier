@@ -45,6 +45,7 @@ const (
 	Credential Reason = "credential"
 )
 
+//nolint:gosec // reasons' labels, not credentials
 var reasons = map[Reason]string{
 	SensitiveInput: "Sign-in or payment", Captcha: "CAPTCHA", FileUpload: "File upload", Review: "Review", ManualStep: "Manual step",
 	Credential: "Login from the vault",

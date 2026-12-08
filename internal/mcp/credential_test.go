@@ -19,7 +19,9 @@ func (mcpVault) Configured(context.Context) bool { return true }
 func (mcpVault) Summary(_ context.Context, id string) (vault.ItemSummary, error) {
 	return vault.ItemSummary{ID: id, Name: "Bank (private)", URIs: []vault.URI{{Value: "https://bank.example"}}, HasUsername: true, HasPassword: true}, nil
 }
-func (mcpVault) GetSecret(context.Context, string, vault.Field) (string, error) { return "never-asked", nil }
+func (mcpVault) GetSecret(context.Context, string, vault.Field) (string, error) {
+	return "never-asked", nil
+}
 
 func TestFillCredentialTool(t *testing.T) {
 	f := newFixture(t)

@@ -222,7 +222,7 @@ func (s *Service) ready(sess sessions.Session, waiting bool) error {
 	switch {
 	case !waiting && sess.State == sessions.NeedsHelp:
 		return ErrOpen
-	case sess.State != sessions.Running && !(waiting && sess.State == sessions.NeedsHelp):
+	case sess.State != sessions.Running && (!waiting || sess.State != sessions.NeedsHelp):
 		return refuse(http.StatusConflict, "the browser isn't running")
 	case sess.HumanControl:
 		return refuse(http.StatusConflict, "a person has this browser; wait until they hand it back")
