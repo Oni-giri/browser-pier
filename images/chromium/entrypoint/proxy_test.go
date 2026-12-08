@@ -214,6 +214,15 @@ func localRefusal(ip, name string, port int) *egressRefusal {
 	return &egressRefusal{class: classLocal, ip: netip.MustParseAddr(ip), name: name, port: port}
 }
 
+// A refusalLog's zero value is ready to use.
+func TestRefusalLogZeroValue(t *testing.T) {
+	var l refusalLog
+	l.add(localRefusal("192.168.1.20", "", 80))
+	if len(l.local) != 1 || l.local[0].LastSeen.IsZero() {
+		t.Errorf("%+v", l.local)
+	}
+}
+
 func TestRefusalLogKeepsLocalAddresses(t *testing.T) {
 	l := refusalLog{now: tickingClock()}
 	l.add(localRefusal("192.168.1.20", "", 80))

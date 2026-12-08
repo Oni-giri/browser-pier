@@ -62,7 +62,6 @@ func newForwarder(upstream *url.URL, policy egressPolicy, log *slog.Logger) (*fo
 	}
 	return &forwarder{
 		upstream: upstream, policy: policy, dialer: net.Dialer{Timeout: 15 * time.Second}, log: log,
-		refusals: refusalLog{now: time.Now},
 		lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
@@ -563,7 +562,7 @@ type refusedAddr struct {
 // page probing loopback can't push out what the admin could act on.
 type refusalLog struct {
 	mu  sync.Mutex
-	now func() time.Time
+	now func() time.Time // time.Now when nil
 	// local is least recently refused first; the first goes when full.
 	local []refusedAddr
 	// evicted counts the addresses pushed out of local. One pushed out,
@@ -580,6 +579,9 @@ func (l *refusalLog) add(r *egressRefusal) {
 		l.always++
 		l.lastAlways = cutName(r.target())
 		return
+	}
+	if l.now == nil {
+		l.now = time.Now
 	}
 	now, ip := l.now(), r.ip.String()
 	e := refusedAddr{IP: ip, FirstSeen: now}
