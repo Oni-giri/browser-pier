@@ -77,17 +77,18 @@ func (b e2eBackend) GetSecret(_ context.Context, _ string, f vault.Field) (strin
 type fillSite struct {
 	URL string
 	// foreign is the origin /foreign's form posts to.
-	foreign string
-	mu      sync.Mutex
-	typed   map[string]string // the field's last value, by page
-	focus   map[string]bool   // pages whose field had the focus
+	foreign  string
+	mu       sync.Mutex
+	typed    map[string]string // the field's last value, by page
+	domFocus map[string]bool   // pages whose field was activeElement
+	winFocus map[string]bool   // pages whose field had window/keyboard focus
 }
 
 // newFillSite serves the site on every interface; host is how the browser
 // container reaches this machine (browsertest.SiteHost).
 func newFillSite(t *testing.T, host, foreign string) *fillSite {
 	t.Helper()
-	s := &fillSite{foreign: foreign, typed: map[string]string{}, focus: map[string]bool{}}
+	s := &fillSite{foreign: foreign, typed: map[string]string{}, domFocus: map[string]bool{}, winFocus: map[string]bool{}}
 	ln, err := net.Listen("tcp", ":0") //nolint:gosec // the browser container reaches it over the bridge
 	if err != nil {
 		t.Fatal(err)
@@ -106,13 +107,19 @@ func fillPage(typ, autocomplete, action string) string {
 <p id="echo" style="position:fixed;left:0;bottom:0;margin:0;z-index:1"></p>
 <script>
 const f = document.getElementById('f'), here = location.pathname;
-const focused = () => fetch('/focus?p=' + encodeURIComponent(here), {method: 'POST'});
+const reportFocus = () => {
+  if (document.activeElement !== f) return;
+  const win = document.hasFocus() ? '1' : '0';
+  fetch('/focus?p=' + encodeURIComponent(here) + '&win=' + win, {method: 'POST'});
+};
 f.focus();
-// Only once the page itself has the keyboard: autofocus moves the focus
-// to the field while the address bar may still have it.
-f.addEventListener('focus', () => { if (document.hasFocus()) focused(); });
-window.addEventListener('focus', () => { if (document.activeElement === f && document.hasFocus()) focused(); });
-if (document.activeElement === f && document.hasFocus()) focused();
+// Report DOM focus (enough for API mode) and window/keyboard focus (needed
+// for Visual mode, including clicks on an already-autofocused input).
+f.addEventListener('focus', reportFocus);
+f.addEventListener('mousedown', () => setTimeout(reportFocus, 0));
+f.addEventListener('click', reportFocus);
+window.addEventListener('focus', reportFocus);
+reportFocus();
 f.addEventListener('input', () => {
   document.getElementById('echo').textContent = 'You typed: ' + f.value;
   f.setAttribute('data-v', f.value);
@@ -143,8 +150,12 @@ func (s *fillSite) serve(t *testing.T, ln net.Listener) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /focus", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Query().Get("p")
 		s.mu.Lock()
-		s.focus[r.URL.Query().Get("p")] = true
+		s.domFocus[p] = true
+		if r.URL.Query().Get("win") == "1" {
+			s.winFocus[p] = true
+		}
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -160,10 +171,16 @@ func (s *fillSite) typedOn(path string) string {
 	return s.typed[path]
 }
 
-func (s *fillSite) focused(path string) bool {
+func (s *fillSite) domFocused(path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.focus[path]
+	return s.domFocus[path]
+}
+
+func (s *fillSite) winFocused(path string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.winFocus[path]
 }
 
 // waitTyped waits for the field of the page at path to hold want.
@@ -242,14 +259,13 @@ func (v *vaultFills) open(t *testing.T, site *fillSite, path string) {
 		page = "/login" // the frame's own page says it has the focus
 	}
 	site.mu.Lock()
-	delete(site.focus, page)
+	delete(site.domFocus, page)
+	delete(site.winFocus, page)
 	site.mu.Unlock()
 	if v.s.Mode == "api" {
 		v.a.mustTool(v.s.ID, "navigate", map[string]string{"url": u})
-		// The page's own f.focus() (a frame's, for /frame) may land after
-		// navigate answers. A page that never says so is checked all the
-		// same: in API mode the fill's check doesn't need hasFocus.
-		for deadline := time.Now().Add(5 * time.Second); !site.focused(page); time.Sleep(100 * time.Millisecond) {
+		// Wait for the page's (or frame's) f.focus() to land before checking.
+		for deadline := time.Now().Add(5 * time.Second); !site.domFocused(page); time.Sleep(50 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Logf("%s's field didn't say it had the focus", path)
 				break
@@ -258,7 +274,7 @@ func (v *vaultFills) open(t *testing.T, site *fillSite, path string) {
 		return
 	}
 	v.a.openVisually(t, v.s.ID, u)
-	for deadline := time.Now().Add(20 * time.Second); !site.focused(page); time.Sleep(500 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); !site.winFocused(page); time.Sleep(500 * time.Millisecond) {
 		if code, msg := v.a.computerTool(v.s.ID, map[string]any{"action": "click", "x": 640, "y": 400, "pace": "instant"}); code != http.StatusNoContent && code != http.StatusOK {
 			t.Fatalf("click: %d %s", code, msg)
 		}
