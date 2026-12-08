@@ -514,6 +514,7 @@ body.full-open{overflow:hidden}
 .refusal-sum p{margin:0}
 .log+.refusal-sum{margin-top:2px;padding-top:10px;border-top:1px solid var(--line-soft)}
 .log-title{color:var(--ink);overflow-wrap:anywhere;quotes:"“" "”"}
+.log-origin{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;font-size:12px;color:var(--ink-2)}
 
 /* Activity log page (PROJ-158) */
 .log-page{display:grid;gap:14px;max-width:880px}

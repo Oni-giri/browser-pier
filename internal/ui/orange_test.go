@@ -61,6 +61,8 @@ var (
 		},
 		"../handoff/handoff.html": {
 			lit(`<span class="pill help plain">{{.Reason}}</span>`),
+			// The credential approval's own: the person is asked.
+			lit(`<span class="pill help plain">{{$.Reason}}</span>`),
 		},
 		"static/app.js": {
 			lit(`document.body.classList.toggle("has-help", !!$(".chip-help", e.target))`),
