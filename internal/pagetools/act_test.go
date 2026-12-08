@@ -68,7 +68,8 @@ func (f *fixture) refs() map[string]string {
 	f.t.Helper()
 	out := f.mustSnapshot(new(MaxMaxChars))
 	refs := map[string]string{}
-	for _, m := range regexp.MustCompile(`(?m)^([a-z][a-z0-9]e[0-9]+) \S+ "([^"]*)"`).FindAllStringSubmatch(out, -1) {
+	// A line in an iframe starts with the iframe's ref: [in a7e3] a7e4 button "Post".
+	for _, m := range regexp.MustCompile(`(?m)^(?:\[in [a-z][a-z0-9]e[0-9]+\] )?([a-z][a-z0-9]e[0-9]+) \S+ "([^"]*)"`).FindAllStringSubmatch(out, -1) {
 		refs[m[2]] = m[1]
 	}
 	return refs

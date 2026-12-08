@@ -43,6 +43,14 @@ type fakeInput struct {
 	events   []string
 	mouse    []mouseEvent // the mouse events, with where they were
 	released int          // objects released
+	hits     []hitAt      // the hit tests, with where they looked
+}
+
+// hitAt is a hit test on a node (by name) at a point in its document's
+// viewport.
+type hitAt struct {
+	name string
+	x, y float64
 }
 
 type mouseEvent struct {
@@ -50,6 +58,7 @@ type mouseEvent struct {
 	x, y float64
 }
 
+// node finds a node of tb's page, in its in-process iframes' documents too.
 func (fb *fakeBrowser) node(tb *ftab, backend int64) *fnode {
 	var found *fnode
 	var walk func(n *fnode)
@@ -60,9 +69,57 @@ func (fb *fakeBrowser) node(tb *ftab, backend int64) *fnode {
 		for _, k := range n.kids {
 			walk(k)
 		}
+		if n.frameDoc != nil {
+			walk(n.frameDoc)
+		}
 	}
 	walk(tb.doc)
 	return found
+}
+
+// frameOrigin is where iframe o's frame's viewport starts in the top
+// frame's viewport: its box and inset, and those of the iframes it is in
+// (the fake's viewports don't scroll).
+func frameOrigin(o *fnode) (x, y float64) {
+	for ; o != nil; o = ownerOf(o) {
+		x, y = x+o.box[0]+o.inset, y+o.box[1]+o.inset
+	}
+	return x, y
+}
+
+// within says whether node n is in document doc's tree, in its iframes'
+// documents too.
+func within(n, doc *fnode) bool {
+	for n != nil {
+		top := n
+		for top.parent != nil {
+			top = top.parent
+		}
+		if top == doc {
+			return true
+		}
+		n = top.owner
+	}
+	return false
+}
+
+// ownerOf is the iframe whose document node n is in, nil for the top one.
+func ownerOf(n *fnode) *fnode {
+	for n.parent != nil {
+		n = n.parent
+	}
+	return n.owner
+}
+
+// worldDoc is the document a world is in: the iframe owning it, nil for
+// the top document.
+func worldDoc(tb *ftab, world string) *fnode {
+	rest := strings.TrimPrefix(world, tb.id+"/"+tb.loader)
+	id, _, framed := strings.Cut(strings.TrimPrefix(rest, "/"), "@")
+	if !framed {
+		return nil
+	}
+	return frameOwner(tb.doc, id)
 }
 
 func objID(n *fnode) string { return "obj-" + strconv.FormatInt(n.backend, 10) }
@@ -156,6 +213,9 @@ func (fb *fakeBrowser) dom(tb *ftab, m cdptest.Message, p map[string]any) (any, 
 		if bh := fb.behave[n]; bh != nil && bh.quads != nil {
 			return map[string]any{"quads": bh.quads}, true, nil
 		}
+		// In the top frame's viewport, as Chromium gives an iframe's nodes'.
+		ox, oy := frameOrigin(ownerOf(n))
+		b[0], b[1] = b[0]+ox, b[1]+oy
 		return map[string]any{"quads": [][]float64{{b[0], b[1], b[0] + b[2], b[1], b[0] + b[2], b[1] + b[3], b[0], b[1] + b[3]}}}, true, nil
 	case "DOM.focus":
 		n := backend()
@@ -180,6 +240,10 @@ func (fb *fakeBrowser) dom(tb *ftab, m cdptest.Message, p map[string]any) (any, 
 			}
 			g, _ := as[0].(map[string]any)["objectId"].(string)
 			if !strings.Contains(g, "/"+tb.id+"/"+tb.loader) || strings.HasSuffix(g, "/main") {
+				return nil, true, cdptest.Error{Message: "Argument should belong to the same JavaScript world as target object"}
+			}
+			// A node is resolved in its own document's world only.
+			if parts := strings.SplitN(g, "/", 3); len(parts) == 3 && (!fb.worldLive(tb, parts[2]) || worldDoc(tb, parts[2]) != ownerOf(n)) {
 				return nil, true, cdptest.Error{Message: "Argument should belong to the same JavaScript world as target object"}
 			}
 			return value(true), true, nil
@@ -311,6 +375,9 @@ func (fb *fakeBrowser) function(tb *ftab, n *fnode, p map[string]any) (any, bool
 	case "connected":
 		return value(!fb.removed[n]), true, nil
 	case "hittest":
+		if len(args) >= 2 {
+			in.hits = append(in.hits, hitAt{n.name, args[0].(float64), args[1].(float64)})
+		}
 		bh.hits++
 		if bh.onHit != nil {
 			bh.onHit(bh.hits)
@@ -335,7 +402,11 @@ func (fb *fakeBrowser) function(tb *ftab, n *fnode, p map[string]any) (any, bool
 		}
 		return value(*bh.dialog), true, nil
 	case "focused":
-		return value(in.focused == n), true, nil
+		// An iframe is its document's active element while the focus is
+		// in its frame.
+		return value(in.focused == n || n.frameDoc != nil && in.focused != nil && within(in.focused, n.frameDoc)), true, nil
+	case "frameorigin":
+		return value(map[string]any{"x": n.box[0] + n.inset, "y": n.box[1] + n.inset}), true, nil
 	case "active":
 		if in.focused == nil {
 			return map[string]any{"result": map[string]any{"type": "object", "subtype": "null", "value": nil}}, true, nil

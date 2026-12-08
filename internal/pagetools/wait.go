@@ -333,20 +333,27 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 		// Gone during the wait. Another document in the tab never brings
 		// it back; a node taken out of this one may be put back.
 		k, lerr := c.st.refs.lookup(in.Ref)
-		moved := lerr != nil || k.loader != c.loader || k.frame != c.frame
+		moved := lerr != nil || c.docGone(ctx, k)
 		return waitCheck{now: in.Ref + " is gone (the page changed)", gone: moved}, nil
 	}
 	if err != nil {
 		return waitCheck{}, err
 	}
-	var visible bool
-	if err := c.callOn(ctx, n.obj, jsVisible, nil, &visible); err != nil {
-		if errors.Is(err, cdp.ErrWorldGone) {
-			// Its document went since resolve: the next look tells gone
-			// from hidden, and whether it can come back.
-			return waitCheck{now: in.Ref + " is gone (the page changed)"}, nil
+	// In an iframe, it shows only if every iframe it is inside does too:
+	// a document's own styles don't see its iframe hidden or 0×0.
+	visible := true
+	for _, obj := range append(hopObjs(n), n.obj) {
+		if err := c.callOn(ctx, obj, jsVisible, nil, &visible); err != nil {
+			if errors.Is(err, cdp.ErrWorldGone) {
+				// Its document went since resolve: the next look tells
+				// gone from hidden, and whether it can come back.
+				return waitCheck{now: in.Ref + " is gone (the page changed)"}, nil
+			}
+			return waitCheck{}, err
 		}
-		return waitCheck{}, err
+		if !visible {
+			break
+		}
 	}
 	ck := waitCheck{ok: visible != hidden}
 	if !ck.ok && !hidden {
@@ -536,7 +543,7 @@ func (c *call) checkTarget(ctx context.Context, w *waiter) (waitCheck, error) {
 	}
 	if picked >= 0 {
 		w.ambiguous = time.Time{}
-		c.st.refs.dropStale(c.tgt.ID, r.loader)
+		c.st.refs.dropStale(c.tgt.ID, r.live...)
 		ref := c.st.refs.ref(refKey{target: c.tgt.ID, frame: r.frame, loader: r.loader, backend: r.matches[picked].backend})
 		return waitCheck{ok: true, note: " (it is " + ref + ")"}, nil
 	}

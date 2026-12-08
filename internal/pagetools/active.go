@@ -175,7 +175,7 @@ func (c *call) use(tgt *cdp.Target) error {
 		c.tgt.Detach()
 	}
 	c.tgt = tgt
-	c.frame, c.loader, c.world = "", "", 0
+	c.frame, c.loader, c.world, c.subWorlds = "", "", 0, nil
 	if c.st.active != tgt.ID {
 		c.st.seq++
 		if tb := c.st.tabs[tgt.ID]; tb != nil {

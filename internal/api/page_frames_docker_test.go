@@ -3,6 +3,7 @@
 package api
 
 import (
+	"html"
 	"net"
 	"net/http"
 	"net/url"
@@ -95,7 +96,95 @@ func TestContentAndWaitReadSameProcessFrames(t *testing.T) {
 	if out := a.mustTool(s.ID, "wait", map[string]any{"text": "hidden-frame-text", "timeout_ms": 500}); !strings.HasPrefix(out, "timed out") {
 		t.Errorf("hidden frame: %q", out)
 	}
-	if snap := a.mustTool(s.ID, "snapshot", nil); !strings.Contains(snap, " (not read)") || strings.Contains(snap, "FRAME-TEXT") {
-		t.Errorf("snapshot:\n%s", snap)
+	// snapshot reads them in place too, each line marked with its
+	// iframe's ref, and not the hidden one.
+	snap := a.mustTool(s.ID, "snapshot", nil)
+	for _, want := range []string{"] FRAME-TEXT", "] FRAME-LATER", "] NESTED-FRAME-TEXT"} {
+		if !strings.Contains(snap, want) {
+			t.Errorf("snapshot: missing %q in\n%s", want, snap)
+		}
+	}
+	for _, gone := range []string{"FRAME-HIDDEN", "HIDDEN-FRAME-TEXT", "about:srcdoc (not read)"} {
+		if strings.Contains(snap, gone) {
+			t.Errorf("snapshot has %s:\n%s", gone, snap)
+		}
+	}
+}
+
+// TestPageToolsActInSameProcessFrames: snapshot, find and act read and
+// act inside same-process iframes in a real browser: a bordered, padded
+// srcdoc iframe out of view, so act scrolls it in and its clicks land
+// inside it, a control far down inside it, so act scrolls the frame's own
+// document too, and an about:srcdoc one nested in it. A frame that
+// navigates makes its own refs stale, not the page's.
+func TestPageToolsActInSameProcessFrames(t *testing.T) {
+	a := newRealAPI(t)
+	nested := `<!doctype html><button type="button" onclick="document.body.insertAdjacentHTML('beforeend', '<p>LIKED</p>')">Like</button>`
+	inner := `<!doctype html><style>body{margin:0;padding-top:30px;font:16px sans-serif}</style>
+<p>Comments are moderated.</p>
+<input id="c" aria-label="Comment">
+<button id="post" type="button" onclick="document.getElementById('out').textContent = 'Posted: ' + document.getElementById('c').value">Post</button>
+<p id="out"></p>
+<iframe title="Reactions" width="200" height="60" srcdoc="` + html.EscapeString(nested) + `"></iframe>
+<p><a href="/next">Next comments</a></p>
+<div style="height:900px"></div>
+<button type="button" onclick="document.getElementById('deep').textContent = scrollY > 0 ? 'DEEP-CLICKED-SCROLLED' : 'DEEP-CLICKED-UNSCROLLED'">Deep</button>
+<p id="deep"></p>`
+	base := servePages(t, map[string]string{
+		"/form": `<!doctype html><title>Framed form</title><style>body{margin:0;font:16px sans-serif}</style>
+<h1>Article</h1>
+<button type="button" onclick="document.getElementById('top').textContent = 'TOP-CLICKED'">Top</button>
+<p id="top"></p>
+<div style="height:1600px"></div>
+<iframe title="Comments" width="420" height="320" style="border:7px solid #888;padding:13px 21px" srcdoc="` + html.EscapeString(inner) + `"></iframe>
+<div style="height:400px"></div>`,
+		"/next": `<!doctype html><p>Older comments.</p>`,
+	})
+	s := a.startAPIBrowser(t, "fa")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/form"})
+	snap := a.mustTool(s.ID, "snapshot", map[string]any{"max_chars": 20000})
+	frame := refFor(t, snap, "iframe about:srcdoc")
+	in, comment := frameRefFor(t, snap, `textbox "Comment"`)
+	inPost, post := frameRefFor(t, snap, `button "Post"`)
+	inLike, like := frameRefFor(t, snap, `button "Like"`)
+	inDeep, deep := frameRefFor(t, snap, `button "Deep"`)
+	top := refFor(t, snap, `button "Top"`)
+	if in != frame || inPost != frame || inDeep != frame || inLike == "" || inLike == frame {
+		t.Fatalf("the frames' controls aren't in their frames (%s; %s %s %s):\n%s", frame, in, inPost, inLike, snap)
+	}
+	if out := a.mustTool(s.ID, "find", map[string]any{"text": "moderated"}); !strings.Contains(out, "[in "+frame+"]") {
+		t.Errorf("find in the frame:\n%s", out)
+	}
+
+	out := a.mustTool(s.ID, "act", steps(
+		map[string]any{"action": "fill", "ref": comment, "text": "hello"},
+		map[string]any{"action": "type", "ref": comment, "text": " there"},
+		map[string]any{"action": "click", "ref": post},
+		map[string]any{"action": "click", "ref": like},
+	))
+	for _, want := range []string{`textbox "Comment"`, `button "Post"`, `button "Like"`, "### Changes", "Posted: hello there", "LIKED"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("act in the frames: missing %q in\n%s", want, out)
+		}
+	}
+
+	// A control below the frame's fold: the frame's own document scrolls
+	// to it, and the click lands on it there.
+	if out := a.mustTool(s.ID, "act", steps(map[string]any{"action": "click", "ref": deep})); !strings.Contains(out, "DEEP-CLICKED-SCROLLED") {
+		t.Errorf("click below the frame's fold:\n%s", out)
+	}
+
+	// The frame navigates: its refs go stale, the page's still work.
+	_, next := frameRefFor(t, a.mustTool(s.ID, "snapshot", map[string]any{"max_chars": 20000}), `link "Next comments"`)
+	a.mustTool(s.ID, "act", steps(map[string]any{"action": "click", "ref": next}))
+	if out := a.mustTool(s.ID, "wait", map[string]any{"text": "older comments", "timeout_ms": 5000}); strings.HasPrefix(out, "timed out") {
+		t.Fatalf("the frame didn't navigate: %s", out)
+	}
+	if code, msg := a.tool(s.ID, "act", steps(map[string]any{"action": "click", "ref": post})); code != http.StatusConflict || !strings.Contains(msg, "stale ref") {
+		t.Errorf("a ref in the frame that navigated: %d %s", code, msg)
+	}
+	a.mustTool(s.ID, "act", steps(map[string]any{"action": "click", "ref": top}))
+	if out := a.mustTool(s.ID, "find", map[string]any{"text": "top-clicked"}); !strings.Contains(out, "TOP-CLICKED") {
+		t.Errorf("the page's ref after the frame navigated:\n%s", out)
 	}
 }

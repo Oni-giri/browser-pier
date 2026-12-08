@@ -96,16 +96,29 @@ func (a agent) openBuilt(id, url, title string) {
 	}
 }
 
-// refFor finds the ref on the snapshot line naming what.
+// refFor finds the ref on the snapshot line naming what, in the top
+// document or in an iframe.
 func refFor(t *testing.T, snapshot, what string) string {
+	t.Helper()
+	_, ref := frameRefFor(t, snapshot, what)
+	return ref
+}
+
+// refLine is a snapshot line with a ref: in, for one inside a read iframe,
+// is that iframe's ref ("[in a7e3] a7e4 button …").
+var refLine = regexp.MustCompile(`^(?:\[in ([a-z][a-z0-9]e[0-9]+)\] )?([a-z][a-z0-9]e[0-9]+) `)
+
+// frameRefFor finds the ref on the snapshot line naming what, and the
+// ref of the iframe it is in ("" in the top document).
+func frameRefFor(t *testing.T, snapshot, what string) (in, ref string) {
 	t.Helper()
 	for _, l := range strings.Split(snapshot, "\n") {
 		if strings.Contains(l, what) {
-			if m := regexp.MustCompile(`^([a-z][a-z0-9]e[0-9]+) `).FindStringSubmatch(l); m != nil {
-				return m[1]
+			if m := refLine.FindStringSubmatch(l); m != nil {
+				return m[1], m[2]
 			}
 		}
 	}
 	t.Fatalf("no ref for %q in\n%s", what, snapshot)
-	return ""
+	return "", ""
 }

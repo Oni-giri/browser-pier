@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -202,6 +203,43 @@ func TestPageToolsStayQuiet(t *testing.T) {
 			quiet = false
 		}
 	}
+	// The same tools in a same-process iframe: the detector's page with a
+	// form in a same-origin iframe, which runs the same hooks and checks.
+	w.Reset()
+	a.mustTool(s.ID, "navigate", map[string]string{"url": w.FramedURL()})
+	time.Sleep(2 * time.Second)
+	if !w.Calm(t, "with the framed page loaded by the tools' navigate") {
+		quiet = false
+	}
+	snap = a.mustTool(s.ID, "snapshot", nil)
+	in, comment := frameRefFor(t, snap, `textbox "Comment"`)
+	inPost, post := frameRefFor(t, snap, `button "Post"`)
+	if in == "" || inPost != in {
+		t.Fatalf("the iframe's form isn't read in it:\n%s", snap)
+	}
+	frameRuns := []struct {
+		tool string
+		body any
+	}{
+		{"snapshot", nil},
+		{"find", map[string]any{"text": "moderated"}},
+		{"act", steps(map[string]any{"action": "click", "ref": post})},
+		{"act", steps(map[string]any{"action": "fill", "ref": comment, "text": "a comment"})},
+		{"act", steps(map[string]any{"action": "type", "ref": comment, "text": "ok"})},
+		{"act", steps(map[string]any{"action": "hover", "ref": post})},
+		{"act", map[string]any{"steps": []any{map[string]any{"action": "hover", "ref": post}}, "changes": true}},
+		{"snapshot", map[string]any{"diff": true}},
+		{"wait", map[string]any{"ref": post}},
+	}
+	for _, r := range frameRuns {
+		raw, _ := json.Marshal(r.body)
+		if _, ok := w.Quiet(t, fmt.Sprintf("in the iframe, 20 × %s %s", r.tool, raw), 20, func() { a.mustTool(s.ID, r.tool, r.body) }); !ok {
+			quiet = false
+		}
+	}
+	if out := a.mustTool(s.ID, "find", map[string]any{"text": "posted"}); !strings.Contains(out, "[in "+in+"]") {
+		t.Errorf("the clicks on Post didn't reach the iframe:\n%s", out)
+	}
 	// navigate reloads the detector itself, so it goes last.
 	if _, ok := w.Quiet(t, "20 × navigate reload", 20, func() { a.mustTool(s.ID, "navigate", map[string]string{"action": "reload"}) }); !ok {
 		quiet = false
@@ -210,11 +248,16 @@ func TestPageToolsStayQuiet(t *testing.T) {
 	w.Reset()
 	p := browsertest.Page(t, browsertest.ControlClient(a.m.Layout().ControlSocket(s.Profile)))
 	browsertest.WatchPositiveControl(t, p)
+	// And in the iframe: a call from the page's world to the frame's DOM.
+	p.Eval(`document.getElementById('comments').contentDocument.querySelector('#comment') !== null`)
 	w.Settle()
 	p.Close()
 	t.Logf("positive control: %v", w.Kinds())
 	if !w.HasKind("main-world-call") || !w.HasKind("automation-globals") {
 		t.Errorf("the detector missed its positive control (%v); its silence above means nothing", w.Kinds())
+	}
+	if !slices.Contains(w.Kinds(), "main-world-call@frame:querySelector") {
+		t.Errorf("the iframe's hooks missed their positive control (%v); the iframe's silence above means nothing", w.Kinds())
 	}
 	if !quiet {
 		t.Log("each hit above must be listed in images/chromium/ANTI-BOT.md with a decision")

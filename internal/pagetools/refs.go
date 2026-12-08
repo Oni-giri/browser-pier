@@ -26,6 +26,10 @@ type refKey struct {
 	frame   string
 	loader  string // the frame's document
 	backend int64  // the node, by CDP backend node ID
+	// owners is, for a node inside a same-process iframe, the iframe
+	// elements from the top document down to its frame (their backend
+	// node IDs, "/"-separated; subDoc.owners); "" in the top document.
+	owners string
 }
 
 type docKey struct{ target, loader string }
@@ -140,11 +144,12 @@ func (r *refs) dropTarget(target string) {
 	r.docs = kept
 }
 
-// dropStale forgets a tab's refs to documents other than loader.
-func (r *refs) dropStale(target, loader string) {
+// dropStale forgets a tab's refs to documents other than live: the
+// documents its frames show now (the top frame's and its iframes').
+func (r *refs) dropStale(target string, live ...string) {
 	kept := r.docs[:0]
 	for _, d := range r.docs {
-		if d.target != target || d.loader == loader {
+		if d.target != target || slices.Contains(live, d.loader) {
 			kept = append(kept, d)
 			continue
 		}

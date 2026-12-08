@@ -268,7 +268,10 @@ type call struct {
 	// document is its error page.
 	unreachable string
 	world       int64
-	notices     []string
+	// subWorlds are the isolated worlds made in same-process iframes'
+	// documents this call acted in, by frame ID (worldIn).
+	subWorlds map[string]subWorld
+	notices   []string
 	// title is the tab title page_content's read found (readTree), for
 	// noteTitle once the read is answered.
 	title string
@@ -450,15 +453,74 @@ type topFrame struct {
 }
 
 func (c *call) topFrame(ctx context.Context, tgt *cdp.Target) (topFrame, error) {
+	tree, err := c.frames(ctx, tgt)
+	return tree.Frame, err
+}
+
+// frameTree is a tab's frames, as Page.getFrameTree gives them: the top
+// frame and the frames in its process under it (a frame from another
+// site, in a process of its own, isn't in it).
+type frameTree struct {
+	Frame       topFrame    `json:"frame"`
+	ChildFrames []frameTree `json:"childFrames"`
+}
+
+// frames reads a tab's frame tree.
+func (c *call) frames(ctx context.Context, tgt *cdp.Target) (frameTree, error) {
 	var r struct {
-		FrameTree struct {
-			Frame topFrame `json:"frame"`
-		} `json:"frameTree"`
+		FrameTree frameTree `json:"frameTree"`
 	}
-	if err := c.rendererOn(ctx, tgt, c.t.quick, "Page.getFrameTree", nil, &r); err != nil {
-		return topFrame{}, err
+	err := c.rendererOn(ctx, tgt, c.t.quick, "Page.getFrameTree", nil, &r)
+	return r.FrameTree, err
+}
+
+// loaders maps each frame's ID to its document (loader ID).
+func (f *frameTree) loaders() map[string]string {
+	out := map[string]string{}
+	var walk func(f *frameTree)
+	walk = func(f *frameTree) {
+		out[f.Frame.ID] = f.Frame.LoaderID
+		for i := range f.ChildFrames {
+			walk(&f.ChildFrames[i])
+		}
 	}
-	return r.FrameTree.Frame, nil
+	walk(f)
+	return out
+}
+
+// live lists the documents the tab's frames show now, for refs.dropStale.
+func (f *frameTree) live() []string {
+	var out []string
+	for _, l := range f.loaders() {
+		out = append(out, l)
+	}
+	return out
+}
+
+// path is the frames from the top one down to frame id (both included),
+// nil if the tree hasn't it.
+func (f *frameTree) path(id string) []topFrame {
+	if f.Frame.ID == id {
+		return []topFrame{f.Frame}
+	}
+	for i := range f.ChildFrames {
+		if p := f.ChildFrames[i].path(id); p != nil {
+			return append([]topFrame{f.Frame}, p...)
+		}
+	}
+	return nil
+}
+
+// dropStaleRefs forgets the active tab's refs to documents none of its
+// frames shows any more; if the frames can't be read, those of every
+// document but the top frame's.
+func (c *call) dropStaleRefs(ctx context.Context) {
+	tree, err := c.frames(ctx, c.tgt)
+	if err != nil {
+		c.st.refs.dropStale(c.tgt.ID, c.loader)
+		return
+	}
+	c.st.refs.dropStale(c.tgt.ID, tree.live()...)
 }
 
 // refresh reads the active tab's current document and isolated world.
@@ -477,7 +539,9 @@ func (c *call) refresh(ctx context.Context) error {
 		if loader == c.loader && frame == c.frame && c.world != 0 {
 			return nil
 		}
-		c.frame, c.loader, c.world = frame, loader, 0
+		// Another top document: the frames' worlds were made in its
+		// predecessor's frames.
+		c.frame, c.loader, c.world, c.subWorlds = frame, loader, 0, nil
 		cctx, cancel := context.WithTimeout(ctx, c.t.quick)
 		w, err := c.tgt.IsolatedWorld(cctx, frame)
 		cancel()
