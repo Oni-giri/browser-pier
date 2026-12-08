@@ -140,17 +140,27 @@ a{color:#E8EDF5}a:hover{color:#FFFFFF}
       </section>
 
       <section style="padding: 16px; background: #111A2E; border-radius: 16px; box-shadow: 0 0 0 1px rgba(148,163,184,0.14), 0 1px 2px rgba(0,0,0,0.156), 0 10px 28px -12px rgba(0,0,0,0.52); display: flex; flex-direction: column; gap: 10px">
-        <h2 style="margin: 0; font-size: 14px; font-weight: 500; color: #A7B3C6">Agent log</h2>
+        <h2 style="margin: 0; font-size: 14px; font-weight: 500; color: #A7B3C6">Activity</h2>
         <ol style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column">
           <sc-for list="{{log}}" as="e" hint-placeholder-count="5">
             <li style="position: relative; padding: 0 0 12px 18px; display: flex; flex-direction: column; gap: 1px">
-              <span aria-hidden="true" style="position: absolute; left: 3px; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: {{e.dot}}"></span>
+              <span aria-hidden="true" style="position: absolute; left: 3px; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: {{e.dot}}; box-shadow: {{e.ring}}"></span>
               <span aria-hidden="true" style="position: absolute; left: 6px; top: 16px; bottom: 0; width: 1px; background: #1C273B"></span>
-              <span style="font-size: 13px; color: {{e.c}}">{{e.a}}</span>
+              <span style="font-size: 13px; color: {{e.c}}">{{e.a}}<sc-if value="{{e.ref}}" hint-placeholder-val="{{false}}"> <span style="font-family: 'Geist Mono', monospace; font-size: 12px">{{e.ip}}</span> (local network){{e.ports}}</sc-if></span>
+              <sc-if value="{{e.named}}" hint-placeholder-val="{{false}}"><span style="font-family: 'Geist Mono', monospace; font-size: 12px; color: #E8EDF5; overflow-wrap: anywhere">{{e.name}}</span></sc-if>
+              <sc-if value="{{e.ref}}" hint-placeholder-val="{{false}}"><span style="font-size: 12px; color: #8A99B0">{{e.note}}</span></sc-if>
               <span style="font-size: 12px; color: #8A99B0; font-variant-numeric: tabular-nums">{{e.t}}</span>
             </li>
           </sc-for>
         </ol>
+        <sc-if value="{{refShown}}" hint-placeholder-val="{{true}}">
+          <!-- Refusals: the admin's only, read from the running browser, never in the agent log; at most five local rows, the rest counted -->
+          <div style="padding-top: 10px; border-top: 1px solid #1C273B; display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #A7B3C6">
+            <span>and 7 more local addresses refused</span>
+            <span>The browser was refused 14 connections to addresses that are always blocked (such as <span style="font-family: 'Geist Mono', monospace; font-size: 12px">127.0.0.1</span>).</span>
+            <span style="font-size: 12px; color: #8A99B0">Refused connections show only while the browser runs, and clear when it stops.</span>
+          </div>
+        </sc-if>
       </section>
     </aside>
   </div>
@@ -195,7 +205,7 @@ a{color:#E8EDF5}a:hover{color:#FFFFFF}
   </sc-if>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"$preview":{"width":1440,"height":960}}'>
+<script type="text/x-dc" data-dc-script data-props='{"chooser":{"editor":"enum","options":["none","one","several","empty","uploading"],"default":"none"},"refusals":{"editor":"enum","options":["none","local","restart","proxy"],"default":"local"},"$preview":{"width":1440,"height":960}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
@@ -233,7 +243,15 @@ class Component extends DCLogic {
   }
   renderVals() {
     const h = this.state.human;
+    // Refusals (admin only): which context line the local rows carry.
+    const refusals = this.props.refusals || 'local';
+    const note = {
+      local: 'This profile doesn’t allow the local network (Edit → Local network access; applies at the next start).',
+      restart: 'Local network access is on for this profile; restart the browser to apply it.',
+      proxy: 'This profile uses a proxy: local addresses would be reached from the proxy’s network, not yours.'
+    }[refusals] || '';
     return {
+      refShown: refusals !== 'none',
       ...this.chooserVals(),
       human: h,
       pressed: h ? 'true' : 'false',
@@ -265,12 +283,14 @@ class Component extends DCLogic {
       sendClip: () => this.setState({ clipMsg: 'On the browser’s clipboard until you hand back: ⌘V pastes it there.' }),
       pasteClip: () => this.setState({ clipMsg: 'Pasted into the page. It stays on the browser’s clipboard until you hand back.' }),
       log: [
-        { t: '14:02:41', a: 'Paused, waiting for you (2FA)', c: '#FDA387', dot: '#FF6A3D' },
-        { t: '14:02:38', a: 'Screenshot: code prompt found', c: '#E8EDF5', dot: '#3B4863' },
-        { t: '14:02:31', a: 'Clicked “Next”', c: '#E8EDF5', dot: '#3B4863' },
-        { t: '14:02:27', a: 'Typed email address', c: '#E8EDF5', dot: '#3B4863' },
-        { t: '14:02:19', a: 'Opened accounts.google.com', c: '#E8EDF5', dot: '#3B4863' }
-      ]
+        { t: '14:02:44', a: 'The browser was refused', ref: true, ip: '192.168.1.20', ports: ', ports 80, 443 (×12)', named: true, name: 'printer.lan', note, c: '#A7B3C6', dot: '#111A2E', ring: 'inset 0 0 0 1.5px #8A99B0' },
+        { t: '14:02:41', a: 'Paused, waiting for you (2FA)', c: '#FDA387', dot: '#FF6A3D', ring: 'none', ref: false, named: false },
+        { t: '14:02:38', a: 'Screenshot: code prompt found', c: '#E8EDF5', dot: '#3B4863', ring: 'none', ref: false, named: false },
+        { t: '14:02:31', a: 'Clicked “Next”', c: '#E8EDF5', dot: '#3B4863', ring: 'none', ref: false, named: false },
+        { t: '14:02:29', a: 'The browser was refused', ref: true, ip: '10.0.0.7', ports: ', port 8080', named: false, name: '', note, c: '#A7B3C6', dot: '#111A2E', ring: 'inset 0 0 0 1.5px #8A99B0' },
+        { t: '14:02:27', a: 'Typed email address', c: '#E8EDF5', dot: '#3B4863', ring: 'none', ref: false, named: false },
+        { t: '14:02:19', a: 'Opened accounts.google.com', c: '#E8EDF5', dot: '#3B4863', ring: 'none', ref: false, named: false }
+      ].filter((e) => refusals !== 'none' || !e.ref)
     };
   }
 }
