@@ -35,14 +35,14 @@
       <div class="cell-head"><h2 class="cell-title" id="log-title">Agent log</h2>{{if .LogKept}}<a class="cell-link" href="/profiles/{{.Profile}}/log{{if not .Live}}#run-{{.Index.Session}}{{end}}">Full log →</a>{{end}}</div>
       {{if .Log}}
       <ol class="log" id="rec-log">{{range .Log}}{{template "log-entry" .}}{{end}}</ol>
-      <p class="caption" style="margin:10px 0 0">A linked time plays the recording from that moment. The entry for the moment playing is marked.</p>
+      <p class="caption" style="margin:10px 0 0">A linked time jumps to that moment. The entry for the moment playing is marked.</p>
       {{else if .LogKept}}
       <p class="small muted" style="margin:0">Nothing in this session's log.</p>
       {{else}}
       <p class="small muted" style="margin:0">This session's log isn't kept any more.</p>
       <p class="caption" style="margin:6px 0 0">{{.Kept}}</p>
       {{end}}
-  </section>
+    </section>
   </div>
 </div>
 <script src="{{static "player.js"}}" defer></script>
