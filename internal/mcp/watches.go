@@ -13,6 +13,8 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Oni-giri/browser-pier/internal/fence"
 )
 
 const (
@@ -30,7 +32,10 @@ var eventTurn = 20 * time.Second
 // addWatchTools adds the watches (PROJ-214): the API's routes, with
 // regions and screenshots in the screenshot's pixels.
 func (s *Server) addWatchTools(srv *sdk.Server) {
-	sdk.AddTool(srv, &sdk.Tool{Name: "watch", Description: "Be told when something happens in the browser, instead of looking again and again: set a watch, then call wait_for_event. Kinds: text (the text appears in the page: if it's already there it fires at once, marked initial, and a page, or a frame in it, that reloads can make it fire again when the text comes back. Visual mode sees text in frames; API mode doesn't. Text the page hides from accessibility isn't seen in Visual mode, and can fire it again when it's back, as can text that changes or moves as the page is read. With gone, in API mode only, it fires when the text goes instead: only once the text has been seen and then isn't there any more, in the same page; text in frames never counts. A reload, another page or another tab starts that over, so use url_change for those; if the text isn't seen at first, you get one event marked waiting, which isn't a firing. Visual mode refuses gone, as it can't tell: pages can hide text from accessibility while it's still on the screen. Use text without gone, still, changed or url_change there), changed (more than percent of the region changes), still (the region stays the same for_seconds: a video paused behind a pop-up), url_change, title_change, tabs (one opens or closes), timer (every every_seconds), session (a person takes control or hands back, a handoff opens or ends, the browser is stopping, or couldn't be stopped). " +
+	sdk.AddTool(srv, &sdk.Tool{Name: "watch", Description: "Be told when something happens in the browser, instead of looking again and again: set a watch, then call wait_for_event. Kinds: text (the text appears in the page: if it's already there it fires at once, marked initial, and a page, or a frame in it, that reloads can make it fire again when the text comes back. Visual mode sees text in frames; API mode doesn't. Text the page hides from accessibility isn't seen in Visual mode, and can fire it again when it's back, as can text that changes or moves as the page is read. With gone, in API mode only, it fires when the text goes instead: only once the text has been seen and then isn't there any more, in the same page; text in frames never counts. A reload, another page or another tab starts that over, so use url_change for those; if the text isn't seen at first, you get one event marked waiting, which isn't a firing. Visual mode refuses gone, as it can't tell: pages can hide text from accessibility while it's still on the screen. Use text without gone, still, changed or url_change there), changed (more than percent of the region changes), still (the region stays the same for_seconds: a video paused behind a pop-up), url_change, title_change, tabs (one opens or closes), timer (every every_seconds), session (a person takes control or hands back, a handoff opens or ends, the browser is stopping, or couldn't be stopped), " +
+		"sound (the browser starts playing sound; sound already playing when it starts looking isn't a start), silent (no sound for for_seconds), chooser_opened (a page's file chooser is open: if one already is, it fires at once; answer it with choose_files), " +
+		"download_finished (a download finished; the event names it, and list_files has it), element (an element matching target is visible: role=button[name=\"Save\"] in either mode, text= and >> nth= in API mode too; Visual mode refuses role=generic. With gone, it fires when none is visible). " +
+		"snapshot adds the page's elements with refs to the event, as snapshot or visual_snapshot would; webhook also rings the admin's webhook, if they turned that on (the answer says webhook_active), once until you read the event. " +
 		"It fires when its condition becomes true, and again only once it has been false. Watches only read the browser, pause while you act and while a person has it, and never act. They belong to you alone, last 6 h at most (renew_watch) and end with the browser; with no wait_for_event for 2 minutes they pause until the next. At most 4 each, 8 on a browser."}, s.watch)
 	sdk.AddTool(srv, &sdk.Tool{Name: "wait_for_event", Description: "Wait for your watches' events, oldest first, with their screenshots. Every answer gives a cursor: pass it as after next time, which says you received everything up to it. If an answer is lost, call again with the same after: nothing is lost. Errors give the cursor too, unless after itself is what's wrong. Start with after 0. Call it in a loop."}, s.waitForEvent)
 	sdk.AddTool(srv, &sdk.Tool{Name: "list_watches", Description: "List your own watches on a browser, with how often each has fired and when it ends."}, s.listWatches)
@@ -47,17 +52,20 @@ type watchRegion struct {
 
 type watchArgs struct {
 	SessionID string       `json:"session_id" jsonschema:"from start_browser"`
-	Kind      string       `json:"kind" jsonschema:"text, changed, still, url_change, title_change, tabs, timer or session"`
+	Kind      string       `json:"kind" jsonschema:"text, changed, still, url_change, title_change, tabs, timer, session, sound, silent, chooser_opened, download_finished or element"`
 	Text      string       `json:"text,omitempty" jsonschema:"text: what to look for, ignoring case, up to 200 characters; never a password or other secret"`
-	Gone      bool         `json:"gone,omitempty" jsonschema:"text, in API mode only: fire when it goes instead, having been seen in the same page; text in frames doesn't count"`
+	Target    string       `json:"target,omitempty" jsonschema:"element: role=button[name=\"Save\"] (a role, and part of its name); in API mode also text=Save and >> nth=N, as act takes them"`
+	Gone      bool         `json:"gone,omitempty" jsonschema:"text, in API mode only: fire when it goes instead, having been seen in the same page; text in frames doesn't count. element: fire when no matching element is visible"`
 	Region    *watchRegion `json:"region,omitempty" jsonschema:"what changed and still look at, and what a screenshot shows, in the last screenshot's pixels; default the screen (for changed and still, without its taskbar)"`
 	Percent   int          `json:"percent,omitempty" jsonschema:"changed: how much must change, 1 to 99; default 10"`
-	For       int          `json:"for_seconds,omitempty" jsonschema:"still: how long it must stay the same"`
+	For       int          `json:"for_seconds,omitempty" jsonschema:"still: how long it must stay the same; silent: how long without sound"`
 	Every     int          `json:"every_seconds,omitempty" jsonschema:"timer: its period; at least 5 with a screenshot"`
-	Interval  int          `json:"interval_seconds,omitempty" jsonschema:"how often to look; default 2 (text in Visual mode: 10, at least 5)"`
+	Interval  int          `json:"interval_seconds,omitempty" jsonschema:"how often to look; default 2 (text in Visual mode, and element: 10, at least 5)"`
 	Cooldown  *int         `json:"cooldown_seconds,omitempty" jsonschema:"how long after firing it may fire again; default 10"`
 	Once      bool         `json:"once,omitempty" jsonschema:"end the watch after its first event"`
 	Shot      bool         `json:"screenshot,omitempty" jsonschema:"attach a screenshot, or the region, as it fires; not for session watches"`
+	Snapshot  bool         `json:"snapshot,omitempty" jsonschema:"attach the page's elements with refs, as snapshot or visual_snapshot read them, as it fires; not for session watches"`
+	Webhook   bool         `json:"webhook,omitempty" jsonschema:"also ring the admin's webhook as it fires, if they turned that on"`
 	KeepAlive bool         `json:"keep_alive,omitempty" jsonschema:"keep the browser from stopping as idle while you keep calling wait_for_event, at most 2 h since you last used it"`
 	Lifetime  int          `json:"lifetime_seconds,omitempty" jsonschema:"how long it lasts; default and at most 21600 (6 h)"`
 }
@@ -67,6 +75,7 @@ type watchOut struct {
 	ID          string    `json:"id"`
 	Kind        string    `json:"kind"`
 	Text        string    `json:"text"`
+	Target      string    `json:"target"`
 	Gone        bool      `json:"gone"`
 	EveryS      int       `json:"every_s"`
 	ForS        int       `json:"for_s"`
@@ -75,6 +84,7 @@ type watchOut struct {
 	Fired       int       `json:"fired"`
 	Hibernating bool      `json:"hibernating"`
 	TextSeen    *bool     `json:"text_seen"`
+	Webhook     *bool     `json:"webhook_active"`
 }
 
 // words say a watch on one line: its own condition is the agent's.
@@ -85,6 +95,10 @@ func (w watchOut) words() string {
 		out += " gone " + strconv.Quote(w.Text)
 	case w.Text != "":
 		out += " " + strconv.Quote(w.Text)
+	case w.Target != "" && w.Gone:
+		out += " gone " + strconv.Quote(w.Target)
+	case w.Target != "":
+		out += " " + strconv.Quote(w.Target)
 	case w.EveryS > 0:
 		out += fmt.Sprintf(" every %d s", w.EveryS)
 	case w.ForS > 0:
@@ -106,13 +120,17 @@ func (s *Server) watch(ctx context.Context, req *sdk.CallToolRequest, in watchAr
 			body[k] = v
 		}
 	}
-	for k, v := range map[string]bool{"gone": in.Gone, "once": in.Once, "screenshot": in.Shot, "keep_alive": in.KeepAlive} {
+	for k, v := range map[string]bool{"gone": in.Gone, "once": in.Once, "screenshot": in.Shot, "keep_alive": in.KeepAlive,
+		"snapshot": in.Snapshot, "webhook": in.Webhook} {
 		if v {
 			body[k] = v
 		}
 	}
 	if in.Text != "" {
 		body["text"] = in.Text
+	}
+	if in.Target != "" {
+		body["target"] = in.Target
 	}
 	if in.Cooldown != nil {
 		body["cooldown_s"] = *in.Cooldown
@@ -138,8 +156,16 @@ func (s *Server) watch(ctx context.Context, req *sdk.CallToolRequest, in watchAr
 	if err := s.callJSON(ctx, req.Extra, "POST", watchesPath(in.SessionID), body, &w); err != nil {
 		return nil, nil, err
 	}
-	return text("Watch set: %s (until %s). Call wait_for_event with after 0, or the last cursor you were given, to be told when it fires.",
-		w.words(), w.ExpiresAt.UTC().Format(time.RFC3339)), nil, nil
+	bell := ""
+	switch {
+	case w.Webhook == nil:
+	case *w.Webhook:
+		bell = " It also rings the admin's webhook, once until you read the event."
+	default:
+		bell = " The admin hasn't turned on the webhook for watches, so it rings nothing; events come as usual."
+	}
+	return text("Watch set: %s (until %s). Call wait_for_event with after 0, or the last cursor you were given, to be told when it fires.%s",
+		w.words(), w.ExpiresAt.UTC().Format(time.RFC3339), bell), nil, nil
 }
 
 // sessionScreen is the size of the screen the session's browser was
@@ -238,6 +264,10 @@ type eventOut struct {
 	ScreenshotMissing string    `json:"screenshot_missing"`
 	ScreenshotRegion  *struct{} `json:"screenshot_region"` // its presence is all that counts
 	UnreadDropped     int       `json:"unread_dropped"`
+	Files             []string  `json:"files"`
+	Snapshot          string    `json:"snapshot"`
+	SnapshotMissing   string    `json:"snapshot_missing"`
+	SnapshotBusy      bool      `json:"snapshot_skipped_busy"`
 }
 
 type eventsOut struct {
@@ -274,7 +304,18 @@ func (e eventOut) words() string {
 	case e.ScreenshotMissing != "":
 		out += ". No screenshot: " + e.ScreenshotMissing
 	}
-	return out + "."
+	switch {
+	case e.SnapshotBusy:
+		out += ". No snapshot: skipped, as BrowserPier was reading pages for calls or had just read one; take one yourself"
+	case e.SnapshotMissing != "":
+		out += ". No snapshot: " + e.SnapshotMissing
+	}
+	out += "."
+	if len(e.Files) > 0 {
+		// Page text: the names are fenced.
+		out += "\n" + fence.Wrap("downloaded file names", strings.Join(e.Files, "\n"))
+	}
+	return out
 }
 
 // sayCursor ends what an error of wait_for_event says: the cursor to go on
@@ -370,7 +411,7 @@ func (s *Server) waitForEvent(ctx context.Context, req *sdk.CallToolRequest, in 
 			return nil, nil, failed(err.Error(), true)
 		}
 		if len(out.Events) > 0 || out.SessionEnded {
-			return s.eventsResult(ctx, req.Extra, base, out), nil, nil
+			return s.eventsResult(ctx, req.Extra, in.SessionID, out), nil, nil
 		}
 		if time.Until(deadline) <= 0 || ctx.Err() != nil {
 			return text("No events yet (cursor %d). Call wait_for_event again with after=%d.", out.Cursor, out.Cursor), nil, nil
@@ -383,14 +424,19 @@ func (s *Server) waitForEvent(ctx context.Context, req *sdk.CallToolRequest, in 
 }
 
 // eventsResult says what came, with each event's screenshot after it.
-func (s *Server) eventsResult(ctx context.Context, extra *sdk.RequestExtra, base string, out eventsOut) *sdk.CallToolResult {
+func (s *Server) eventsResult(ctx context.Context, extra *sdk.RequestExtra, sessionID string, out eventsOut) *sdk.CallToolResult {
+	base := "/api/sessions/" + url.PathEscape(sessionID) + "/events"
 	res := &sdk.CallToolResult{}
 	say := func(msg string) { res.Content = append(res.Content, &sdk.TextContent{Text: msg}) }
 	if out.Dropped > 0 {
 		say(fmt.Sprintf("%d older events were dropped unread: there were too many. Read them sooner, or set fewer watches or longer intervals.", out.Dropped))
 	}
+	var sc *screen
 	for _, e := range out.Events {
 		say(e.words())
+		if e.Snapshot != "" {
+			say(s.snapshotText(ctx, extra, sessionID, e.Snapshot, &sc))
+		}
 		if !e.HasScreenshot {
 			continue
 		}
@@ -416,4 +462,28 @@ func (s *Server) eventsResult(ctx context.Context, extra *sdk.RequestExtra, base
 		say(fmt.Sprintf("Cursor %d: call wait_for_event with after=%d to go on; that says you received these. Read the page before acting on it.", out.Cursor, out.Cursor))
 	}
 	return res
+}
+
+// snapshotText is an event's snapshot as MCP gives it: a Visual-mode
+// snapshot's points, in screen pixels, put in the screenshot's, as
+// visual_snapshot does. The screen's size is read once for all of an
+// answer's events (sc), without a screenshot, which would count as use.
+func (s *Server) snapshotText(ctx context.Context, extra *sdk.RequestExtra, sessionID, snap string, sc **screen) string {
+	if !controlPoint.MatchString(snap) {
+		return snap // API mode's have no points
+	}
+	if *sc == nil {
+		got, err := s.sessionScreen(ctx, extra, sessionID, "read the snapshot")
+		if err != nil {
+			return "Its snapshot's points couldn't be put in the screenshot's pixels: take a visual_snapshot instead."
+		}
+		*sc = &got
+	}
+	return controlPoint.ReplaceAllStringFunc(snap, func(l string) string {
+		m := controlPoint.FindStringSubmatch(l)
+		x, _ := strconv.Atoi(m[2])
+		y, _ := strconv.Atoi(m[3])
+		x, y = (*sc).FromScreen(x, y)
+		return m[1] + " @" + strconv.Itoa(x) + "," + strconv.Itoa(y)
+	})
 }

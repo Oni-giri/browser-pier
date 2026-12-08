@@ -146,7 +146,9 @@ func TestWatchRoutes(t *testing.T) {
 func TestBadWatches(t *testing.T) {
 	f := newFixture(t)
 	s := f.start(f.all, "google", "visual")
-	for _, body := range []string{`{}`, `{"kind": "sound"}`, `{"kind": "timer"}`, `{"kind": "timer", "every_s": 1, "screenshot": true}`,
+	for _, body := range []string{`{}`, `{"kind": "smell"}`, `{"kind": "silent"}`, `{"kind": "sound", "for_s": 3}`, `{"kind": "element"}`,
+		`{"kind": "element", "target": "role=generic"}`, `{"kind": "element", "target": "text=Save"}`, `{"kind": "chooser_opened", "gone": true}`,
+		`{"kind": "session", "snapshot": true}`, `{"kind": "download_finished", "target": "x"}`, `{"kind": "timer"}`, `{"kind": "timer", "every_s": 1, "screenshot": true}`,
 		`{"kind": "timer", "every_s": -5}`, `{"kind": "timer", "every_s": 99999999999999}`, `{"kind": "session", "screenshot": true}`,
 		`{"kind": "text", "text": "x", "interval_s": 1}`, `{"kind": "text", "text": "` + strings.Repeat("x", 201) + `"}`,
 		`{"kind": "changed", "region": {"x": 9000, "y": 1, "w": 10, "h": 10}}`, `{"kind": "tabs", "url": "http://10.0.0.1/"}`, `{"kind": "tabs"} x`} {
@@ -573,5 +575,63 @@ func TestWatchRoutesNeverTouch(t *testing.T) {
 		if bytes.Contains(src, []byte(call)) {
 			t.Errorf("watches.go calls %s", call)
 		}
+	}
+}
+
+// fakeBell is the admin's webhook switch for watches.
+type fakeBell struct{ on bool }
+
+func (b fakeBell) WatchFiredOn() bool                     { return b.on }
+func (b fakeBell) WatchFired(string, string, uint64) bool { return b.on }
+
+// Phase 2 through the API: an element watch with a snapshot in Visual
+// mode, a file chooser, and what a webhook watch is told of its switch.
+func TestPhase2WatchesThroughTheAPI(t *testing.T) {
+	f := newFixture(t)
+	s := f.start(f.all, "google", "visual")
+	f.setTree(loginTree(onScreen), nil)
+	w := f.setWatch(f.all, s.ID, `{"kind": "element", "target": "role=button[name=\"sign IN\"]", "snapshot": true, "webhook": true}`)
+	if w.Target != `role=button[name="sign IN"]` || !w.Snapshot || !w.Webhook || w.WebhookActive == nil || *w.WebhookActive || w.IntervalS != 10 {
+		t.Fatalf("set: %+v", w)
+	}
+	got := f.events(f.all, s.ID, 0, 10)
+	if len(got.Events) != 1 {
+		t.Fatalf("%+v", got)
+	}
+	e := got.Events[0]
+	if e.Kind != "element" || !e.Initial || e.What != `element "role=button[name=\"sign IN\"]" is visible on the page` {
+		t.Errorf("the event: %+v", e)
+	}
+	if !strings.Contains(e.Snapshot, `button "Sign in" @644,178`) || e.SnapshotMissing != "" || e.SnapshotSkippedBusy {
+		t.Errorf("its snapshot: %q (%+v)", e.Snapshot, e)
+	}
+	// Its ref is the session's: visual_snapshot's next refs agree.
+	_, snap := f.vsnapshot(f.all, s.ID, `{}`)
+	if ref := refNamed(t, snap, `button "Sign in"`); !strings.Contains(e.Snapshot, ref+` button "Sign in"`) {
+		t.Errorf("the event's ref isn't the session's %s:\n%s", ref, e.Snapshot)
+	}
+	// Visual mode refuses role=generic, saying why.
+	var out map[string]string
+	code, _, raw := f.request(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/watches", `{"kind": "element", "target": "role=generic[name=\"x\"]"}`)
+	if code != http.StatusBadRequest || json.Unmarshal([]byte(raw), &out) != nil || !strings.Contains(out["error"], "role=generic isn't for Visual mode") {
+		t.Errorf("role=generic: %d %s", code, raw)
+	}
+
+	// A chooser open as it is set fires at once; with the switch on, a
+	// webhook watch says so.
+	f.m.SetWatchDoorbell(fakeBell{on: true})
+	f.b.mu.Lock()
+	f.b.choosers = `[{"id": "c3", "multiple": false, "accept": ["*.pdf"]}]`
+	f.b.mu.Unlock()
+	w = f.setWatch(f.all, s.ID, `{"kind": "chooser_opened", "webhook": true}`)
+	if w.WebhookActive == nil || !*w.WebhookActive {
+		t.Fatalf("with the switch on: %+v", w)
+	}
+	if w = f.setWatch(f.all, s.ID, `{"kind": "chooser_opened"}`); w.WebhookActive != nil {
+		t.Errorf("without webhook, it says of the switch: %+v", w)
+	}
+	got = f.events(f.all, s.ID, got.Cursor, 10)
+	if len(got.Events) == 0 || got.Events[0].What != "a file chooser is open (c3): choose_files answers or cancels it" || strings.Contains(raw, "pdf") {
+		t.Errorf("the chooser's event: %+v", got)
 	}
 }
