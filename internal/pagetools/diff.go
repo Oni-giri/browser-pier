@@ -49,8 +49,9 @@ const (
 // keySeed seeds the items' keys; keys are compared only within this process.
 var keySeed = maphash.MakeSeed()
 
-// itemKey identifies an item's line for a diff: its node (so its ref) and
-// everything its line shows, except focus, which every click moves. Its
+// itemKey identifies an item's line for a diff: its node (so its ref), its
+// document when it is in an iframe, and everything its line shows, except
+// focus, which every click moves. Its
 // tier, group and place in the list aren't part of it: they change the
 // snapshot's order, not the line.
 func itemKey(it item) uint64 {
@@ -67,6 +68,14 @@ func itemKey(it item) uint64 {
 		kind = "i"
 	}
 	_, _ = h.WriteString(kind + strconv.FormatInt(it.backend, 10))
+	if it.in != nil {
+		// The node's document: an iframe's that navigated is another one.
+		_ = h.WriteByte(2)
+		_, _ = h.WriteString(it.in.id + " " + it.in.loader)
+	}
+	if it.sub != nil {
+		_ = h.WriteByte(3) // the iframe's document was read: no "(not read)"
+	}
 	for _, s := range []string{it.role, it.name, it.value, it.text} {
 		_ = h.WriteByte(0)
 		_, _ = h.WriteString(s)
@@ -107,7 +116,7 @@ func compact(items []item) []item {
 func baseSize(items []item) int {
 	n := 0
 	for _, it := range items {
-		n += 160 + len(it.role) + len(it.name) + len(it.value) + len(it.text)
+		n += 176 + len(it.role) + len(it.name) + len(it.value) + len(it.text)
 		for _, st := range it.states {
 			n += 16 + len(st)
 		}
@@ -308,14 +317,23 @@ func (d itemDiff) render(line func(it item, old bool) string) (body, trailer str
 	return b.String(), trailer
 }
 
-// linkParents sets each item's parent: the nearest item whose node is an
-// ancestor of its own in the DOM (a control in a paragraph has the
-// paragraph's text as its parent). Text items stand for their block, so
-// their parents are looked for from the block up. Memoised per node, so
-// a deep tree costs one walk in all.
-func linkParents(items []item, d *dom) {
+// linkParents sets the parent of each item of document fd (nil: the top
+// document): the nearest item whose node is an ancestor of its own in the
+// DOM (a control in a paragraph has the paragraph's text as its parent).
+// Text items stand for their block, so their parents are looked for from
+// the block up. In an iframe's document, an item with none has the
+// iframe's line as its parent. Memoised per node, so a deep tree costs
+// one walk in all.
+func linkParents(items []item, d *dom, fd *subDoc) {
 	owner := make(map[int]int, len(items)) // node index → first item on it
+	frameLine := 0                         // the iframe's line, plus one
 	for i, it := range items {
+		if fd != nil && it.sub == fd {
+			frameLine = i + 1
+		}
+		if it.in != fd {
+			continue
+		}
 		if ni, ok := d.byBack[it.backend]; ok {
 			if _, dup := owner[ni]; !dup {
 				owner[ni] = i
@@ -345,12 +363,17 @@ func linkParents(items []item, d *dom) {
 		return res
 	}
 	for i := range items {
+		if items[i].in != fd {
+			continue
+		}
 		ni, ok := d.byBack[items[i].backend]
 		if !ok {
 			continue
 		}
 		if p := nearest(d.parent(ni)); p > 0 && p-1 != i {
 			items[i].parent = p
+		} else if frameLine > 0 {
+			items[i].parent = frameLine
 		}
 	}
 }
@@ -509,7 +532,7 @@ func (c *call) changes(ctx context.Context, keepWhole bool) (*page, diffResult, 
 		navigated.kind = diffMovedUnder
 		return p, navigated, nil
 	}
-	c.st.refs.dropStale(target, p.loader)
+	c.st.refs.dropStale(target, p.live...)
 	b := c.t.baseline(sid, target)
 	switch {
 	case b == nil:
@@ -529,13 +552,14 @@ func (c *call) changes(ctx context.Context, keepWhole bool) (*page, diffResult, 
 	cur := compact(p.items)
 	oldPage := &page{frame: b.frame, loader: b.loader}
 	body, trailer := diffItems(b.items, cur).render(func(it item, old bool) string {
-		if !it.control && !it.iframe {
-			return capText(fence.TextLine(it.text), maxDiffText)
-		}
+		pg := p
 		if old {
-			return c.line(oldPage, it)
+			pg = oldPage
 		}
-		return c.line(p, it)
+		if !it.control && !it.iframe {
+			return c.framePrefix(pg, it.in) + capText(fence.TextLine(it.text), maxDiffText)
+		}
+		return c.line(pg, it)
 	})
 	c.t.keepBaseline(c.lease.Ctx, sid, target, p.frame, p.loader, cur)
 	return p, diffResult{kind: diffDone, body: body, trailer: trailer}, nil

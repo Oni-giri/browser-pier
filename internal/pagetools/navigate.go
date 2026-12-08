@@ -170,7 +170,7 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 				return "", err
 			}
 		}
-		c.st.refs.dropStale(c.tgt.ID, c.loader)
+		c.dropStaleRefs(ctx)
 		if c.unreachable != "" && c.loader != before {
 			// The tab moved to the browser's error page. (Still on the
 			// error page it was on, its address is no news of this one.)

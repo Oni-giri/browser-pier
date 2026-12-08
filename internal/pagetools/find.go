@@ -30,8 +30,9 @@ type FindIn struct {
 }
 
 // Find looks for text in the active tab, case-insensitively, over what a
-// snapshot reads (all of it, not only what fits a budget), and returns
-// each match with the text around it and the nearest ref. On a page too
+// snapshot reads (all of it, not only what fits a budget, same-process
+// iframes included), and returns each match with the text around it and
+// the nearest ref, "[in <iframe's ref>]" first for a match in an iframe. On a page too
 // large to snapshot it reads the DOM snapshot's text alone.
 func (t *Tools) Find(ctx context.Context, s sessions.Session, who Caller, in FindIn) (string, error) {
 	query := strings.TrimSpace(in.Text)
@@ -53,7 +54,7 @@ func (t *Tools) Find(ctx context.Context, s sessions.Session, who Caller, in Fin
 		if err != nil {
 			return "", err
 		}
-		c.st.refs.dropStale(c.tgt.ID, c.loader)
+		c.st.refs.dropStale(c.tgt.ID, p.live...)
 		needle := fold(query)
 		nlen := utf8.RuneCountInString(needle)
 		var out []string
@@ -97,7 +98,7 @@ func (t *Tools) Find(ctx context.Context, s sessions.Session, who Caller, in Fin
 				if to < len(r) {
 					ctxText += "…"
 				}
-				l := c.ref(p, it.backend) + " " + ctxText
+				l := c.framePrefix(p, it.in) + c.ref(p, it) + " " + ctxText
 				out = append(out, l)
 				size += len(l)
 			}

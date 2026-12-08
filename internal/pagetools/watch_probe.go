@@ -235,7 +235,7 @@ func (t *Tools) WatchSnapshot(ctx context.Context, s sessions.Session, gen uint6
 	if moved {
 		return "", errTargetMoved
 	}
-	st.refs.dropStale(c.tgt.ID, p.loader)
+	st.refs.dropStale(c.tgt.ID, p.live...)
 	body, marker := c.render(p, DefaultMaxChars)
 	out := fence.WrapPage("page snapshot", fence.Page{
 		URL:     capText(collapse(p.url), maxHeader),

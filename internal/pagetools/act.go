@@ -375,7 +375,7 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 			if err != nil {
 				return out + "\nThe snapshot after it failed: " + c.fail(err).Error(), nil
 			}
-			c.st.refs.dropStale(c.tgt.ID, p.loader)
+			c.st.refs.dropStale(c.tgt.ID, p.live...)
 			if moved {
 				c.t.dropBaseline(c.sess.ID, c.tgt.ID)
 			} else {

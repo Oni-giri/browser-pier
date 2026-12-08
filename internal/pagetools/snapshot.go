@@ -33,7 +33,9 @@ type SnapshotIn struct {
 // budget, its controls with refs and its text, the open modal first, then
 // the controls on top of the page (in a fixed box such as a cookie bar,
 // or an open popover), then what is in view, the main content and the
-// rest. A marker says what was left out.
+// rest. A marker says what was left out. Shown iframes in the page's
+// process are read in their place (joinFrames), their lines marked with
+// their iframe's ref.
 func (t *Tools) Snapshot(ctx context.Context, s sessions.Session, who Caller, in SnapshotIn) (string, error) {
 	budget := DefaultMaxChars
 	if in.MaxChars != nil {
@@ -85,7 +87,7 @@ func (t *Tools) Snapshot(ctx context.Context, s sessions.Session, who Caller, in
 			if p, moved, err = c.readDoc(ctx); err != nil {
 				return "", err
 			}
-			c.st.refs.dropStale(c.tgt.ID, p.loader)
+			c.st.refs.dropStale(c.tgt.ID, p.live...)
 			if moved {
 				c.t.dropBaseline(c.sess.ID, c.tgt.ID)
 			} else {
@@ -127,17 +129,24 @@ func header(p *page) string {
 	return "URL: " + capText(p.url, maxHeader) + "\nTitle: " + capText(strings.Join(strings.Fields(p.title), " "), maxHeader)
 }
 
-// line is how an item reads in a snapshot; controls and iframes get a ref.
+// line is how an item reads in a snapshot; controls and iframes get a
+// ref. An item inside a same-process iframe starts with "[in <the
+// iframe's ref>]": the iframe's line says where the frame's document is
+// from. An iframe whose document was read has no "(not read)".
 func (c *call) line(p *page, it item) string {
+	pre := c.framePrefix(p, it.in)
 	if !it.control && !it.iframe {
-		return fence.TextLine(it.text) // never a control line's look-alike
+		return pre + fence.TextLine(it.text) // never a control line's look-alike
 	}
-	ref := c.ref(p, it.backend)
+	ref := c.ref(p, it)
 	if it.iframe {
-		return ref + " iframe " + iframeOrigin(it.name) + " (not read)"
+		if it.sub != nil {
+			return pre + ref + " iframe " + iframeOrigin(it.name)
+		}
+		return pre + ref + " iframe " + iframeOrigin(it.name) + " (not read)"
 	}
 	var b strings.Builder
-	b.WriteString(ref + " " + it.role + " " + quote(capText(strings.Join(strings.Fields(it.name), " "), maxField)))
+	b.WriteString(pre + ref + " " + it.role + " " + quote(capText(strings.Join(strings.Fields(it.name), " "), maxField)))
 	if it.value != "" {
 		b.WriteString(" = " + it.value)
 	}
@@ -145,6 +154,16 @@ func (c *call) line(p *page, it item) string {
 		b.WriteString(" [" + st + "]")
 	}
 	return b.String()
+}
+
+// framePrefix is how a line in iframe document fd starts: "[in e5] ",
+// e5 being the iframe's ref; "" in the top document. Page text can't make
+// a line that starts so: fence.TextLine marks text that starts with "[".
+func (c *call) framePrefix(p *page, fd *subDoc) string {
+	if fd == nil {
+		return ""
+	}
+	return "[in " + c.st.refs.ref(p.key(c.tgt.ID, fd.parent, fd.owner)) + "] "
 }
 
 // iframeOrigin formats an iframe's resolved document origin, or
@@ -162,9 +181,9 @@ func quote(s string) string {
 	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
 }
 
-// ref is the ref of a node of the page's document.
-func (c *call) ref(p *page, backend int64) string {
-	return c.st.refs.ref(refKey{target: c.tgt.ID, frame: p.frame, loader: p.loader, backend: backend})
+// ref is the ref of an item's node, in its document.
+func (c *call) ref(p *page, it item) string {
+	return c.st.refs.ref(p.key(c.tgt.ID, it.in, it.backend))
 }
 
 // render spends the budget in tier order (controls before text within
@@ -179,11 +198,20 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 	omittedControls, omittedChars := 0, 0
 	full := false
 	summed := map[int]bool{}
+	// A line inside a same-process iframe comes after its iframe's line,
+	// which then says where the frame is from: shown ahead of its own
+	// tier's place if need be (framesAhead), and only once.
+	frameAt, shownFrames := map[*subDoc]int{}, map[int]bool{}
+	for i, it := range p.items {
+		if it.sub != nil {
+			frameAt[it.sub] = i
+		}
+	}
 	for tier := range nTiers {
 		var lines []string
 		for _, pass := range []bool{true, false} { // controls, then text
-			for _, it := range p.items {
-				if it.tier != tier || (it.control || it.iframe) != pass {
+			for i, it := range p.items {
+				if it.tier != tier || (it.control || it.iframe) != pass || shownFrames[i] {
 					continue
 				}
 				if g := p.groups[it.group]; g != nil && g.controls > navLimit {
@@ -209,7 +237,12 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 					}
 					continue
 				}
-				l := c.lineIfFits(p, it, left)
+				ahead, at := c.framesAhead(p, it.in, frameAt, shownFrames)
+				room := left
+				for _, a := range ahead {
+					room -= len([]rune(a)) + 1
+				}
+				l := c.lineIfFits(p, it, room)
 				if l == "" {
 					full = true
 					if pass {
@@ -219,10 +252,13 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 						// its line as shown, so a look-alike keeps its
 						// "text: " prefix.
 						n := len([]rune(it.text))
-						if left > 40 {
-							l = capText(fence.TextLine(it.text), left-1)
-							omittedChars += n - len([]rune(l)) + 1
-							lines = append(lines, l)
+						if room > 40 {
+							l = capText(c.line(p, it), room-1)
+							omittedChars += n - len([]rune(l)) + 1 + len([]rune(c.framePrefix(p, it.in)))
+							lines = append(append(lines, ahead...), l)
+							for _, k := range at {
+								shownFrames[k] = true
+							}
 							left = 0
 						} else {
 							omittedChars += n
@@ -230,8 +266,14 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 					}
 					continue
 				}
-				lines = append(lines, l)
-				left -= len([]rune(l)) + 1
+				lines = append(append(lines, ahead...), l)
+				for _, k := range at {
+					shownFrames[k] = true
+				}
+				if it.sub != nil {
+					shownFrames[i] = true
+				}
+				left = room - len([]rune(l)) - 1
 			}
 		}
 		if len(lines) > 0 {
@@ -274,11 +316,26 @@ func (c *call) summary(p *page, id int, g *group) string {
 	return fmt.Sprintf("%s with %d controls: %s… (use find for them)", label, g.controls, strings.Join(names, ", "))
 }
 
+// framesAhead are the lines of the iframes a line in document fd is
+// inside of that aren't shown yet, outermost first, with their indices
+// in the page's items.
+func (c *call) framesAhead(p *page, fd *subDoc, frameAt map[*subDoc]int, shown map[int]bool) (lines []string, at []int) {
+	for ; fd != nil; fd = fd.parent {
+		k, ok := frameAt[fd]
+		if !ok || shown[k] {
+			break
+		}
+		lines = append([]string{c.line(p, p.items[k])}, lines...)
+		at = append(at, k)
+	}
+	return lines, at
+}
+
 // lineIfFits is the item's line if it fits in left characters, else "".
 // A control's ref is only made once its line is shown.
 func (c *call) lineIfFits(p *page, it item, left int) string {
 	if !it.control && !it.iframe {
-		l := fence.TextLine(it.text)
+		l := c.line(p, it)
 		if len([]rune(l))+1 > left {
 			return ""
 		}
@@ -287,6 +344,9 @@ func (c *call) lineIfFits(p *page, it item, left int) string {
 	// Estimate before making a ref, so refs aren't spent on lines that
 	// won't be shown.
 	est := len(it.role) + len([]rune(capText(it.name, maxField))) + len([]rune(it.value)) + 16
+	if it.in != nil {
+		est += 12 // "[in e5] "
+	}
 	for _, st := range it.states {
 		est += len(st) + 3
 	}

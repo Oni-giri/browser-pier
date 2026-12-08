@@ -52,9 +52,15 @@ type fnode struct {
 
 	// An iframe's document: docURL if it is in the page's process,
 	// remoteURL if out of it (a target of its own, as from another site).
-	// frameDoc is an in-process iframe's whole document (docURL its URL).
+	// frameDoc is an in-process iframe's whole document (docURL its URL),
+	// frameLoader its document's loader ID (set by number if empty); a
+	// frame document's owner is its iframe. inset is an iframe's border
+	// and padding: where its frame's viewport starts in its box.
 	docURL, remoteURL string
 	frameDoc          *fnode
+	frameLoader       string
+	owner             *fnode
+	inset             float64
 }
 
 func box(x, y, w, h float64) *[4]float64 { return &[4]float64{x, y, w, h} }
@@ -203,24 +209,83 @@ func (fb *fakeBrowser) addTab(url string, doc *fnode, front bool) *ftab {
 	return tb
 }
 
-// number gives a tree's nodes backend IDs (once) and parents.
+// number gives a tree's nodes backend IDs (once: new nodes get IDs past
+// every one already given) and parents, and its in-process frames their
+// documents' owners and loaders.
 func number(doc *fnode) {
 	next := int64(1)
+	var top func(n *fnode)
+	top = func(n *fnode) {
+		next = max(next, n.backend+1)
+		for _, k := range n.kids {
+			top(k)
+		}
+		if n.frameDoc != nil {
+			top(n.frameDoc)
+		}
+	}
+	top(doc)
 	var walk func(n, p *fnode)
 	walk = func(n, p *fnode) {
 		n.parent = p
 		if n.backend == 0 {
 			n.backend = next
+			next++
 		}
-		next = max(next, n.backend) + 1
 		for _, k := range n.kids {
 			walk(k, n)
 		}
 		if n.frameDoc != nil {
 			walk(n.frameDoc, nil) // a document of its own
+			n.frameDoc.owner = n
+			if n.frameLoader == "" {
+				n.frameLoader = fmt.Sprintf("FL-%d", n.backend)
+			}
 		}
 	}
 	walk(doc, nil)
+}
+
+// fakeFrames is Page.getFrameTree's child frames of document doc: its
+// in-process iframes' documents, nested ones under theirs.
+func fakeFrames(doc *fnode) []any {
+	var out []any
+	var walk func(n *fnode)
+	walk = func(n *fnode) {
+		if n.frameDoc != nil {
+			out = append(out, map[string]any{"frame": map[string]any{"id": frameID(n), "loaderId": n.frameLoader, "url": n.docURL},
+				"childFrames": fakeFrames(n.frameDoc)})
+			return
+		}
+		for _, k := range n.kids {
+			walk(k)
+		}
+	}
+	walk(doc)
+	return out
+}
+
+// frameOwner is the in-process iframe whose frame ID is id, nil if none.
+func frameOwner(doc *fnode, id string) *fnode {
+	var found *fnode
+	var walk func(n *fnode)
+	walk = func(n *fnode) {
+		if found != nil {
+			return
+		}
+		if n.frameDoc != nil && frameID(n) == id {
+			found = n
+			return
+		}
+		for _, k := range n.kids {
+			walk(k)
+		}
+		if n.frameDoc != nil {
+			walk(n.frameDoc)
+		}
+	}
+	walk(doc)
+	return found
 }
 
 func (fb *fakeBrowser) tab(id string) *ftab {
@@ -282,6 +347,9 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 				for _, k := range n.kids {
 					walk(k)
 				}
+				if n.frameDoc != nil {
+					walk(n.frameDoc)
+				}
 			}
 			if t.doc != nil {
 				walk(t.doc)
@@ -338,13 +406,27 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 		if tb.unreachable != "" {
 			frame["unreachableUrl"] = tb.unreachable
 		}
-		return map[string]any{"frameTree": map[string]any{"frame": frame}}, nil
+		tree := map[string]any{"frame": frame}
+		if kids := fakeFrames(tb.doc); len(kids) > 0 {
+			tree["childFrames"] = kids
+		}
+		return map[string]any{"frameTree": tree}, nil
 	case "Page.createIsolatedWorld":
+		// A world in an iframe's document is named by its frame and
+		// loader too: "<tab>/<loader>/<frame>@<frame loader>".
+		world := tb.id + "/" + tb.loader
+		if id, _ := p["frameId"].(string); id != "F-"+tb.id {
+			o := frameOwner(tb.doc, id)
+			if o == nil {
+				return nil, cdptest.Error{Message: "No frame for given id found"}
+			}
+			world += "/" + id + "@" + o.frameLoader
+		}
 		fb.nextCtx++
 		for strings.HasSuffix(fb.worlds[fb.nextCtx], "/main") && strings.HasPrefix(fb.worlds[fb.nextCtx], tb.id+"/"+tb.loader) {
 			fb.nextCtx++ // taken by a main world of this document
 		}
-		fb.worlds[fb.nextCtx] = tb.id + "/" + tb.loader
+		fb.worlds[fb.nextCtx] = world
 		return map[string]any{"executionContextId": fb.nextCtx}, nil
 	case "Runtime.evaluate":
 		// Only the bootstrap reaches the browser: globalThis, as a handle.
@@ -360,6 +442,13 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 	case "DOMSnapshot.captureSnapshot":
 		return fb.snapshot(tb, p), nil
 	case "Accessibility.getFullAXTree":
+		if id, ok := p["frameId"].(string); ok && id != "F-"+tb.id {
+			o := frameOwner(tb.doc, id)
+			if o == nil {
+				return nil, cdptest.Error{Message: "Frame with the given frameId is not found."}
+			}
+			return map[string]any{"nodes": axTree(o.frameDoc)}, nil
+		}
 		return map[string]any{"nodes": axTree(tb.doc)}, nil
 	case "Page.navigate":
 		url, _ := p["url"].(string)
@@ -450,7 +539,7 @@ func (fb *fakeBrowser) go_(tb *ftab, url string) {
 func (fb *fakeBrowser) onGlobal(tb *ftab, p map[string]any) (any, error) {
 	id := p["objectId"].(string)
 	parts := strings.SplitN(id, "/", 3)
-	if len(parts) != 3 || !strings.HasPrefix(parts[2], tb.id+"/"+tb.loader) {
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], tb.id+"/"+tb.loader) || !fb.worldLive(tb, parts[2]) {
 		return nil, cdptest.Error{Message: "Could not find object with given id"}
 	}
 	if strings.HasSuffix(parts[2], "/main") {
@@ -479,6 +568,22 @@ func (fb *fakeBrowser) onGlobal(tb *ftab, p map[string]any) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"result": map[string]any{"type": "object", "value": v}}, nil
+}
+
+// worldLive says whether world (as Page.createIsolatedWorld named it)
+// is in a document tb still shows: an iframe's world dies when its frame
+// navigates or goes.
+func (fb *fakeBrowser) worldLive(tb *ftab, world string) bool {
+	rest, ok := strings.CutPrefix(world, tb.id+"/"+tb.loader)
+	if !ok {
+		return false
+	}
+	id, loader, framed := strings.Cut(strings.TrimPrefix(rest, "/"), "@")
+	if !framed {
+		return true
+	}
+	o := frameOwner(tb.doc, id)
+	return o != nil && o.frameLoader == strings.TrimSuffix(loader, "/main")
 }
 
 func (fb *fakeBrowser) evaluate(tb *ftab, expr string) (any, error) {
@@ -541,8 +646,8 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 	var docs []any
 	// build adds a document (root, with its URL and title) and, as it
 	// meets them, its iframes' documents; it returns its index.
-	var build func(root *fnode, url, title, frameID string, scroll [2]float64, top bool) int
-	build = func(root *fnode, url, title, frameID string, scroll [2]float64, top bool) int {
+	var build func(root *fnode, url, title, fid string, scroll [2]float64, top bool) int
+	build = func(root *fnode, url, title, fid string, scroll [2]float64, top bool) int {
 		at := len(docs)
 		docs = append(docs, nil)
 		var parent, typ, name, value []int
@@ -595,7 +700,7 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 			case n.frameDoc != nil:
 				// An in-process iframe's whole document.
 				subIdx = append(subIdx, i)
-				subVal = append(subVal, build(n.frameDoc, n.docURL, "", "F-"+n.docURL, [2]float64{}, false))
+				subVal = append(subVal, build(n.frameDoc, n.docURL, "", frameID(n), [2]float64{}, false))
 			case n.docURL != "":
 				// Only its URL.
 				subIdx = append(subIdx, i)
@@ -638,7 +743,7 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 			}
 		}
 		docs[at] = map[string]any{
-			"documentURL": s(url), "title": s(title), "frameId": s(frameID),
+			"documentURL": s(url), "title": s(title), "frameId": s(fid),
 			"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
 				"backendNodeId": back, "attributes": attrs,
 				"inputValue":           map[string]any{"index": inputIdx, "value": inputVal},

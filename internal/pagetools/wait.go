@@ -536,7 +536,7 @@ func (c *call) checkTarget(ctx context.Context, w *waiter) (waitCheck, error) {
 	}
 	if picked >= 0 {
 		w.ambiguous = time.Time{}
-		c.st.refs.dropStale(c.tgt.ID, r.loader)
+		c.st.refs.dropStale(c.tgt.ID, r.live...)
 		ref := c.st.refs.ref(refKey{target: c.tgt.ID, frame: r.frame, loader: r.loader, backend: r.matches[picked].backend})
 		return waitCheck{ok: true, note: " (it is " + ref + ")"}, nil
 	}

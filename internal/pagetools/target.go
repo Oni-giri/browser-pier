@@ -273,8 +273,11 @@ type candidate struct {
 // the visible elements of that role.
 type targetRead struct {
 	frame, loader string
-	matches       []candidate
-	near          []candidate
+	// live lists the documents the tab's frames showed after the read,
+	// whose refs stay (refs.dropStale).
+	live    []string
+	matches []candidate
+	near    []candidate
 }
 
 // inField says whether a node is inside an input or a textarea, a few
@@ -349,19 +352,20 @@ func (c *call) readTarget(ctx context.Context, t target) (*targetRead, error) {
 		return nil, err
 	}
 	// The read must be of one document: refs are made for it.
-	f, err := c.topFrame(ctx, c.tgt)
+	tree, err := c.frames(ctx, c.tgt)
 	if err != nil {
 		return nil, err
 	}
-	if f.ID != r.frame || f.LoaderID != r.loader {
+	if tree.Frame.ID != r.frame || tree.Frame.LoaderID != r.loader {
 		return nil, errTargetMoved
 	}
+	r.live = tree.live()
 	return r, nil
 }
 
 // axWalk calls visit on each node of the AX tree in document order, from
-// its roots, not going into iframes (their documents aren't read) nor
-// under a node visit says to skip. It stops when ctx ends.
+// its roots, not going into iframes (a target reads the top document
+// alone) nor under a node visit says to skip. It stops when ctx ends.
 func axWalk(ctx context.Context, nodes []axNode, visit func(n *axNode) (descend bool), after func(n *axNode)) error {
 	byID := make(map[string]*axNode, len(nodes))
 	for i := range nodes {
@@ -705,7 +709,7 @@ func (c *call) ambiguous(t target, r *targetRead) error {
 // names and text are the page's), then says how many more there are.
 // A field's value is never shown: only its role and name.
 func (c *call) candidates(r *targetRead, cs []candidate) string {
-	c.st.refs.dropStale(c.tgt.ID, r.loader)
+	c.st.refs.dropStale(c.tgt.ID, r.live...)
 	lines := make([]string, 0, min(len(cs), maxCandidates))
 	for _, cd := range cs[:min(len(cs), maxCandidates)] {
 		role := cd.role
@@ -748,6 +752,6 @@ func (c *call) resolveTarget(ctx context.Context, raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c.st.refs.dropStale(c.tgt.ID, r.loader)
+	c.st.refs.dropStale(c.tgt.ID, r.live...)
 	return c.st.refs.ref(refKey{target: c.tgt.ID, frame: r.frame, loader: r.loader, backend: backend}), nil
 }
