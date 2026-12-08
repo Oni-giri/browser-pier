@@ -46,6 +46,11 @@ const fillConnWait = 5 * time.Second
 // works while the browser is Running or waits for help (the approval in
 // between), never while a person has control (ErrHumanDriving), and
 // fails with ErrNotRunning if the session ends meanwhile.
+//
+// One fill at a time: while a fill holds the session, another's FillHold
+// fails with ErrFillHeld, so two fills never interleave their keys, nor
+// one check the page while another types. No fill takes a second hold
+// while it has one.
 func (m *Manager) FillHold(id string) (release func(), err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -55,6 +60,8 @@ func (m *Manager) FillHold(id string) (release func(), err error) {
 		return nil, ErrNotRunning
 	case l.human:
 		return nil, ErrHumanDriving
+	case l.fillHolds > 0:
+		return nil, ErrFillHeld
 	}
 	l.fillHolds++
 	l.holds++
