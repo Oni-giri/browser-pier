@@ -97,8 +97,12 @@ const (
 // sandbox check to that nested shape: a browser from an older image would
 // keep Chromium on the container's network; 22 adds the entrypoint's
 // POST /input/secret, which types a vault fill's value read from xdotool's
-// stdin (Visual mode): an older one answers 404, so no fill could type.
-const Spec = "22"
+// stdin (Visual mode): an older one answers 404, so no fill could type;
+// 23 has POST /input/secret bind the value's characters the keyboard map
+// lacks to spare keys before xdotool types them, as /input/type does: an
+// older one leaves xdotool to bind each for its press alone, and a busy
+// machine dropped some.
+const Spec = "23"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
