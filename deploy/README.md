@@ -272,9 +272,10 @@ BrowserPier can tell one webhook when a person is needed, so a handoff asked by 
 | `handoff.expired` | nobody handed back within 15 minutes | yes |
 | `handoff.cancelled` | five wrong PINs cancelled it (`cause: "wrong_pins"`) | yes |
 | `browser.failed` | a browser failed to start, crashed, didn't close cleanly or was lost (`category`: `start_failed`, `crashed`, `unclean_close`, `lost`) | no |
+| `watch.fired` | an agent's watch set with `webhook: true` fired: a doorbell, so a headless agent knows to read its events | no |
 | `test` | **Send test** in Settings | |
 
-Nothing is sent when a person hands back (done or can't), when a handoff ends by its `until_url`, when the agent withdraws it, or when its browser stops. At most 6 `handoff.requested` per profile are sent in 15 minutes; past that they are dropped and logged.
+Nothing is sent when a person hands back (done or can't), when a handoff ends by its `until_url`, when the agent withdraws it, or when its browser stops. At most 6 `handoff.requested` per profile are sent in 15 minutes; past that they are dropped and logged. `watch.fired` has its own limit of 6 per profile in 15 minutes, is sent once while the event that rang is unread, and is dropped once 32 events wait, so it never crowds out the others.
 
 ### The body
 
@@ -303,6 +304,7 @@ A JSON POST of a few hundred bytes, made only of BrowserPier's own words and typ
 - `origin` is the page's scheme and host. The page chose it, so it is never part of the sentence, where a chat would make it a link.
 - Never in it: the agent's `detail` (it reads untrusted pages and could be talked into writing "go to … and enter your password"; read it on the handoff page instead), the person's note, the agent's withdrawal note, `until_url`, page text, titles, paths or queries, or a browser's error or log.
 - `handoff.expired` and `handoff.cancelled` carry the same fields with the profile's page as `url`, and `cause` for cancelled. `browser.failed` carries `profile`, `category` and the profile's page as `url`.
+- `watch.fired` carries `profile`, `watch_id` and `cursor` (the event's, for the agent's `GET …/events?after=`), and no `url`: never the watch's condition, a page's text or address, or the event itself. Its sentence reads `BrowserPier · google: an agent's watch fired (watch w_…, event 1796142600001). Open BrowserPier to see it.`
 
 **The link.** For a handoff whose policy is **Link + PIN** or **Full sign-in**, `url` is the handoff's single-use link: opening it asks for the PIN or the admin password and unlocks nothing until then, so a chat app fetching it for a preview does no harm. For **One tap**, the first open would take the link, and a preview could do it, so `url` is the profile's page instead, which needs you signed in and shows the request with Done and Can't do this. Raise the profile's policy to get the link itself in the chat.
 
