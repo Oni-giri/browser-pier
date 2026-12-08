@@ -539,7 +539,9 @@ func (c *call) refresh(ctx context.Context) error {
 		if loader == c.loader && frame == c.frame && c.world != 0 {
 			return nil
 		}
-		c.frame, c.loader, c.world = frame, loader, 0
+		// Another top document: the frames' worlds were made in its
+		// predecessor's frames.
+		c.frame, c.loader, c.world, c.subWorlds = frame, loader, 0, nil
 		cctx, cancel := context.WithTimeout(ctx, c.t.quick)
 		w, err := c.tgt.IsolatedWorld(cctx, frame)
 		cancel()
