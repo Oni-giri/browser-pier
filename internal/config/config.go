@@ -304,7 +304,7 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("BROWSERPIER_USERNS_MODE: want it unset, keep-id or keep-id:uid=N,gid=N,size=N (rootless Podman), got %q", c.UsernsMode)
 	}
 	c.Vault = vault.Config{
-		URL:            get("BROWSERPIER_VAULT_URL", ""),
+		URL:            strings.TrimSpace(get("BROWSERPIER_VAULT_URL", "")),
 		Email:          strings.TrimSpace(get("BROWSERPIER_VAULT_EMAIL", "")),
 		ClientID:       strings.TrimSpace(get("BROWSERPIER_VAULT_CLIENT_ID", "")),
 		ClientSecret:   get("BROWSERPIER_VAULT_CLIENT_SECRET", ""),

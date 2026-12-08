@@ -202,7 +202,7 @@ func TestUsernsMode(t *testing.T) {
 
 func TestVault(t *testing.T) {
 	c, err := load(env(map[string]string{
-		"BROWSERPIER_VAULT_URL":             "https://vault.example.com",
+		"BROWSERPIER_VAULT_URL":             " https://vault.example.com ",
 		"BROWSERPIER_VAULT_EMAIL":           " pier@example.com ",
 		"BROWSERPIER_VAULT_CLIENT_ID":       "user.22222222-2222-4222-8222-222222222222",
 		"BROWSERPIER_VAULT_CLIENT_SECRET":   "s3cret",
