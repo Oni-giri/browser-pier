@@ -31,7 +31,7 @@
               <span class="run-when"><b>{{dayName .Started}} {{hhmm .Started}}–{{hhmm .Ended}}</b><span class="caption">{{.Starter}} · {{.ModeLabel}} mode · {{len .Entries}} {{plural (len .Entries) "entry" "entries"}}</span></span>
               <span class="run-end{{if .Failed}} failed{{end}}">{{.EndText}}</span>
             </summary>
-            {{if .Entries}}<ol class="log">{{range .Entries}}{{template "log-entry" (logLine . "")}}{{end}}</ol>{{end}}
+            {{if .Entries}}<ol class="log">{{range .Entries}}{{template "log-entry" (logLine . ($r.LogLink .At))}}{{end}}</ol>{{end}}
           </details>
         </li>{{end}}
       </ul>

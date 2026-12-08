@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -8,11 +9,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/recording"
+	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
 const recSession = "0123456789abcdef01234567"
@@ -21,27 +24,37 @@ const recSession = "0123456789abcdef01234567"
 // for a person's control between, and loads it.
 func (f *fixture) recorded() recording.Index {
 	f.t.Helper()
-	dir := filepath.Join(f.m.Layout().DataDir, "recordings", "google", recSession)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		f.t.Fatal(err)
-	}
 	at := time.Now().Add(-time.Hour)
-	ix := recording.Index{Profile: "google", Session: recSession,
+	return f.writeRecording(recording.Index{Profile: "google", Session: recSession,
 		Segments: []recording.Segment{
 			{File: "000001.mp4", Start: at, End: at.Add(20 * time.Second)},
 			{File: "000002.mp4", Start: at.Add(60 * time.Second), End: at.Add(90 * time.Second)},
 		},
-		Gaps: []recording.Gap{{Start: at.Add(20 * time.Second), End: at.Add(60 * time.Second), Reason: recording.Person}}}
+		Gaps: []recording.Gap{{Start: at.Add(20 * time.Second), End: at.Add(60 * time.Second), Reason: recording.Person}}})
+}
+
+// writeRecording puts ix and its segments on disk, and loads it.
+func (f *fixture) writeRecording(ix recording.Index) recording.Index {
+	f.t.Helper()
+	dir := filepath.Join(f.m.Layout().DataDir, "recordings", ix.Profile, ix.Session)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		f.t.Fatal(err)
+	}
 	b, _ := json.Marshal(ix)
-	for name, body := range map[string]string{"index.json": string(b), "000001.mp4": "ftypMP4-one-0123456789", "000002.mp4": "ftypMP4-two"} {
+	bodies := map[string]string{"000001.mp4": "ftypMP4-one-0123456789", "000002.mp4": "ftypMP4-two"}
+	files := map[string]string{"index.json": string(b)}
+	for _, seg := range ix.Segments {
+		files[seg.File] = cmp.Or(bodies[seg.File], "ftypMP4")
+	}
+	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 			f.t.Fatal(err)
 		}
 	}
-	if err := f.recordings.Reconcile([]string{"google"}); err != nil {
+	if err := f.recordings.Reconcile([]string{ix.Profile}); err != nil {
 		f.t.Fatal(err)
 	}
-	got, err := f.recordings.Get("google", recSession)
+	got, err := f.recordings.Get(ix.Profile, ix.Session)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -96,6 +109,123 @@ func TestRecordingsListAndPlayer(t *testing.T) {
 	}
 	if got := f.recordings.Sessions("google"); len(got) != 0 {
 		t.Fatal("recordings left after delete all")
+	}
+}
+
+// The player shows the session's log beside the recording, live or kept
+// after a stop: an entry the recording covers links to its moment, one it
+// doesn't stays plain. A kept run's entries link to its player on the log
+// page too, and the profile page links the last run's recording. Nothing
+// of the log goes into the recording's index.
+func TestPlayerShowsTheSessionsLog(t *testing.T) {
+	f := newFixture(t)
+	f.profile("google")
+	var clicked time.Time
+	s := f.stopRun("research-bot", func(id string) {
+		f.m.NoteAttention(context.Background(), id, "research-bot", "Asked for help")
+		f.m.Note(id, "research-bot", "Clicked at 1, 2")
+		clicked = f.m.Activity(id)[0].At
+		time.Sleep(20 * time.Millisecond) // so the stop's entry is after the recording
+	})
+	// Recorded up to just after the click: the stop isn't covered.
+	ix := f.writeRecording(recording.Index{Profile: "google", Session: s.ID,
+		Segments: []recording.Segment{{File: "000001.mp4", Start: clicked.Add(-10 * time.Second), End: clicked.Add(5 * time.Millisecond)}}})
+	indexPath := filepath.Join(f.m.Layout().DataDir, "recordings", "google", s.ID, "index.json")
+	indexBefore, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stopped sessions.Activity
+	for _, a := range f.m.Runs("google")[0].Entries {
+		if a.Kind == sessions.KindSession && strings.HasPrefix(a.What, "Stopped by") {
+			stopped = a
+		}
+	}
+	if stopped.At.IsZero() || stopped.At.Before(ix.End()) {
+		t.Fatalf("the stop's entry %+v isn't after the recording, which ends %v", stopped, ix.End())
+	}
+	player := "/profiles/google/recordings/" + s.ID
+	in := player + "?t=" + strconv.FormatInt(clicked.UnixMilli(), 10)
+	out := player + "?t=" + strconv.FormatInt(stopped.At.UnixMilli(), 10)
+
+	play := f.get(player)
+	want(t, play, http.StatusOK, "Agent log", `id="rec-log"`, "Clicked at 1, 2", "Stopped by research-bot", "Asked for help",
+		in, "/profiles/google/log#run-"+s.ID)
+	if strings.Contains(play.body, out) {
+		t.Error("the player links an entry the recording doesn't cover")
+	}
+	if strings.Contains(play.body, " attention") {
+		t.Error("the player shows a past request for help in orange")
+	}
+	// The log is the page's, never the player's data.
+	_, data, _ := strings.Cut(play.body, "data-recording=")
+	data, _, _ = strings.Cut(data, ">")
+	if strings.Contains(data, "Clicked") || strings.Contains(data, "research-bot") {
+		t.Errorf("the player's data holds the log: %s", data)
+	}
+
+	log := f.get("/profiles/google/log")
+	want(t, log, http.StatusOK, in)
+	if strings.Contains(log.body, out) {
+		t.Error("the log page links a kept entry the recording doesn't cover")
+	}
+	want(t, f.get("/profiles/google"), http.StatusOK, "Last run ended", `href="`+player+`">Play its recording`)
+
+	if after, err := os.ReadFile(indexPath); err != nil || string(after) != string(indexBefore) {
+		t.Errorf("the recording's index changed: %v %s", err, after)
+	}
+
+	// A live session's log, as it is now.
+	live, _, err := f.m.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Note(live.ID, "research-bot", "Scrolled down")
+	at := f.m.Activity(live.ID)[0].At
+	f.writeRecording(recording.Index{Profile: "google", Session: live.ID,
+		Segments: []recording.Segment{{File: "000001.mp4", Start: at.Add(-time.Second), End: at.Add(time.Minute)}}})
+	want(t, f.get("/profiles/google/recordings/"+live.ID), http.StatusOK, "Scrolled down",
+		"/profiles/google/recordings/"+live.ID+"?t="+strconv.FormatInt(at.UnixMilli(), 10), `href="/profiles/google/log">Full log`)
+
+	// A recording whose log is gone says so.
+	f.recorded()
+	want(t, f.get("/profiles/google/recordings/"+recSession), http.StatusOK, "This session's log isn't kept any more", keptSentence)
+}
+
+// A recording's player shows its own session's log, never a newer
+// session's, stopped or live; and the profile page links the last run's
+// recording only, not an older run's when the last has none.
+func TestPlayerShowsItsOwnSessionsLog(t *testing.T) {
+	f := newFixture(t)
+	f.profile("google")
+	older := f.stopRun("research-bot", func(id string) { f.m.Note(id, "research-bot", "Clicked the older button") })
+	now := time.Now()
+	f.writeRecording(recording.Index{Profile: "google", Session: older.ID,
+		Segments: []recording.Segment{{File: "000001.mp4", Start: now.Add(-time.Minute), End: now}}})
+	f.stopRun("research-bot", func(id string) { f.m.Note(id, "research-bot", "Clicked the newer button") })
+
+	home := f.get("/profiles/google")
+	want(t, home, http.StatusOK, "Last run ended")
+	if strings.Contains(home.body, "Play its recording") {
+		t.Error("the profile page links an older run's recording as the last run's")
+	}
+
+	player := "/profiles/google/recordings/" + older.ID
+	play := f.get(player)
+	want(t, play, http.StatusOK, "Clicked the older button")
+	if strings.Contains(play.body, "Clicked the newer button") {
+		t.Error("the older session's player shows the newer stopped session's log")
+	}
+
+	live, _, err := f.m.Start(context.Background(), "google", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Note(live.ID, "research-bot", "Clicked the live button")
+	play = f.get(player)
+	want(t, play, http.StatusOK, "Clicked the older button")
+	if strings.Contains(play.body, "Clicked the live button") || strings.Contains(play.body, "Clicked the newer button") {
+		t.Error("the older session's player shows another session's log while one is live")
 	}
 }
 

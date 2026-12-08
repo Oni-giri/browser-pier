@@ -25,6 +25,8 @@ type profilePageData struct {
 	Log     []sessions.Activity
 	LogMore bool
 	LastRun *sessions.Run
+	// LastRunRec is the player of the last kept run's recording, if any.
+	LastRunRec string
 	// StartNow: the page was opened right after creating the profile, to
 	// log in; it starts the browser itself.
 	StartNow bool
@@ -48,8 +50,8 @@ type profilePageData struct {
 }
 
 // LogLink is the player at the moment of an agent log entry, while the
-// live session's recording covers it; "" otherwise. A kept run (PROJ-158)
-// has none: after a stop the player stands alone.
+// live session's recording covers it; "" otherwise. A kept run's entries
+// link to its own recording on the log page.
 func (d profilePageData) LogLink(at time.Time) string { return recordingAt(d.Name, d.liveRec, at) }
 
 // recordingAt is the player of profile's recording ix at the moment at,
@@ -157,6 +159,11 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 	if !d.Live() {
 		if run, ok := u.m.LastRun(name); ok {
 			d.LastRun = &run
+			if u.o.Recordings != nil {
+				if _, err := u.o.Recordings.Get(name, run.SessionID); err == nil {
+					d.LastRunRec = "/profiles/" + url.PathEscape(name) + "/recordings/" + run.SessionID
+				}
+			}
 		}
 	}
 	return d, true

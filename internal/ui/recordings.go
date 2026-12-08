@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/recording"
+	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
-// Session recordings (PROJ-23), for the signed-in admin only: no agent
+// Session recordings, for the signed-in admin only: no agent
 // token reaches any of these routes, and no API or MCP route lists them.
 
 // noAgents answers 401 to a request that carries a token (an agent's)
@@ -63,6 +64,14 @@ type playerData struct {
 	// JSON is what player.js plays: segment URLs and times, gaps and
 	// their reasons, in milliseconds since the epoch.
 	JSON string
+	// Log is the session's activity log, newest first, each entry the
+	// recording covers linking to its moment; LogKept is false once the
+	// log is gone (a kept run expired, or BrowserPier restarted), and
+	// Live set while the session runs; Kept says how long logs are kept.
+	Log     []logLine
+	LogKept bool
+	Live    bool
+	Kept    string
 }
 
 type playerSegment struct {
@@ -104,7 +113,32 @@ func (u *UI) playerPage(w http.ResponseWriter, r *http.Request) {
 		out.Gaps = append(out.Gaps, playerGap{Start: g.Start.UnixMilli(), End: g.End.UnixMilli(), Reason: string(g.Reason), Label: reasonLabels[g.Reason]})
 	}
 	b, _ := json.Marshal(out)
-	u.render(w, r, http.StatusOK, "recording", "Recording · "+name, "profiles", playerData{Profile: name, Index: ix, JSON: string(b)})
+	d := playerData{Profile: name, Index: ix, JSON: string(b), Kept: keptSentence}
+	var entries []sessions.Activity
+	entries, d.LogKept, d.Live = u.sessionLog(name, id)
+	for _, a := range entries {
+		// What needed a person then needs nobody now: no orange here.
+		a.Attention = false
+		d.Log = append(d.Log, logLine{a, recordingAt(name, &ix, a.At)})
+	}
+	u.render(w, r, http.StatusOK, "recording", "Recording · "+name, "profiles", d)
+}
+
+// sessionLog is a session's activity log, newest first: the live one
+// while it runs, then its profile's kept run (also if it stops between
+// the two looks). kept is false when neither has it any more.
+func (u *UI) sessionLog(profile, id string) (entries []sessions.Activity, kept, live bool) {
+	if s, ok := u.m.Live(profile); ok && s.ID == id {
+		if entries := u.m.Activity(id); entries != nil {
+			return entries, true, true
+		}
+	}
+	for _, run := range u.m.Runs(profile) {
+		if run.SessionID == id {
+			return run.Entries, true, false
+		}
+	}
+	return nil, false, false
 }
 
 // segment serves one segment file to the signed-in admin; anyone else
