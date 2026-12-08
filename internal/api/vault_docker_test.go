@@ -106,9 +106,13 @@ func fillPage(typ, autocomplete, action string) string {
 <p id="echo" style="position:fixed;left:0;bottom:0;margin:0;z-index:1"></p>
 <script>
 const f = document.getElementById('f'), here = location.pathname;
+const focused = () => fetch('/focus?p=' + encodeURIComponent(here), {method: 'POST'});
 f.focus();
-f.addEventListener('focus', () => fetch('/focus?p=' + encodeURIComponent(here), {method: 'POST'}));
-if (document.activeElement === f && document.hasFocus()) fetch('/focus?p=' + encodeURIComponent(here), {method: 'POST'});
+// Only once the page itself has the keyboard: autofocus moves the focus
+// to the field while the address bar may still have it.
+f.addEventListener('focus', () => { if (document.hasFocus()) focused(); });
+window.addEventListener('focus', () => { if (document.activeElement === f && document.hasFocus()) focused(); });
+if (document.activeElement === f && document.hasFocus()) focused();
 f.addEventListener('input', () => {
   document.getElementById('echo').textContent = 'You typed: ' + f.value;
   f.setAttribute('data-v', f.value);
@@ -230,10 +234,6 @@ func newVaultFills(t *testing.T, mode string) *vaultFills {
 func (v *vaultFills) open(t *testing.T, site *fillSite, path string) {
 	t.Helper()
 	u := site.URL + path
-	if v.s.Mode == "api" {
-		v.a.mustTool(v.s.ID, "navigate", map[string]string{"url": u})
-		return
-	}
 	page := path
 	if i := strings.IndexByte(page, '?'); i >= 0 {
 		page = page[:i]
@@ -244,6 +244,19 @@ func (v *vaultFills) open(t *testing.T, site *fillSite, path string) {
 	site.mu.Lock()
 	delete(site.focus, page)
 	site.mu.Unlock()
+	if v.s.Mode == "api" {
+		v.a.mustTool(v.s.ID, "navigate", map[string]string{"url": u})
+		// The page's own f.focus() (a frame's, for /frame) may land after
+		// navigate answers. A page that never says so is checked all the
+		// same: in API mode the fill's check doesn't need hasFocus.
+		for deadline := time.Now().Add(5 * time.Second); !site.focused(page); time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Logf("%s's field didn't say it had the focus", path)
+				break
+			}
+		}
+		return
+	}
 	v.a.openVisually(t, v.s.ID, u)
 	for deadline := time.Now().Add(20 * time.Second); !site.focused(page); time.Sleep(500 * time.Millisecond) {
 		if code, msg := v.a.computerTool(v.s.ID, map[string]any{"action": "click", "x": 640, "y": 400, "pace": "instant"}); code != http.StatusNoContent && code != http.StatusOK {
@@ -393,11 +406,23 @@ func TestStandingApprovalFillsAPIMode(t *testing.T) {
 	// A 2FA code: Always takes its confirmation, then fills six digits.
 	v.open(t, v.site, "/totp")
 	v.always(t, "totp")
-	for deadline := time.Now().Add(15 * time.Second); len(v.site.typedOn("/totp")) != 6; time.Sleep(100 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("/totp holds %q", v.site.typedOn("/totp"))
+	sixDigits := func() {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); len(v.site.typedOn("/totp")) != 6; time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("/totp holds %q", v.site.typedOn("/totp"))
+			}
 		}
 	}
+	sixDigits()
+	// Then, on the page afresh, its standing approval fills one at once
+	// (the 9th request of the 10 allowed).
+	v.site.mu.Lock()
+	delete(v.site.typed, "/totp")
+	v.site.mu.Unlock()
+	v.open(t, v.site, "/totp")
+	v.standing(t, "totp")
+	sixDigits()
 	v.noCanary(t)
 }
 
