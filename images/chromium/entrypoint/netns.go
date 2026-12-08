@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +19,7 @@ import (
 	"unsafe"
 )
 
-// Chromium in its own network namespace (spike, BROWSERPIER_NETNS=true).
+// Chromium in its own network namespace.
 //
 // The entrypoint starts Chromium through a helper, itself in a new user
 // and network namespace (user_namespaces(7)) where the browser's uid maps
@@ -27,7 +27,9 @@ import (
 // both stay inside, with an address and no route out: Chromium sees a
 // network that is up, so it reports itself online, and nothing in it
 // leads anywhere. The helper then drops every capability and starts
-// Chromium, whose own sandbox nests inside.
+// Chromium, whose own sandbox nests inside. Where the host can't make the
+// namespace, Chromium starts as before, on the container's network
+// (startChromium).
 //
 // The user namespace is also what keeps a compromised Chromium from
 // getting out through a process outside that has the network, though its
@@ -44,8 +46,15 @@ import (
 //     127.0.0.1:9222, the helper dials it inside and passes the connected
 //     socket out. None stays open longer than the entrypoint holds it.
 //
+// The socket pair's messages, one per packet:
+//
+//	helper → entrypoint   "ready <pid>" + the listener   Chromium has started
+//	                      "err <why>"                    setting up failed, before Chromium started
+//	entrypoint → helper   "dial <id> <ms>"               a connection to CDP, within ms
+//	helper → entrypoint   "ok <id>" + the connection, or "err <id> <why>"
+//
 // The helper stays as Chromium's parent, passes SIGTERM and SIGINT on to
-// it, and exits as Chromium did.
+// it, and ends as Chromium did. Chromium dies with it (PR_SET_PDEATHSIG).
 
 const (
 	netnsExecArg = "netns-exec"
@@ -53,6 +62,10 @@ const (
 	netnsVeth, netnsPeer = "eth0", "eth1"
 	// netnsCtlFd is the socket pair's end in the helper.
 	netnsCtlFd = 3
+	// netnsMaxDial is the longest a CDP connection is waited for.
+	netnsMaxDial = 5 * time.Second
+	// netnsMaxMsg is the longest message either end sends.
+	netnsMaxMsg = 512
 )
 
 // netnsAddr is the veth's address inside: a plausible LAN address, whose
@@ -64,18 +77,12 @@ var netnsAddr = netip.MustParsePrefix("192.168.1.100/24")
 const (
 	capSetpcap           = 8
 	capNetAdmin          = 12
+	prSetDumpable        = 4
+	sigUnblock           = 1 // SIG_UNBLOCK, for rt_sigprocmask(2)
 	prCapbsetDrop        = 24
 	prCapAmbient         = 47
 	prCapAmbientClearAll = 4
 	linuxCapabilityV3    = 0x20080522
-)
-
-// cdpTransport is what talks to Chromium's CDP port: straight to the
-// loopback address, or, with Chromium in its own namespace, over
-// connections the helper opens there (netnsLink.dial).
-var (
-	cdpTransport = http.DefaultTransport.(*http.Transport).Clone()
-	cdpClient    = &http.Client{Transport: cdpTransport}
 )
 
 // netnsLink is the entrypoint's end of the socket pair to the helper.
@@ -83,11 +90,15 @@ type netnsLink struct {
 	conn  *net.UnixConn
 	child *os.File // the helper's end, closed here once it has started
 	mu    sync.Mutex
+	seq   uint64 // the last dial's id, under mu
 }
 
 // inNetns rewrites cmd to run through the helper, in a new user and
 // network namespace. Call started once cmd has started.
 func inNetns(cmd *exec.Cmd) (*netnsLink, error) {
+	if len(cmd.ExtraFiles) != 0 {
+		return nil, errors.New("netns: the helper's socket must be the command's only extra file")
+	}
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("netns socket pair: %w", err)
@@ -128,130 +139,314 @@ func (l *netnsLink) close() {
 	_ = l.conn.Close()
 }
 
-// ready waits for the helper to have started its command, and returns
-// the forwarder's listener inside the namespace and the command's pid.
-func (l *netnsLink) ready(timeout time.Duration) (net.Listener, int, error) {
+// exchange runs f, which talks to the helper, alone on the link: for at
+// most timeout, and cut short when ctx ends, deadline or not.
+func (l *netnsLink) exchange(ctx context.Context, timeout time.Duration, f func() error) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = l.conn.SetReadDeadline(time.Now().Add(timeout))
-	defer func() { _ = l.conn.SetReadDeadline(time.Time{}) }()
-	msg, f, err := recvFile(l.conn)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_ = l.conn.SetDeadline(time.Now().Add(timeout))
+	// A deadline in the past wakes a read or write blocked now. The
+	// deadline is cleared only once that can no longer happen, so it
+	// can't land on the next exchange.
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = l.conn.SetDeadline(time.Unix(1, 0))
+		close(fired)
+	})
+	defer func() {
+		if !stop() {
+			<-fired
+		}
+		_ = l.conn.SetDeadline(time.Time{})
+	}()
+	err := f()
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// ready waits for the helper to have started its command, and returns
+// the forwarder's listener inside the namespace and the command's pid.
+// The helper's own error says why it couldn't.
+func (l *netnsLink) ready(ctx context.Context, timeout time.Duration) (ln net.Listener, pid int, err error) {
+	err = l.exchange(ctx, timeout, func() error {
+		msg, f, err := recvFile(l.conn)
+		if err != nil {
+			return err
+		}
+		if f == nil {
+			if why, ok := strings.CutPrefix(msg, "err "); ok {
+				return errors.New(why)
+			}
+			return fmt.Errorf("unexpected message %q", msg)
+		}
+		defer func() { _ = f.Close() }()
+		pid, err = strconv.Atoi(strings.TrimPrefix(msg, "ready "))
+		if !strings.HasPrefix(msg, "ready ") || err != nil || pid <= 0 {
+			return fmt.Errorf("unexpected message %q", msg)
+		}
+		if ln, err = net.FileListener(f); err != nil {
+			return fmt.Errorf("the forwarder's listener: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("netns helper: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	pid, err := strconv.Atoi(strings.TrimPrefix(msg, "ready "))
-	if !strings.HasPrefix(msg, "ready ") || err != nil || pid <= 0 {
-		return nil, 0, fmt.Errorf("netns helper: unexpected message %q", msg)
-	}
-	ln, err := net.FileListener(f)
-	if err != nil {
-		return nil, 0, fmt.Errorf("netns helper: the forwarder's listener: %w", err)
 	}
 	return ln, pid, nil
 }
 
 // dial opens a connection to Chromium's CDP port inside the namespace,
-// the one address the helper dials.
+// the one address the helper dials. Each request carries an id its reply
+// repeats, so a reply that comes after its dial was given up on is
+// dropped, and its connection closed, by the next dial.
 func (l *netnsLink) dial(ctx context.Context, _, addr string) (net.Conn, error) {
 	if addr != cdpAddr {
 		return nil, fmt.Errorf("netns: only %s is reachable inside, not %s", cdpAddr, addr)
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	deadline := time.Now().Add(5 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
+	timeout := netnsMaxDial
+	if d, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(d))
 	}
-	_ = l.conn.SetDeadline(deadline)
-	defer func() { _ = l.conn.SetDeadline(time.Time{}) }()
-	if _, err := l.conn.Write([]byte("dial")); err != nil {
-		return nil, fmt.Errorf("netns helper: %w", err)
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
 	}
-	msg, f, err := recvFile(l.conn)
-	if err != nil {
-		if msg != "" {
-			return nil, fmt.Errorf("dial %s inside the namespace: %s", addr, msg)
+	var conn net.Conn
+	err := l.exchange(ctx, timeout, func() error {
+		l.seq++
+		id := l.seq
+		if _, err := l.conn.Write(fmt.Appendf(nil, "dial %d %d", id, max(1, timeout.Milliseconds()))); err != nil {
+			return fmt.Errorf("netns helper: %w", err)
 		}
-		return nil, fmt.Errorf("netns helper: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	return net.FileConn(f)
+		for {
+			msg, f, err := recvFile(l.conn)
+			if err != nil {
+				return fmt.Errorf("netns helper: %w", err)
+			}
+			r, ok := parseDialReply(msg)
+			switch {
+			case ok && r.id < id:
+				// The reply to a dial given up on.
+				closeFile(f)
+				continue
+			case ok && r.id == id && r.ok && f != nil:
+				conn, err = net.FileConn(f)
+				_ = f.Close()
+				return err
+			case ok && r.id == id && !r.ok && f == nil:
+				return fmt.Errorf("dial %s inside the namespace: %s", addr, r.why)
+			}
+			closeFile(f)
+			return fmt.Errorf("netns helper: unexpected reply %q to dial %d", msg, id)
+		}
+	})
+	return conn, err
 }
 
-// recvFile reads one message and the one file descriptor it carries.
-// A message without one is returned with an error.
+func closeFile(f *os.File) {
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+// dialReply is the helper's reply to dial request id: ok, or not and why.
+type dialReply struct {
+	id  uint64
+	ok  bool
+	why string
+}
+
+func parseDialReply(msg string) (dialReply, bool) {
+	verb, rest, _ := strings.Cut(msg, " ")
+	idText, why, _ := strings.Cut(rest, " ")
+	id, err := strconv.ParseUint(idText, 10, 64)
+	if err != nil || id == 0 {
+		return dialReply{}, false
+	}
+	switch verb {
+	case "ok":
+		return dialReply{id: id, ok: true}, why == ""
+	case "err":
+		return dialReply{id: id, why: why}, why != ""
+	}
+	return dialReply{}, false
+}
+
+// parseDialRequest reads "dial <id> <ms>": the request's id, and how
+// long it may take, at most netnsMaxDial.
+func parseDialRequest(msg string) (id uint64, timeout time.Duration, ok bool) {
+	f := strings.Fields(msg)
+	if len(f) != 3 || f[0] != "dial" {
+		return 0, 0, false
+	}
+	id, err1 := strconv.ParseUint(f[1], 10, 64)
+	ms, err2 := strconv.ParseInt(f[2], 10, 64)
+	if err1 != nil || err2 != nil || id == 0 || ms <= 0 {
+		return 0, 0, false
+	}
+	return id, min(time.Duration(ms)*time.Millisecond, netnsMaxDial), true
+}
+
+// recvFile reads one message, and the file descriptor it carries if it
+// has one, close-on-exec from the start. A message cut short, or with
+// more than one descriptor, is an error, with every descriptor closed.
 func recvFile(c *net.UnixConn) (string, *os.File, error) {
-	buf, oob := make([]byte, 128), make([]byte, syscall.CmsgSpace(4))
-	n, oobn, _, _, err := c.ReadMsgUnix(buf, oob)
+	rc, err := c.SyscallConn()
 	if err != nil {
 		return "", nil, err
 	}
-	if n == 0 {
-		return "", nil, errors.New("closed")
+	buf, oob := make([]byte, netnsMaxMsg), make([]byte, syscall.CmsgSpace(4))
+	var n, oobn, flags int
+	var rerr error
+	err = rc.Read(func(fd uintptr) bool {
+		for {
+			n, oobn, flags, _, rerr = syscall.Recvmsg(int(fd), buf, oob, syscall.MSG_CMSG_CLOEXEC)
+			if !errors.Is(rerr, syscall.EINTR) {
+				return !errors.Is(rerr, syscall.EAGAIN)
+			}
+		}
+	})
+	if err == nil {
+		err = rerr
 	}
-	msg := string(buf[:n])
-	cmsgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
-	if err != nil || len(cmsgs) != 1 {
-		return msg, nil, errors.New("no file descriptor")
+	if err != nil {
+		return "", nil, err
 	}
-	fds, err := syscall.ParseUnixRights(&cmsgs[0])
-	if err != nil || len(fds) != 1 {
+	fds, err := unixRights(oob[:oobn])
+	switch {
+	case err == nil && flags&(syscall.MSG_CTRUNC|syscall.MSG_TRUNC) != 0:
+		err = errors.New("message cut short")
+	case err == nil && len(fds) > 1:
+		err = fmt.Errorf("%d file descriptors in one message", len(fds))
+	case err == nil && n == 0 && len(fds) == 0:
+		err = errors.New("closed")
+	}
+	if err != nil {
 		for _, fd := range fds {
 			_ = syscall.Close(fd)
 		}
-		return msg, nil, errors.New("no file descriptor")
+		return "", nil, err
 	}
-	return msg, os.NewFile(uintptr(fds[0]), "netns-fd"), nil
+	if len(fds) == 0 {
+		return string(buf[:n]), nil, nil
+	}
+	return string(buf[:n]), os.NewFile(uintptr(fds[0]), "netns-fd"), nil
 }
 
-// runNetnsExec is the helper: args are the command to run inside.
+// unixRights is every file descriptor in a message's control data. It
+// returns those it found even with an error, for the caller to close.
+func unixRights(oob []byte) ([]int, error) {
+	cmsgs, err := syscall.ParseSocketControlMessage(oob)
+	if err != nil {
+		return nil, err
+	}
+	var fds []int
+	for i := range cmsgs {
+		if cmsgs[i].Header.Level != syscall.SOL_SOCKET || cmsgs[i].Header.Type != syscall.SCM_RIGHTS {
+			err = errors.New("unexpected control message")
+			continue
+		}
+		got, perr := syscall.ParseUnixRights(&cmsgs[i])
+		if perr != nil {
+			err = perr
+		}
+		fds = append(fds, got...)
+	}
+	if err == nil && len(cmsgs) > 1 {
+		err = fmt.Errorf("%d control messages", len(cmsgs))
+	}
+	return fds, err
+}
+
+// runNetnsExec is the helper: args are the command to run inside. It
+// returns only if it couldn't start the command, having told the
+// entrypoint why.
 func runNetnsExec(args []string) int {
-	if err := netnsExec(args); err != nil {
-		fmt.Fprintln(os.Stderr, "netns-exec:", err)
-		return 1
-	}
-	return 0 // not reached: netnsExec exits as its command did
-}
-
-func netnsExec(args []string) error {
-	if len(args) == 0 {
-		return errors.New("no command")
-	}
 	syscall.CloseOnExec(netnsCtlFd)
 	f := os.NewFile(netnsCtlFd, "netns-ctl")
 	c, err := net.FileConn(f)
 	_ = f.Close()
-	if err != nil {
-		return fmt.Errorf("fd %d isn't the entrypoint's socket: %w", netnsCtlFd, err)
-	}
 	ctl, ok := c.(*net.UnixConn)
-	if !ok {
-		return fmt.Errorf("fd %d isn't the entrypoint's socket", netnsCtlFd)
+	if err != nil || !ok {
+		fmt.Fprintf(os.Stderr, "netns-exec: fd %d isn't the entrypoint's socket: %v\n", netnsCtlFd, err)
+		return 1
 	}
-	if err := netnsSetUp(); err != nil {
+	err = netnsExec(ctl, args)
+	why := err.Error()
+	if len(why) > netnsMaxMsg-len("err ") {
+		why = strings.ToValidUTF8(why[:netnsMaxMsg-len("err ")], "")
+	}
+	_, _ = ctl.Write([]byte("err " + why))
+	fmt.Fprintln(os.Stderr, "netns-exec:", err)
+	return 1
+}
+
+// netnsExec sets the namespace up, starts the command in it, and ends as
+// the command did. It returns only on failure.
+func netnsExec(ctl *net.UnixConn, args []string) error {
+	if len(args) == 0 {
+		return errors.New("no command")
+	}
+	lnFile, err := netnsPrepare()
+	if err != nil {
 		return err
+	}
+	return runInside(ctl, lnFile, args)
+}
+
+// netnsPrepare sets the namespace's network up, opens the forwarder's
+// listener in it, and leaves this process with no capability, not
+// dumpable.
+func netnsPrepare() (*os.File, error) {
+	if err := netnsSetUp(); err != nil {
+		return nil, err
 	}
 	// The forwarder's listener, which the entrypoint serves from outside.
 	ln, err := net.Listen("tcp", forwarderAddr)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", forwarderAddr, err)
+		return nil, fmt.Errorf("listen on %s: %w", forwarderAddr, err)
 	}
 	lnFile, err := ln.(*net.TCPListener).File()
 	_ = ln.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = lnFile.Close() }()
-	if err := dropCapabilities(); err != nil {
-		return err
+	if err = dropCapabilities(); err == nil {
+		err = checkNoCapabilities("/proc/self/task")
 	}
-	if err := checkNoCapabilities("/proc/self/task"); err != nil {
-		return err
+	if err != nil {
+		_ = lnFile.Close()
+		return nil, err
 	}
+	// Not dumpable, this process can't be ptraced by Chromium, which has
+	// its uid, nor its socket to the entrypoint taken, wherever Yama would
+	// allow it; it leaves no core file either. Chromium is dumpable again
+	// once it has exec'd.
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); e != 0 {
+		_ = lnFile.Close()
+		return nil, fmt.Errorf("make the helper not dumpable: %w", e)
+	}
+	return lnFile, nil
+}
 
+// runInside starts the command, tells the entrypoint, passing it the
+// forwarder's listener, serves its dials, and ends as the command did.
+// It returns only if the command didn't start.
+func runInside(ctl *net.UnixConn, lnFile *os.File, args []string) error {
+	defer func() { _ = lnFile.Close() }()
 	cmd := exec.Command(args[0], args[1:]...) //nolint:gosec // the entrypoint's own command
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, os.Stdout, os.Stderr
+	// Should this process die, killed once a stop has run out of time,
+	// Chromium is killed with it rather than left running with the
+	// profile open. The signal comes when the thread that started it
+	// ends, so this goroutine stays on that thread until Chromium has
+	// exited, and the process ends then.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	runtime.LockOSThread()
 	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	// Through the reaper, which this process has too: it waits on every
@@ -266,56 +461,86 @@ func netnsExec(args []string) error {
 		}
 	}()
 	if _, _, err := ctl.WriteMsgUnix([]byte("ready "+strconv.Itoa(pid)), syscall.UnixRights(int(lnFile.Fd())), nil); err != nil {
+		fmt.Fprintln(os.Stderr, "netns-exec: tell the entrypoint:", err)
 		_ = syscall.Kill(pid, syscall.SIGKILL)
-		return fmt.Errorf("tell the entrypoint: %w", err)
+		<-exited
+		os.Exit(1)
 	}
 	_ = lnFile.Close()
 	go serveDials(ctl, cdpAddr)
 
 	ws := <-exited
-	if ws.Signaled() {
-		signal.Reset(ws.Signal())
-		_ = syscall.Kill(os.Getpid(), ws.Signal())
-		time.Sleep(time.Second)
-		os.Exit(128 + int(ws.Signal()))
-	}
-	os.Exit(ws.ExitStatus())
+	signal.Stop(sigs)
+	exitAs(ws)
 	return nil
+}
+
+// exitAs ends this process as its command ended: with its exit status,
+// or killed by the same signal, so the entrypoint reads Chromium's end in
+// the helper's. Go's runtime handles SIGABRT, SIGSEGV and the like
+// itself (a stack trace of its own, then exit status 2), and
+// signal.Reset doesn't give those back, so the signal's default action is
+// restored directly. Not dumpable, the process leaves no core file.
+func exitAs(ws syscall.WaitStatus) {
+	if !ws.Signaled() {
+		os.Exit(ws.ExitStatus())
+	}
+	sig := ws.Signal()
+	runtime.LockOSThread()
+	// The kernel's struct sigaction, all zero: SIG_DFL, no flags, an
+	// empty mask. It is the same 32 bytes on amd64 and arm64 (handler,
+	// flags, restorer, mask).
+	var act [4]uint64
+	mask := uint64(1) << (uint(sig) - 1)
+	_, _, _ = syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(sig), uintptr(unsafe.Pointer(&act)), 0, 8, 0, 0)  //nolint:gosec // rt_sigaction(2) takes the struct
+	_, _, _ = syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, sigUnblock, uintptr(unsafe.Pointer(&mask)), 0, 8, 0, 0) //nolint:gosec // rt_sigprocmask(2) takes the set
+	_ = syscall.Tgkill(os.Getpid(), syscall.Gettid(), sig)
+	// A signal whose default action doesn't end the process can't have
+	// ended Chromium, but should one get here:
+	time.Sleep(time.Second)
+	os.Exit(128 + int(sig))
 }
 
 // serveDials answers the entrypoint's requests for connections to
 // target, Chromium's CDP port, one at a time, until it closes its end.
 func serveDials(ctl *net.UnixConn, target string) {
-	buf := make([]byte, 16)
+	buf := make([]byte, netnsMaxMsg)
+	reply := func(msg string, f *os.File) {
+		var oob []byte
+		if f != nil {
+			oob = syscall.UnixRights(int(f.Fd()))
+		}
+		_, _, _ = ctl.WriteMsgUnix([]byte(msg), oob, nil)
+	}
 	for {
 		n, err := ctl.Read(buf)
 		if err != nil || n == 0 {
 			return
 		}
-		if string(buf[:n]) != "dial" {
-			_, _ = ctl.Write([]byte("unknown request"))
-			continue
+		id, timeout, ok := parseDialRequest(string(buf[:n]))
+		if !ok {
+			continue // nothing to answer to; the entrypoint's dial times out
 		}
-		conn, err := net.DialTimeout("tcp", target, 2*time.Second)
+		conn, err := net.DialTimeout("tcp", target, timeout)
 		if err != nil {
-			_, _ = ctl.Write([]byte(err.Error()))
+			reply(fmt.Sprintf("err %d %v", id, err), nil)
 			continue
 		}
 		f, err := conn.(*net.TCPConn).File()
 		_ = conn.Close()
 		if err != nil {
-			_, _ = ctl.Write([]byte(err.Error()))
+			reply(fmt.Sprintf("err %d %v", id, err), nil)
 			continue
 		}
-		_, _, _ = ctl.WriteMsgUnix([]byte("ok"), syscall.UnixRights(int(f.Fd())), nil)
+		reply(fmt.Sprintf("ok %d", id), f)
 		_ = f.Close()
 	}
 }
 
 // netnsSetUp brings the namespace's network up: loopback, and the veth
 // pair with its address, both ends up so the link has carrier before
-// Chromium starts and sees no change. A namespace that already has more
-// than loopback isn't the fresh one the entrypoint made.
+// Chromium starts and sees no change. A namespace where anything is up,
+// loopback included, isn't the fresh one the entrypoint made.
 func netnsSetUp() error {
 	ifs, err := net.Interfaces()
 	if err != nil {
@@ -323,13 +548,12 @@ func netnsSetUp() error {
 	}
 	var lo *net.Interface
 	for i := range ifs {
-		switch {
-		case ifs[i].Name == "lo":
+		if ifs[i].Name == "lo" {
 			lo = &ifs[i]
-		case ifs[i].Flags&net.FlagUp != 0:
-			// Fallback tunnel devices (sit0, ip6tnl0…) appear in every new
-			// namespace where their module is loaded, down; anything up
-			// means this isn't a fresh namespace.
+		}
+		// Fallback tunnel devices (sit0, ip6tnl0…) appear in every new
+		// namespace where their module is loaded, down.
+		if ifs[i].Flags&net.FlagUp != 0 {
 			return fmt.Errorf("not a fresh network namespace: %s is up", ifs[i].Name)
 		}
 	}
@@ -383,6 +607,9 @@ func netnsSetUp() error {
 // set, then the permitted, effective and inheritable sets. Chromium's
 // sandbox gets what it needs in the user namespaces it creates, where a
 // process starts with a full set whatever its parent had.
+//
+// AllThreadsSyscall works only without cgo, as the image builds the
+// entrypoint (CGO_ENABLED=0); with it, it returns ENOTSUP.
 func dropCapabilities() error {
 	prctl := func(op, arg uintptr) syscall.Errno {
 		_, _, e := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, op, arg, 0)
@@ -416,7 +643,8 @@ func dropCapabilities() error {
 }
 
 // checkNoCapabilities makes sure no thread under taskDir has a
-// capability left in any set.
+// capability left in any set. A thread that has gone since the list was
+// read has none.
 func checkNoCapabilities(taskDir string) error {
 	tasks, err := os.ReadDir(taskDir)
 	if err != nil {
@@ -424,6 +652,9 @@ func checkNoCapabilities(taskDir string) error {
 	}
 	for _, t := range tasks {
 		b, err := os.ReadFile(filepath.Join(taskDir, t.Name(), "status")) //nolint:gosec // under /proc
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return err
 		}

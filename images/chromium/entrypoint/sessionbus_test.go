@@ -160,7 +160,7 @@ func TestStopBrowserClosesChromiumBeforeTheBus(t *testing.T) {
 	defer srv.Close()
 	bus := &sessionBus{dir: t.TempDir(), proc: busProc}
 	go func() { <-busProc.done; note("bus exited") }()
-	_ = stopBrowser(browser, srv.Listener.Addr().String(), 5*time.Second, nil, bus)
+	_ = stopBrowser(browser, http.DefaultClient, srv.Listener.Addr().String(), 5*time.Second, nil, bus)
 	time.Sleep(100 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()

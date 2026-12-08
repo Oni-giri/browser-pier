@@ -80,11 +80,11 @@ func netnsCheck(out io.Writer) error {
 	// open the memory of.
 	yamaErr := ptraceableByAny()
 	_, _ = fmt.Fprintf(out, "netns-check: Yama ptrace_scope %s; let any process ptrace the check: %v\n", readTrim("/proc/sys/kernel/yama/ptrace_scope"), errnoText(yamaErr))
-	decoy, err := startDecoy()
+	decoyPid, stopDecoy, err := startDecoy()
 	if err != nil {
 		return err
 	}
-	defer decoy()
+	defer stopDecoy()
 
 	probe := exec.Command("/proc/self/exe", netnsProbeArg, //nolint:gosec // our own binary
 		strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getgid()), strconv.Itoa(os.Getpid()), gw.String(), fsSock, strconv.Itoa(decoyPid))
@@ -94,13 +94,15 @@ func netnsCheck(out io.Writer) error {
 		return err
 	}
 	defer link.close()
-	exited, err := procs.start(probe)
+	exited, helperPid, err := procs.startPid(probe)
 	link.started()
 	if err != nil {
 		return fmt.Errorf("start the namespace's helper: %w", err)
 	}
-	ln, pid, err := link.ready(10 * time.Second)
+	ln, pid, err := link.ready(context.Background(), netnsReadyTimeout)
 	if err != nil {
+		_ = syscall.Kill(helperPid, syscall.SIGKILL)
+		<-exited
 		return err
 	}
 	defer func() { _ = ln.Close() }()
@@ -116,7 +118,7 @@ func netnsCheck(out io.Writer) error {
 	} else {
 		line, _ := bufio.NewReader(c).ReadString('\n')
 		_ = c.Close()
-		_, _ = fmt.Fprintf(out, "netns-check: forwarder listener (option A): accepted %q from inside\n", strings.TrimSpace(line))
+		_, _ = fmt.Fprintf(out, "netns-check: the forwarder's listener, passed out: accepted %q from inside\n", strings.TrimSpace(line))
 	}
 	// CDP's path: a connection to 127.0.0.1:9222 inside, which the probe
 	// listens on, opened by the helper and passed out.
@@ -132,7 +134,90 @@ func netnsCheck(out io.Writer) error {
 	if ws := <-exited; ws.ExitStatus() != 0 {
 		errs = append(errs, fmt.Errorf("the probe: %s", describe(ws)))
 	}
+	errs = append(errs, checkHelperEnds(out))
 	return errors.Join(errs...)
+}
+
+// checkHelperEnds runs the helper with other commands than the probe: it
+// ends as its command did, without a word of its own, and its command
+// dies with it.
+func checkHelperEnds(out io.Writer) error {
+	var errs []error
+	ws, said, err := runHelper([]string{"/bin/sh", "-c", "kill -ABRT $$"}, nil)
+	_, _ = fmt.Fprintf(out, "netns-check: the helper, its command killed by SIGABRT: %s, wrote %q\n", describe(ws), said)
+	if err != nil || !ws.Signaled() || ws.Signal() != syscall.SIGABRT || said != "" {
+		errs = append(errs, fmt.Errorf("the helper didn't end as its command did (SIGABRT): %s, wrote %q", describe(ws), said), err)
+	}
+	ws, _, err = runHelper([]string{"/bin/sh", "-c", "exit 7"}, nil)
+	_, _ = fmt.Fprintf(out, "netns-check: the helper, its command exiting 7: %s\n", describe(ws))
+	if err != nil || ws.Signaled() || ws.ExitStatus() != 7 {
+		errs = append(errs, fmt.Errorf("the helper didn't end as its command did (exit 7): %s", describe(ws)), err)
+	}
+	// Killed, the helper takes its command with it.
+	var orphan error
+	ws, _, err = runHelper([]string{"/bin/sleep", "600"}, func(helper, cmd int) {
+		_ = syscall.Kill(helper, syscall.SIGKILL)
+		orphan = waitGone(cmd, 2*time.Second)
+	})
+	gone := "gone"
+	if orphan != nil {
+		gone = orphan.Error()
+	}
+	_, _ = fmt.Fprintf(out, "netns-check: the helper killed: %s; its command: %s\n", describe(ws), gone)
+	if err != nil || orphan != nil {
+		errs = append(errs, err, orphan)
+	}
+	return errors.Join(errs...)
+}
+
+// runHelper runs args through the helper, calls then, if not nil, with
+// the helper's pid and the command's once it has started, and returns how
+// the helper ended and what it wrote.
+func runHelper(args []string, then func(helper, cmd int)) (syscall.WaitStatus, string, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = r.Close() }()
+	cmd := exec.Command(args[0], args[1:]...) //nolint:gosec // the check's own commands
+	cmd.Stdout, cmd.Stderr = w, w
+	link, err := inNetns(cmd)
+	if err != nil {
+		_ = w.Close()
+		return 0, "", err
+	}
+	defer link.close()
+	exited, helper, err := procs.startPid(cmd)
+	_ = w.Close()
+	link.started()
+	if err != nil {
+		return 0, "", err
+	}
+	ln, pid, err := link.ready(context.Background(), netnsReadyTimeout)
+	if err != nil {
+		_ = syscall.Kill(helper, syscall.SIGKILL)
+		<-exited
+		return 0, "", err
+	}
+	_ = ln.Close()
+	if then != nil {
+		then(helper, pid)
+	}
+	ws := <-exited
+	said, _ := io.ReadAll(io.LimitReader(r, 64<<10))
+	return ws, string(said), nil
+}
+
+// waitGone waits for pid to be gone (an orphan is re-parented to this
+// process, PID 1, whose reaper collects it), and kills it if it isn't.
+func waitGone(pid int, timeout time.Duration) error {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return nil
+		}
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	return fmt.Errorf("pid %d still running after %s", pid, timeout)
 }
 
 func acceptAndGreet(ln net.Listener, greeting string) {
@@ -154,7 +239,7 @@ func runNetnsProbe(args []string) int {
 	}
 	p := &probe{}
 	p.identity(args[0], args[1])
-	p.check("nested sandbox-check (user, PID and network namespaces, then chroot)", sandboxCheck)
+	p.check("Chromium's sandbox nested inside (user, PID and network namespaces, then chroot)", chromiumSandboxCheck)
 	p.routes()
 	gw := netip.MustParseAddr(args[3])
 	for _, dst := range []string{gw.String(), "169.254.169.254", "1.1.1.1", "2606:4700:4700::1111", "192.168.1.1"} {
@@ -269,15 +354,12 @@ func ptraceableByAny() syscall.Errno {
 	return e
 }
 
-// decoyPid is the decoy's pid, once started.
-var decoyPid int
-
 // startDecoy starts the decoy outside the namespace and waits until Yama
-// lets anyone ptrace it; the returned function stops it.
-func startDecoy() (func(), error) {
+// lets anyone ptrace it; stop stops it.
+func startDecoy() (pid int, stop func(), err error) {
 	r, w, err := os.Pipe()
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer func() { _ = r.Close() }()
 	cmd := exec.Command("/proc/self/exe", netnsDecoyArg) //nolint:gosec // our own binary
@@ -285,21 +367,23 @@ func startDecoy() (func(), error) {
 	exited, pid, err := procs.startPid(cmd)
 	_ = w.Close()
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	if _, err := r.Read(make([]byte, 1)); err != nil {
-		return nil, fmt.Errorf("the decoy: %w", err)
-	}
-	decoyPid = pid
-	return func() {
+	stop = func() {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		<-exited
-	}, nil
+	}
+	if _, err := r.Read(make([]byte, 1)); err != nil {
+		stop()
+		return 0, nil, fmt.Errorf("the decoy: %w", err)
+	}
+	return pid, stop, nil
 }
 
 // runNetnsDecoy is the decoy: ptraceable by anyone, it waits to be killed.
+// Without Yama (EINVAL) any process of its uid may ptrace it anyway.
 func runNetnsDecoy() int {
-	if e := ptraceableByAny(); e != 0 {
+	if e := ptraceableByAny(); e != 0 && e != syscall.EINVAL {
 		return 1
 	}
 	_, _ = os.Stdout.Write([]byte{1})

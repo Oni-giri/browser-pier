@@ -119,6 +119,8 @@ type browserOptions struct {
 	proxy string   // an upstream proxy URL, left in the control folder as the orchestrator does
 	env   []string // more KEY=VALUE settings
 	args  []string // more `docker run` options, such as mounts, before the image
+	// seccomp, if set, is the seccomp profile's path instead of seccomp.json.
+	seccomp string
 }
 
 // startBrowserWith is startBrowser with the options some tests add.
@@ -134,9 +136,13 @@ func startBrowserWith(t *testing.T, image, volume string, opt browserOptions) *b
 			t.Fatal(err)
 		}
 	}
-	seccomp, err := filepath.Abs("seccomp.json")
+	base, err := filepath.Abs("seccomp.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	seccomp := base
+	if opt.seccomp != "" {
+		seccomp = opt.seccomp
 	}
 	name := fmt.Sprintf("bp-test-%d", time.Now().UnixNano())
 	// The orchestrator's own confinement (internal/docker's browserConfig):
@@ -147,7 +153,7 @@ func startBrowserWith(t *testing.T, image, volume string, opt browserOptions) *b
 		"--security-opt", "seccomp=" + seccomp,
 		"--security-opt", "no-new-privileges",
 		"--cap-drop", "ALL", "--cap-add", "SYS_CHROOT"},
-		appArmor(t, image, seccomp)...)
+		appArmor(t, image, base)...)
 	run = append(run,
 		"--shm-size=1g",
 		"-e", "BROWSERPIER_SCREEN=1280x800",
@@ -155,11 +161,6 @@ func startBrowserWith(t *testing.T, image, volume string, opt browserOptions) *b
 		"-e", "BROWSERPIER_LOCAL_NETWORK=true",
 		"-v", volume+":/profile",
 		"-v", sockDir+":/run/browserpier")
-	// BROWSERPIER_TEST_NETNS=true runs every browser with Chromium in its
-	// own network namespace (spike, entrypoint/netns.go).
-	if os.Getenv("BROWSERPIER_TEST_NETNS") == "true" {
-		run = append(run, "-e", "BROWSERPIER_NETNS=true")
-	}
 	for _, e := range opt.env {
 		run = append(run, "-e", e)
 	}
@@ -175,9 +176,6 @@ func startBrowserWith(t *testing.T, image, volume string, opt browserOptions) *b
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				if os.Getenv("BROWSERPIER_TEST_NETNS") == "true" && !strings.Contains(b.logs(), "Chromium is in its own network namespace") {
-					t.Fatalf("BROWSERPIER_TEST_NETNS: Chromium isn't in its own network namespace\n%s", b.logs())
-				}
 				return b
 			}
 		}

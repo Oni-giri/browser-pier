@@ -102,7 +102,7 @@ func TestAudioStreamerOneReaderAndHandoverCap(t *testing.T) {
 			return exec.Command("sh", "-c", `printf 'OggS' >&3; exec sleep 30`)
 		},
 	}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), as, http.NotFoundHandler(), nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), as, http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	// 1st normal reader succeeds with audio/ogg.
@@ -194,7 +194,7 @@ func TestAudioStreamerKillsLingeringPipelineOnDisconnect(t *testing.T) {
 			return exec.Command("sh", "-c", `trap '' TERM; printf 'OggS' >&3; while :; do sleep 1; done`)
 		},
 	}
-	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.NotFoundHandler(), http.NotFoundHandler(), as, http.NotFoundHandler(), nil, nil, nil, geo{}, nil, "off"))
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), as, http.NotFoundHandler(), nil, nil, nil, geo{}, netnsStatus{}, nil, "off"))
 	defer ctl.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())

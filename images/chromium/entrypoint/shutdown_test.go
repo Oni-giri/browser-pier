@@ -45,7 +45,7 @@ func TestCloseBrowserSendsBrowserClose(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := closeBrowser(ctx, srv.Listener.Addr().String()); err != nil {
+	if err := closeBrowser(ctx, http.DefaultClient, srv.Listener.Addr().String()); err != nil {
 		t.Fatal(err)
 	}
 	if msg := <-got; !strings.Contains(msg, `"method":"Browser.close"`) {
@@ -56,7 +56,7 @@ func TestCloseBrowserSendsBrowserClose(t *testing.T) {
 func TestCloseBrowserFailsWithoutCDP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := closeBrowser(ctx, "127.0.0.1:1"); err == nil {
+	if err := closeBrowser(ctx, http.DefaultClient, "127.0.0.1:1"); err == nil {
 		t.Fatal("want an error when nothing listens")
 	}
 }
@@ -68,7 +68,7 @@ func TestCloseChromiumFallbackIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = closeChromium(p, "127.0.0.1:1", 5*time.Second)
+	err = closeChromium(p, http.DefaultClient, "127.0.0.1:1", 5*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "SIGTERM") {
 		t.Fatalf("closeChromium = %v, want an error naming the SIGTERM fallback", err)
 	}
@@ -102,7 +102,7 @@ func TestTrimTabsUnderCapDoesNothing(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := trimTabs(ctx, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
+	if err := trimTabs(ctx, http.DefaultClient, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
 		t.Fatal(err)
 	}
 	if wsDialed {
@@ -190,7 +190,7 @@ func TestTrimTabsClosesOldestExcessPages(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := trimTabs(ctx, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
+	if err := trimTabs(ctx, http.DefaultClient, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
 		t.Fatal(err)
 	}
 	wantClosed := []string{"p6", "p7", "p8", "p9", "p10", "p11", "p12"}
@@ -270,7 +270,7 @@ func TestCloseChromiumTrimsBeforeBrowserClose(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := closeChromium(p, srv.Listener.Addr().String(), 5*time.Second); err != nil {
+	if err := closeChromium(p, http.DefaultClient, srv.Listener.Addr().String(), 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"close:p6", "close:p7", "Browser.close"}
@@ -309,7 +309,7 @@ func TestCloseChromiumStillClosesWhenTrimFails(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := closeChromium(p, srv.Listener.Addr().String(), 5*time.Second); err != nil {
+	if err := closeChromium(p, http.DefaultClient, srv.Listener.Addr().String(), 5*time.Second); err != nil {
 		t.Fatalf("closeChromium failed when trim failed: %v", err)
 	}
 }
@@ -368,7 +368,7 @@ func TestTrimTabsDoesNotBlockOnWebSocketCloseHandshake(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	if err := trimTabs(ctx, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
+	if err := trimTabs(ctx, http.DefaultClient, srv.Listener.Addr().String(), maxRestoredTabs); err != nil {
 		t.Fatalf("trimTabs: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed >= time.Second {

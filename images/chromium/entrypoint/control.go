@@ -32,12 +32,13 @@ import (
 //	POST /input/paste              {"text"}: the same, then Ctrl+V
 //	DELETE /input/clipboard        empty CLIPBOARD and PRIMARY, as the person's control ends
 //	GET /geo           the location the browser runs with
+//	GET /network       whether Chromium has its own network namespace, and if not why
 //	GET /proxy/stats   bytes through the upstream proxy, connections refused, and blocked for the ad list
 //	POST /proxy/blocking/off, POST /proxy/exempt   the ad list's controls (block.go)
 //	GET /chooser, POST /chooser/{id}   the page's file choosers (portal.go)
-func newControlHandler(cdp string, stream, record, audio, video, level http.Handler, vis *visual, fwd *forwarder, where geo, portal *portal, portalOff string) http.Handler {
+func newControlHandler(cdp string, cdpClient *http.Client, stream, record, audio, video, level http.Handler, vis *visual, fwd *forwarder, where geo, network netnsStatus, portal *portal, portalOff string) http.Handler {
 	target := &url.URL{Scheme: "http", Host: cdp}
-	relay := &httputil.ReverseProxy{Transport: cdpTransport, Rewrite: func(pr *httputil.ProxyRequest) {
+	relay := &httputil.ReverseProxy{Transport: cdpClient.Transport, Rewrite: func(pr *httputil.ProxyRequest) {
 		// SetURL also sets Host to the loopback address, which Chromium requires.
 		pr.SetURL(target)
 		// Chromium refuses CDP WebSockets that carry an Origin. Only the
@@ -67,6 +68,10 @@ func newControlHandler(cdp string, stream, record, audio, video, level http.Hand
 	mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(where)
+	})
+	mux.HandleFunc("GET /network", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(network)
 	})
 	var fence *takeoverFence
 	if vis != nil {

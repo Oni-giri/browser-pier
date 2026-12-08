@@ -477,7 +477,7 @@ func TestStopAudioWatchBeforeStopBrowserBeforeAudioStop(t *testing.T) {
 	close(stopping)
 	<-watchDone
 	note("watch stopped")
-	_ = stopBrowser(browser, srv.Listener.Addr().String(), 5*time.Second, nil, nil)
+	_ = stopBrowser(browser, http.DefaultClient, srv.Listener.Addr().String(), 5*time.Second, nil, nil)
 	audio.stop()
 	time.Sleep(100 * time.Millisecond)
 
