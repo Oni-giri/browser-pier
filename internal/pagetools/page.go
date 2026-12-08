@@ -510,8 +510,22 @@ var errBusy = &Error{Status: http.StatusServiceUnavailable, Msg: "BrowserPier is
 // every session's snapshots, finds and content calls, waiting at most
 // readWait (or the call's shorter slotWait); release gives it back. Hold
 // it for as long as the page's answer is held in memory, rendering
-// included.
+// included. A watch's read takes one only if it is free and the other
+// isn't taken either, so a watch never holds the last slot an agent's
+// call could have had: else it is busy at once.
 func (c *call) readSlot(ctx context.Context) (release func(), err error) {
+	if c.watch {
+		select {
+		case c.t.reads <- struct{}{}:
+		default:
+			return nil, errBusy
+		}
+		if len(c.t.reads) > 1 {
+			<-c.t.reads
+			return nil, errBusy
+		}
+		return func() { <-c.t.reads }, nil
+	}
 	d := c.t.readWait
 	if c.slotWait > 0 {
 		d = min(d, c.slotWait)

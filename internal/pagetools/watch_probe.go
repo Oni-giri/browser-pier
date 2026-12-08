@@ -22,8 +22,9 @@ import (
 //
 // A whole-page read takes a read slot (maxReads), but a watch never waits
 // for one: one watch read at a time holds a slot, and only while no call
-// holds or waits for one, so at least one is always left for agents'
-// calls. Otherwise the read is skipped (sessions.ErrSourceBusy).
+// holds or waits for one, both as it begins and as it takes the slot
+// (readSlot), so at least one is always left for agents' calls.
+// Otherwise the read is skipped (sessions.ErrSourceBusy).
 
 // watchAllowList is what a watch's read may send: find the tab in front,
 // and read it as snapshot does.
@@ -37,23 +38,21 @@ var watchAllowList = cdp.NewAllowList("watch reads",
 // docs and tests.
 func WatchAllowedMethods() []string { return watchAllowList.Methods() }
 
-// watchReads is held by the one watch read that may take a read slot.
-var watchReads = make(chan struct{}, 1)
-
 // watchSlot lets a watch read take a read slot, if it may now: release
 // lets the next one. A call that holds a slot, or waits for one (only
-// when both are taken), makes it skip.
+// when both are taken), makes it skip. It is checked again as the slot
+// is taken (readSlot): a call may have taken one since.
 func (t *Tools) watchSlot() (release func(), ok bool) {
 	select {
-	case watchReads <- struct{}{}:
+	case t.watchReads <- struct{}{}:
 	default:
 		return nil, false
 	}
 	if len(t.reads) > 0 {
-		<-watchReads
+		<-t.watchReads
 		return nil, false
 	}
-	return func() { <-watchReads }, true
+	return func() { <-t.watchReads }, true
 }
 
 // CheckWatchTarget says what is wrong with an element watch's target in
@@ -65,22 +64,28 @@ func CheckWatchTarget(target string) error {
 
 // probeCall is a call for a watch's read of the tab in front, under ctx
 // (the probe's): it holds no lease, and its read slot is never waited for.
-// st is the tools' state the refs go to, or a scratch one.
-func (t *Tools) probeCall(ctx context.Context, s sessions.Session, st *state, gen uint64) (*call, error) {
+// st is the tools' state the refs go to, or a scratch one. Its connection
+// is closed, detaching from the tab, as ctx ends (a call cancelled by its
+// context leaves its connection open), and by done.
+func (t *Tools) probeCall(ctx context.Context, s sessions.Session, st *state, gen uint64) (c *call, done func(), err error) {
 	if s.Mode != profiles.ModeAPI {
-		return nil, &Error{Status: http.StatusConflict, Msg: "not an API-mode session"}
+		return nil, nil, &Error{Status: http.StatusConflict, Msg: "not an API-mode session"}
 	}
 	conn, err := cdp.Dial(ctx, t.m.Layout().ControlSocket(s.Profile), watchAllowList, cdp.Options{MaxMessage: maxMessage})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	c := &call{t: t, st: st, sess: s, ctx: ctx, lease: &sessions.Lease{Ctx: ctx, Generation: gen}, conn: conn,
-		slotWait: time.Millisecond}
-	if err := c.frontTab(ctx); err != nil {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	done = func() {
+		stop()
 		_ = conn.Close()
-		return nil, err
 	}
-	return c, nil
+	c = &call{t: t, st: st, sess: s, ctx: ctx, lease: &sessions.Lease{Ctx: ctx, Generation: gen}, conn: conn, watch: true}
+	if err := c.frontTab(ctx); err != nil {
+		done()
+		return nil, nil, err
+	}
+	return c, done, nil
 }
 
 // frontTab attaches to the tab whose page is visible, without listing the
@@ -140,11 +145,11 @@ func (t *Tools) WatchElements(ctx context.Context, s sessions.Session, targets [
 	}
 	defer release()
 	scratch := &state{refs: newRefs(), tabs: map[string]*tabState{}}
-	c, err := t.probeCall(ctx, s, scratch, 0)
+	c, done, err := t.probeCall(ctx, s, scratch, 0)
 	if err != nil {
 		return sessions.ElementsSeen{}, err
 	}
-	defer func() { _ = c.conn.Close() }()
+	defer done()
 
 	slot, err := c.readSlot(ctx)
 	if err != nil {
@@ -155,6 +160,12 @@ func (t *Tools) WatchElements(ctx context.Context, s sessions.Session, targets [
 		return sessions.ElementsSeen{}, err
 	}
 	frame, loader := c.frame, c.loader
+	// A document still loading may not have all its elements yet: what
+	// isn't found in it says nothing (Complete).
+	pi, err := c.info(ctx)
+	if err != nil {
+		return sessions.ElementsSeen{}, err
+	}
 	d, err := c.readDOM(ctx)
 	if err != nil {
 		return sessions.ElementsSeen{}, err
@@ -172,7 +183,7 @@ func (t *Tools) WatchElements(ctx context.Context, s sessions.Session, targets [
 			return sessions.ElementsSeen{}, err
 		}
 	}
-	out := sessions.ElementsSeen{Found: make([]bool, len(ts)), Complete: true}
+	out := sessions.ElementsSeen{Found: make([]bool, len(ts)), Complete: pi.Ready != "loading"}
 	for i, tg := range ts {
 		r := &targetRead{frame: frame, loader: loader}
 		switch {
@@ -212,11 +223,11 @@ func (t *Tools) WatchSnapshot(ctx context.Context, s sessions.Session, gen uint6
 	// The refs go where act finds them, for gen: a later generation (a
 	// person had the browser since) drops them, as every call does.
 	st := t.state(s.ID, gen)
-	c, err := t.probeCall(ctx, s, st, gen)
+	c, done, err := t.probeCall(ctx, s, st, gen)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = c.conn.Close() }()
+	defer done()
 	p, moved, err := c.readDoc(ctx)
 	if err != nil {
 		return "", busy(err)

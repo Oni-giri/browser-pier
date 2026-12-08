@@ -51,7 +51,7 @@ Creates a watch on a running session. It fires when its condition becomes true, 
 | `timer` | Every `every_s`. | |
 | `session` | A person takes control or hands back, a handoff opens or ends, or the browser is stopping. | |
 
-`element` in Visual mode reads the accessibility tree, so it takes only `role=` with an optional `[name="…"]`, and refuses `role=generic`. A read of a very large page that is cut short can say an element is visible, but never that it is gone. Reads of the whole page are made less often when they are slow, up to once a minute.
+`element` in Visual mode reads the accessibility tree, so it takes only `role=` with an optional `[name="…"]`, and refuses `role=generic`. A read of a very large page that is cut short, or in API mode of a page still loading, can say an element is visible, but never that it is gone. Reads of the whole page are made less often when they are slow, up to once a minute.
 
 ### Response
 

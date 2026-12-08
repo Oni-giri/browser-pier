@@ -142,6 +142,9 @@ type Tools struct {
 	// readWait is how long a call waits for one before answering busy.
 	reads    chan struct{}
 	readWait time.Duration
+	// watchReads is held by the one watch read that may take a read slot
+	// (watchSlot).
+	watchReads chan struct{}
 	// newMotion makes a session's source of human pacing (PROJ-113), and
 	// pause waits out one of its pauses; tests fix the one and skip the
 	// other.
@@ -152,7 +155,7 @@ type Tools struct {
 func New(m *sessions.Manager, log *slog.Logger) *Tools {
 	t := &Tools{m: m, log: log, pages: map[string]*state{}, bases: map[baseKey]*baseline{}, unkept: map[baseKey]baseDoc{}, quick: quickTimeout, slow: slowTimeout,
 		settle: 100 * time.Millisecond, coverWait: defaultCoverWait, coverPoll: 100 * time.Millisecond, poll: 250 * time.Millisecond, ambiguousFor: time.Second,
-		chainQuiet: chainQuiet, chainPoll: chainPoll, chainCap: chainCap, navWait: navigateTimeout, reads: make(chan struct{}, maxReads), readWait: 10 * time.Second,
+		chainQuiet: chainQuiet, chainPoll: chainPoll, chainCap: chainCap, navWait: navigateTimeout, reads: make(chan struct{}, maxReads), readWait: 10 * time.Second, watchReads: make(chan struct{}, 1),
 		newMotion: motion.NewRandom, pause: sleep}
 	if m != nil {
 		// A session's refs and kept lists go as it ends.
@@ -287,6 +290,9 @@ type call struct {
 	// can do without (act's changes) or one bounded by a deadline (a
 	// target wait's look) doesn't hold the session for the full wait.
 	slotWait time.Duration
+	// watch: the call is a watch's read, which never waits for a read
+	// slot, nor holds one beside another read (watchSlot).
+	watch bool
 }
 
 // begin starts a call on a session the caller may use, sending only

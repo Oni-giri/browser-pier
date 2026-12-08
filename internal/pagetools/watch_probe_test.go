@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
@@ -130,8 +131,60 @@ func TestWatchReadsNeverWaitForAReadSlot(t *testing.T) {
 	if _, err := f.tools.WatchElements(probe.Ctx, f.sess, []string{"role=button"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.tools.reads) != 0 || len(watchReads) != 0 {
+	if len(f.tools.reads) != 0 || len(f.tools.watchReads) != 0 {
 		t.Fatal("a slot is still held after the read")
+	}
+}
+
+// A call may take a slot between a watch's first check and its read: the
+// watch takes a slot only if no other read holds one, and never waits.
+func TestWatchReadSlotIsNeverTheLast(t *testing.T) {
+	f := newFixture(t)
+	c := &call{t: f.tools, watch: true}
+	f.tools.reads <- struct{}{} // an agent's call took one since
+	began := time.Now()
+	if _, err := c.readSlot(context.Background()); !errors.Is(err, errBusy) {
+		t.Fatalf("beside an agent's read: %v", err)
+	}
+	if len(f.tools.reads) != 1 {
+		t.Fatalf("%d slots taken, want only the agent's", len(f.tools.reads))
+	}
+	f.tools.reads <- struct{}{}
+	if _, err := c.readSlot(context.Background()); !errors.Is(err, errBusy) {
+		t.Fatalf("with both taken: %v", err)
+	}
+	if took := time.Since(began); took >= f.tools.readWait {
+		t.Fatalf("a watch waited %v for a slot", took)
+	}
+	<-f.tools.reads
+	<-f.tools.reads
+	release, err := c.readSlot(context.Background())
+	if err != nil || len(f.tools.reads) != 1 {
+		t.Fatalf("with none taken: %v, %d taken", err, len(f.tools.reads))
+	}
+	release()
+	if len(f.tools.reads) != 0 {
+		t.Fatal("the slot wasn't given back")
+	}
+}
+
+// A document still loading is read, but what isn't in it yet says
+// nothing: an element can't go, nor a fired watch re-arm, on its word.
+func TestWatchElementsOnALoadingPageIsNotComplete(t *testing.T) {
+	f := newFixture(t)
+	tab := f.fb.addTab("https://example.com/", newTargetPage(f.fb).doc, true)
+	f.fb.mu.Lock()
+	tab.readyAfter = 1
+	f.fb.mu.Unlock()
+	got, err := f.tools.WatchElements(f.probe().Ctx, f.sess, []string{`role=button[name="Save"]`, `role=dialog`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Complete || !got.Found[0] || got.Found[1] {
+		t.Fatalf("while loading: %+v, want found as read, not complete", got)
+	}
+	if got, err = f.tools.WatchElements(f.probe().Ctx, f.sess, []string{`role=dialog`}); err != nil || !got.Complete {
+		t.Fatalf("once loaded: %+v, %v", got, err)
 	}
 }
 
