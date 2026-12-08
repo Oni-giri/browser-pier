@@ -57,6 +57,9 @@ type config struct {
 	// ChooserTimeout (BROWSERPIER_CHOOSER_TIMEOUT) is how long a page's
 	// file chooser waits for an answer before it is cancelled.
 	ChooserTimeout time.Duration
+	// Netns (BROWSERPIER_NETNS, spike) starts Chromium in its own user
+	// and network namespace, with no route out (netns.go). Off by default.
+	Netns bool
 }
 
 func loadConfig(lookup func(string) (string, bool)) (config, error) {
@@ -97,6 +100,9 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 	}
 	if c.BlockAds, err = strconv.ParseBool(get("BROWSERPIER_BLOCK_ADS", "false")); err != nil {
 		return config{}, fmt.Errorf("BROWSERPIER_BLOCK_ADS: want true or false, got %q", get("BROWSERPIER_BLOCK_ADS", ""))
+	}
+	if c.Netns, err = strconv.ParseBool(get("BROWSERPIER_NETNS", "false")); err != nil {
+		return config{}, fmt.Errorf("BROWSERPIER_NETNS: want true or false, got %q", get("BROWSERPIER_NETNS", ""))
 	}
 	switch mode := get("BROWSERPIER_MODE", "api"); mode {
 	case "api":

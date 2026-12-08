@@ -37,7 +37,7 @@ import (
 //	GET /chooser, POST /chooser/{id}   the page's file choosers (portal.go)
 func newControlHandler(cdp string, stream, record, audio, video, level http.Handler, vis *visual, fwd *forwarder, where geo, portal *portal, portalOff string) http.Handler {
 	target := &url.URL{Scheme: "http", Host: cdp}
-	relay := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+	relay := &httputil.ReverseProxy{Transport: cdpTransport, Rewrite: func(pr *httputil.ProxyRequest) {
 		// SetURL also sets Host to the loopback address, which Chromium requires.
 		pr.SetURL(target)
 		// Chromium refuses CDP WebSockets that carry an Origin. Only the

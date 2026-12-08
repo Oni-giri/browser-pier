@@ -32,6 +32,18 @@ import (
 )
 
 func main() {
+	// The network namespace's helper and the check's probe (netns.go,
+	// netnscheck.go) take arguments of their own.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case netnsExecArg:
+			os.Exit(runNetnsExec(os.Args[2:]))
+		case netnsProbeArg:
+			os.Exit(runNetnsProbe(os.Args[2:]))
+		case netnsDecoyArg:
+			os.Exit(runNetnsDecoy())
+		}
+	}
 	if check := checkMode(os.Args); check != nil {
 		os.Exit(check())
 	}
@@ -56,6 +68,8 @@ func checkMode(args []string) func() int {
 		return func() int { return runProxyCheck(os.Stdout) }
 	case spareKeysArg:
 		return func() int { return runSpareKeys(os.Stdout) }
+	case netnsCheckArg:
+		return func() int { return runNetnsCheck(os.Stdout) }
 	}
 	return nil
 }
@@ -105,12 +119,17 @@ func run(log *slog.Logger) error {
 	}
 	fwd.block = newBlocker(set)
 	fwd.block.log = log
-	fln, err := net.Listen("tcp", forwarderAddr)
-	if err != nil {
-		return fmt.Errorf("start the proxy forwarder: %w", err)
+	// In its own network namespace, Chromium finds the forwarder's
+	// listener there, which the namespace's helper passes out once it
+	// has started.
+	if !cfg.Netns {
+		fln, err := net.Listen("tcp", forwarderAddr)
+		if err != nil {
+			return fmt.Errorf("start the proxy forwarder: %w", err)
+		}
+		defer func() { _ = fln.Close() }()
+		go fwd.serve(fln)
 	}
-	defer func() { _ = fln.Close() }()
-	go fwd.serve(fln)
 	where, err := decideGeo(cfg, upstream != nil, startLookup(ctx, fwd, cfg.GeoURL))
 	if err != nil {
 		return err
@@ -146,9 +165,12 @@ func run(log *slog.Logger) error {
 		desktop.stop(syscall.SIGTERM, 5*time.Second)
 	}()
 	// Chromium starts once the network has stopped changing, so its first
-	// page loads aren't cut off as the network "changes".
-	if err := settleNetwork(ctx, log, xvfb, 5*time.Second, ipv6Settled); err != nil {
-		return err
+	// page loads aren't cut off as the network "changes". In its own
+	// namespace the network is up before it starts and never changes.
+	if !cfg.Netns {
+		if err := settleNetwork(ctx, log, xvfb, 5*time.Second, ipv6Settled); err != nil {
+			return err
+		}
 	}
 
 	// The session bus and the file chooser portal come up before
@@ -177,26 +199,50 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("start Chromium: %w", err)
 	}
+	var link *netnsLink
+	if cfg.Netns {
+		if link, err = inNetns(chromium); err != nil {
+			return err
+		}
+		defer link.close()
+	}
 	browser, err := spawn(chromium)
+	// pid is Chromium's: in its own namespace, browser is the helper,
+	// Chromium's parent, which says Chromium's pid once it has started it.
 	pid := 0
 	if err == nil {
 		pid = chromium.Process.Pid
+	}
+	if link != nil {
+		link.started()
+		if err == nil {
+			var fln net.Listener
+			if fln, pid, err = link.ready(10 * time.Second); err == nil {
+				defer func() { _ = fln.Close() }()
+				go fwd.serve(fln)
+				cdpTransport.DialContext = link.dial
+				log.Info("Chromium is in its own network namespace", "pid", pid, "helper", browser.pid)
+			} else {
+				_ = browser.stop(syscall.SIGKILL, 5*time.Second)
+				pid = 0
+			}
+		}
 	}
 	fatal.started(pid)
 	if err != nil {
 		return fmt.Errorf("start Chromium: %w", err)
 	}
-	portal.setBrowser(browser.pid)
-	_, browserStart, _ := procTree{root: "/proc"}.stat(browser.pid)
+	portal.setBrowser(pid)
+	_, browserStart, _ := procTree{root: "/proc"}.stat(pid)
 	audioStopping := make(chan struct{})
-	audioWatchDone := watchAudio(ctx, log, audio, audioBrowser{pid: browser.pid, start: browserStart}, audioStopping)
+	audioWatchDone := watchAudio(ctx, log, audio, audioBrowser{pid: pid, start: browserStart}, audioStopping)
 	stopAudioWatch := sync.OnceFunc(func() {
 		close(audioStopping)
 		<-audioWatchDone
 	})
 	defer stopAudioWatch()
 
-	cdp := &http.Client{Timeout: time.Second}
+	cdp := &http.Client{Transport: cdpTransport, Timeout: time.Second}
 	if err := waitFor(ctx, browser, 30*time.Second, func() bool {
 		resp, err := cdp.Get("http://" + cdpAddr + "/json/version")
 		if err != nil {

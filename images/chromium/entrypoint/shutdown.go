@@ -30,7 +30,7 @@ func dialBrowserCDP(ctx context.Context, cdp string) (*websocket.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cdpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func dialBrowserCDP(ctx context.Context, cdp string) (*websocket.Conn, error) {
 	if version.WebSocketDebuggerURL == "" {
 		return nil, errors.New("CDP version: missing webSocketDebuggerUrl")
 	}
-	conn, _, err := websocket.Dial(ctx, version.WebSocketDebuggerURL, nil) //nolint:bodyclose // the connection owns the body
+	conn, _, err := websocket.Dial(ctx, version.WebSocketDebuggerURL, &websocket.DialOptions{HTTPClient: cdpClient}) //nolint:bodyclose // the connection owns the body
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func listPageTargets(ctx context.Context, cdp string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cdpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

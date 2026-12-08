@@ -155,6 +155,11 @@ func startBrowserWith(t *testing.T, image, volume string, opt browserOptions) *b
 		"-e", "BROWSERPIER_LOCAL_NETWORK=true",
 		"-v", volume+":/profile",
 		"-v", sockDir+":/run/browserpier")
+	// BROWSERPIER_TEST_NETNS=true runs every browser with Chromium in its
+	// own network namespace (spike, entrypoint/netns.go).
+	if os.Getenv("BROWSERPIER_TEST_NETNS") == "true" {
+		run = append(run, "-e", "BROWSERPIER_NETNS=true")
+	}
 	for _, e := range opt.env {
 		run = append(run, "-e", e)
 	}
@@ -170,6 +175,9 @@ func startBrowserWith(t *testing.T, image, volume string, opt browserOptions) *b
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
+				if os.Getenv("BROWSERPIER_TEST_NETNS") == "true" && !strings.Contains(b.logs(), "Chromium is in its own network namespace") {
+					t.Fatalf("BROWSERPIER_TEST_NETNS: Chromium isn't in its own network namespace\n%s", b.logs())
+				}
 				return b
 			}
 		}
