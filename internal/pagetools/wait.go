@@ -339,14 +339,21 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 	if err != nil {
 		return waitCheck{}, err
 	}
-	var visible bool
-	if err := c.callOn(ctx, n.obj, jsVisible, nil, &visible); err != nil {
-		if errors.Is(err, cdp.ErrWorldGone) {
-			// Its document went since resolve: the next look tells gone
-			// from hidden, and whether it can come back.
-			return waitCheck{now: in.Ref + " is gone (the page changed)"}, nil
+	// In an iframe, it shows only if every iframe it is inside does too:
+	// a document's own styles don't see its iframe hidden or 0×0.
+	visible := true
+	for _, obj := range append(hopObjs(n), n.obj) {
+		if err := c.callOn(ctx, obj, jsVisible, nil, &visible); err != nil {
+			if errors.Is(err, cdp.ErrWorldGone) {
+				// Its document went since resolve: the next look tells
+				// gone from hidden, and whether it can come back.
+				return waitCheck{now: in.Ref + " is gone (the page changed)"}, nil
+			}
+			return waitCheck{}, err
 		}
-		return waitCheck{}, err
+		if !visible {
+			break
+		}
 	}
 	ck := waitCheck{ok: visible != hidden}
 	if !ck.ok && !hidden {

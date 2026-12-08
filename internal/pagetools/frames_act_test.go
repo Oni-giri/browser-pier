@@ -223,3 +223,27 @@ func TestActChecksSelectsAndUploadsInsideFrames(t *testing.T) {
 	}
 	checkSent(t, f.fb)
 }
+
+// wait_for on a ref in a frame counts the iframes it is inside: the node
+// is hidden when an iframe around it is, its own styles though shown.
+func TestWaitSeesFramesHidden(t *testing.T) {
+	f := newFixture(t)
+	p := newCommentsPage(f.fb)
+	f.fb.addTab("https://news.example/article", p.doc, true)
+	r := f.refs()
+	if out, err := f.waitIn(WaitIn{Ref: r["Like"], State: "visible", TimeoutMS: 50}); err != nil || !strings.HasPrefix(out, "already true") {
+		t.Fatalf("visible in its frames: %v %q", err, out)
+	}
+	// The outer iframe shrinks to nothing; Like's own box is unchanged.
+	f.fb.mu.Lock()
+	p.frame.box = box(100, 200, 0, 0)
+	f.fb.mu.Unlock()
+	if out, err := f.waitIn(WaitIn{Ref: r["Like"], State: "hidden", TimeoutMS: 50}); err != nil || !strings.HasPrefix(out, "already true") {
+		t.Errorf("hidden with its outer iframe: %v %q", err, out)
+	}
+	out, err := f.waitIn(WaitIn{Ref: r["Like"], State: "visible", TimeoutMS: 60})
+	if err != nil || out != "timed out after 0.06 s waiting for "+r["Like"]+" to be visible; now: "+r["Like"]+" is on the page but hidden" {
+		t.Errorf("visible with its outer iframe hidden: %v %q", err, out)
+	}
+	checkSent(t, f.fb)
+}
