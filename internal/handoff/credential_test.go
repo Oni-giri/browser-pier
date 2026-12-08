@@ -33,6 +33,8 @@ type fakeVault struct {
 	mu   sync.Mutex
 	item vault.ItemSummary
 	err  error
+	// password, if set, is the password instead of credPassword.
+	password string
 }
 
 func (v *fakeVault) Configured(context.Context) bool { return true }
@@ -54,6 +56,11 @@ func (v *fakeVault) GetSecret(_ context.Context, id string, field vault.Field) (
 	case vault.FieldUsername:
 		return "ada@example.com", nil
 	case vault.FieldPassword:
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if v.password != "" {
+			return v.password, nil
+		}
 		return credPassword, nil
 	}
 	return "JBSWY3DPEHPK3PXP", nil
@@ -627,5 +634,42 @@ func TestTOTPFillsAFreshCode(t *testing.T) {
 	defer f.page.mu.Unlock()
 	if len(f.page.typed) != 1 || f.page.typed[0] != `{"value":"`+secret.Code(at)+`"}` {
 		t.Fatalf("typed %q, want the code for %v", f.page.typed, at)
+	}
+}
+
+// TestFailedFillsNeverLeakTheValue: whatever goes wrong once the value is
+// read, it shows nowhere but where it was typed: not in the answer, the
+// note, the log, the database or the activity log.
+func TestFailedFillsNeverLeakTheValue(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(f *credFixture)
+		note   string
+		typed  bool
+	}{
+		{"the entrypoint fails to type", func(f *credFixture) { f.page.secret = http.StatusInternalServerError }, "typing the password failed", true},
+		{"a value with a line break", func(f *credFixture) { f.vault.password = credPassword + "\nsubmit" }, "line break", false},
+		{"a value too long to type", func(f *credFixture) { f.vault.password = strings.Repeat(credPassword, 20) }, "over 256 characters", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCredFixture(t, profiles.ModeVisual)
+			h, token, err := f.request(fence.CredentialPassword)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.change(f)
+			r := f.answer(f.unlocked(token), token, ChoiceAllow)
+			got, _ := f.svc.Get(context.Background(), h.ID)
+			if got.Status != FillFailed || !strings.Contains(got.Note, c.note) {
+				t.Fatalf("status %s: %q", got.Status, got.Note)
+			}
+			f.page.mu.Lock()
+			typed := len(f.page.typed) > 0
+			f.page.mu.Unlock()
+			if typed != c.typed {
+				t.Errorf("typed %t, want %t", typed, c.typed)
+			}
+			f.noLeaks(r.body, got.Note, got.Detail)
+		})
 	}
 }

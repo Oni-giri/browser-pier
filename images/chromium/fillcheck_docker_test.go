@@ -46,6 +46,7 @@ func TestFillCheckVisual(t *testing.T) {
 	t.Run("focus", func(t *testing.T) { focusCases(t, b, sock, site) })
 	t.Run("tabs", func(t *testing.T) { visibleTabsVisual(t, b, sock, site) })
 	t.Run("xdotool", func(t *testing.T) { xdotoolFromStdin(t, b, det) })
+	t.Run("secret", func(t *testing.T) { secretEndpoint(t, b, det) })
 }
 
 // detectorAndChecker: the CDP detector sees nothing while the checker
@@ -309,20 +310,7 @@ func visibleTabsVisual(t *testing.T, b *browser, sock string, site *fillSite) {
 // xdotoolFromStdin: what a fill would run to type a secret without it
 // showing in any process's arguments.
 func xdotoolFromStdin(t *testing.T, b *browser, det *browsertest.Detector) {
-	det.ResetEvents()
-	open(t, b, det.InputURL())
-	// The open action returns before the page loads: click the textarea
-	// until the page itself sees the click.
-	clicked := func(ev []browsertest.InputEvent) bool {
-		return slices.ContainsFunc(ev, func(e browsertest.InputEvent) bool { return e.Type == "mousedown" && e.Target == "text" })
-	}
-	for i := 0; !clicked(det.Events()); i++ {
-		if i == 20 {
-			t.Fatal("the input recorder never saw a click on its textarea")
-		}
-		b.input(t, "/input/click", `{"x": 640, "y": 200, "pace": "instant"}`)
-		time.Sleep(500 * time.Millisecond)
-	}
+	focusRecorder(t, b, det)
 	typeStdin := func(text string, env ...string) error {
 		args := []string{"exec", "-i"}
 		for _, e := range env {
@@ -375,6 +363,54 @@ func xdotoolFromStdin(t *testing.T, b *browser, det *browsertest.Detector) {
 	}
 	waitValue(t, det, "a\nb")
 	t.Log(`"a\nb" arrived as "a", Return, "b"`)
+}
+
+// focusRecorder opens the input recorder and clicks into its textarea.
+func focusRecorder(t *testing.T, b *browser, det *browsertest.Detector) {
+	t.Helper()
+	det.ResetEvents()
+	open(t, b, det.InputURL())
+	// The open action returns before the page loads: click the textarea
+	// until the page itself sees the click.
+	clicked := func(ev []browsertest.InputEvent) bool {
+		return slices.ContainsFunc(ev, func(e browsertest.InputEvent) bool { return e.Type == "mousedown" && e.Target == "text" })
+	}
+	for i := 0; !clicked(det.Events()); i++ {
+		if i == 20 {
+			t.Fatal("the input recorder never saw a click on its textarea")
+		}
+		b.input(t, "/input/click", `{"x": 640, "y": 200, "pace": "instant"}`)
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// secretEndpoint: the entrypoint's POST /input/secret replaces what the
+// focused field holds with the value, exactly, non-ASCII included, and
+// refuses a value with a line break before typing anything.
+func secretEndpoint(t *testing.T, b *browser, det *browsertest.Detector) {
+	focusRecorder(t, b, det)
+	b.input(t, "/input/type", `{"text": "left over", "pace": "instant"}`)
+	waitValue(t, det, "left over")
+	for _, secret := range []string{`Pa$$w0rd!@#%^&*()_+{}|:"<>?~-=[]\;',./`, "éüßñ€ 漢字 ПАРОЛЬ 0123456789"} {
+		body, _ := json.Marshal(map[string]string{"value": secret})
+		start := time.Now()
+		b.inputWithin(t, "/input/secret", string(body), 30*time.Second)
+		waitValue(t, det, secret)
+		t.Logf("%d characters typed exactly, replacing the field, in %v", len([]rune(secret)), time.Since(start).Round(time.Millisecond))
+	}
+	resp, err := b.http.Post("http://control/input/secret", "application/json", strings.NewReader(`{"value": "a\nb"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || strings.Contains(string(msg), "a\nb") {
+		t.Errorf("a line break: %d %s", resp.StatusCode, msg)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if v := det.Value(); v != "éüßñ€ 漢字 ПАРОЛЬ 0123456789" {
+		t.Errorf("a refused value changed the field: %q", v)
+	}
 }
 
 // TestFillCheckAPI: in API mode, after Page.navigate, the keyboard is in
