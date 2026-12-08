@@ -32,6 +32,10 @@ func (h Hit) String() string { return h.Kind + "@" + h.Where + " " + h.Detail }
 // (see WatchPositiveControl).
 //
 // Every 200 ms, on the main thread and in a dedicated worker, it checks:
+//   - prepare-stack: an Error.prepareStackTrace hook, in place for one
+//     console.debug of a fresh Error, that only formatting the error's
+//     stack calls, which the inspector does while a client has the
+//     Runtime domain enabled on that thread (Detector.CDPURL's check);
 //   - console-stack: a getter on an Error's stack that only a client
 //     with the Runtime domain enabled used to read, when the inspector
 //     serialised console arguments (the classic Runtime.enable leak,
@@ -100,6 +104,11 @@ const watchPage = `<!doctype html><title>Watch</title>
     const once = new Set();
     function probe(where, report) {
       const fire = (k, d) => { if (!once.has(k)) { once.add(k); report(k, where, d); } };
+      let formatted = false;
+      const saved = Error.prepareStackTrace;
+      Error.prepareStackTrace = () => { formatted = true; return ''; };
+      try { console.debug(new Error('x')); } finally { Error.prepareStackTrace = saved; }
+      if (formatted) fire('prepare-stack', '');
       const e = new Error('x');
       let got = false;
       Object.defineProperty(e, 'stack', {configurable: true, get() { got = true; return ''; }});
