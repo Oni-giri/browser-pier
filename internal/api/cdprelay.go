@@ -77,7 +77,7 @@ func (a *API) relayCDP(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	cancel()
 	_ = browser.CloseNow()
 	_ = agent.CloseNow()
-	<-ended
+	<-ended //nolint:errcheck // the other direction ending: the first one said why
 }
 
 // tooBigError is a browser message over maxScrubbedMessage.

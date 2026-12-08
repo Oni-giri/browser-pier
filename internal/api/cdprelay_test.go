@@ -208,8 +208,12 @@ func TestCDPRelayLogsOnlyItsFailures(t *testing.T) {
 	_, _ = raw.Write([]byte("GET " + u.RequestURI() + " HTTP/1.1\r\nHost: " + u.Host +
 		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
 	resp, err := http.ReadResponse(bufio.NewReader(raw), nil)
-	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("upgrade: %v %v", resp, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close() // a 101's body is the connection, which raw holds
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %s", resp.Status)
 	}
 	_, _ = raw.Write([]byte{0x81, 0x01, 'x'})
 	deadline := time.Now().Add(5 * time.Second)
