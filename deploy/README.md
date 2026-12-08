@@ -251,6 +251,11 @@ Leave `BROWSERPIER_LISTEN` and `BROWSERPIER_WEBRTC_PORT` alone with this compose
 | `BROWSERPIER_HOST_DATA_DIR` | detected | The data folder's path on the host, if detection fails. |
 | `BROWSERPIER_USERNS_MODE` | unset | `keep-id` under rootless Podman (or `keep-id:uid=…,gid=…`; keep-id's options are `uid`, `gid` and `size`, each at most once, as numbers). Nothing else is accepted: BrowserPier refuses to start with any other value, `host` included. |
 | `BROWSERPIER_BROWSER_APPARMOR` | unset | The browser containers' AppArmor profile. Unset, BrowserPier picks one: see [AppArmor](#apparmor). Set, that profile is used as it is, unchecked: `browserpier`, `unconfined`, or one of your own. A named profile that isn't loaded makes every browser fail to start, with an error saying so. |
+| `BROWSERPIER_VAULT_URL` | unset | The vault's address: see [Vault](#vault). Set, it wins over Settings → Vault, which shows it locked. |
+| `BROWSERPIER_VAULT_EMAIL` | unset | BrowserPier's vault account's email. |
+| `BROWSERPIER_VAULT_CLIENT_ID` | unset | That account's personal API key `client_id` (`user.` then its ID). |
+| `BROWSERPIER_VAULT_CLIENT_SECRET` | unset | That API key's `client_secret`. Never logged or shown. |
+| `BROWSERPIER_VAULT_MASTER_PASSWORD` | unset | That account's master password, which unlocks its keys. Never logged or shown. |
 | `BROWSERPIER_STOP_BROWSERS_ON_EXIT` | `false` | `true` stops every browser when BrowserPier stops. Otherwise they keep running through an update. |
 
 BrowserPier sets the browser containers' own settings itself, from each profile and session; they aren't for `.env`. One of them says what a browser runs for its session's mode: `BROWSERPIER_MODE` (`api` or `visual`). A Visual-mode browser turns on Chromium's accessibility, published on the private session bus inside its container (the one its file chooser portal is on), for `visual_snapshot` and clicks by ref (PROJ-150); an API-mode one doesn't. It is fixed when the session starts. The full list is in `images/chromium/README.md`.
@@ -362,6 +367,22 @@ Their incoming webhooks don't check signatures; they show `text` (Slack) or `con
 - **Discord:** in the channel's *Integrations → Webhooks*, create one and paste its `https://discord.com/api/webhooks/…` URL.
 
 Then **Send test**. Keep the channel private: anyone in it gets the links, and a **Link + PIN** link is only as safe as your PIN.
+
+## Vault
+
+BrowserPier can keep a login from your Vaultwarden (or Bitwarden) vault linked to a profile, so that, from a later version, it fills it into the profile's sites without the agent ever seeing the user name, password or code. This version links logins and checks the setup; it fills nothing yet.
+
+1. **An account of its own.** Make a vault account for BrowserPier, say `browserpier@example.com`, with a long master password of its own. Never use your own account: BrowserPier sees everything the account sees.
+2. **A collection, shared read-only.** In an organization, make a collection for the logins BrowserPier may use, add the account to the organization (and confirm it, from the organization's members), and give it **Can view, except passwords**, or **Can view**, on that collection. Never Can edit or Manage: the connection test warns if the account can change items. Only items in a confirmed organization's collections count; the account's own vault, the trash and other item types are ignored.
+3. **Its API key.** Signed in as that account: Account settings → Security → Keys → **View API key**. Copy `client_id` (`user.…`) and `client_secret`.
+4. **Settings → Vault.** Enter the vault's URL, the account's email, `client_id`, `client_secret` and the master password, Save, then **Test connection**: it says how many logins BrowserPier can use, and warns about writable collections or a clock off the vault's. Or set the `BROWSERPIER_VAULT_*` variables; each one set wins and shows locked in Settings.
+5. **Link a login.** In a profile's **Edit settings**, under **Login**, choose the login and give it a label (`login 1` by default). Agents will see the label, never the item's name. Restart the browser if it's running.
+
+- **URL:** `https://`, or plain `http://` only when every address its host resolves to is on this machine, its network or Tailscale (loopback, `10/8`, `172.16/12`, `192.168/16`, `fc00::/7`, `100.64/10`). No user name or password in it. BrowserPier checks each address it connects to and never follows a redirect.
+- **Its device:** BrowserPier signs in as one device, `BrowserPier`, with an ID made once and kept in the database, so restarts send no new-device email. It appears in the account's devices.
+- **Clock:** TOTP codes go by this server's clock. Keep it right (NTP); the test warns when it is more than 30 seconds off the vault's.
+- **What is stored:** the settings, the client secret and the master password are stored in the database as they are (BrowserPier must use them), like a proxy's password, and never logged or shown back. They aren't in profile exports, which carry only each link's item ID and label; they are in a backup of `./data`. The account's unlocked keys stay in memory while BrowserPier runs; an item's values are fetched for each use and never kept.
+- **Saved passwords:** a profile with a login starts its browser with Chromium's password manager off (a read-only policy in `./data/policies`), so the passwords saved in that profile's browser aren't offered any more. They come back if you unlink the login.
 
 ## Updating and backups
 
