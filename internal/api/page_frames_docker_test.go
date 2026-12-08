@@ -114,8 +114,9 @@ func TestContentAndWaitReadSameProcessFrames(t *testing.T) {
 // TestPageToolsActInSameProcessFrames: snapshot, find and act read and
 // act inside same-process iframes in a real browser: a bordered, padded
 // srcdoc iframe out of view, so act scrolls it in and its clicks land
-// inside it, and an about:srcdoc one nested in it. A frame that navigates
-// makes its own refs stale, not the page's.
+// inside it, a control far down inside it, so act scrolls the frame's own
+// document too, and an about:srcdoc one nested in it. A frame that
+// navigates makes its own refs stale, not the page's.
 func TestPageToolsActInSameProcessFrames(t *testing.T) {
 	a := newRealAPI(t)
 	nested := `<!doctype html><button type="button" onclick="document.body.insertAdjacentHTML('beforeend', '<p>LIKED</p>')">Like</button>`
@@ -125,7 +126,10 @@ func TestPageToolsActInSameProcessFrames(t *testing.T) {
 <button id="post" type="button" onclick="document.getElementById('out').textContent = 'Posted: ' + document.getElementById('c').value">Post</button>
 <p id="out"></p>
 <iframe title="Reactions" width="200" height="60" srcdoc="` + html.EscapeString(nested) + `"></iframe>
-<p><a href="/next">Next comments</a></p>`
+<p><a href="/next">Next comments</a></p>
+<div style="height:900px"></div>
+<button type="button" onclick="document.getElementById('deep').textContent = scrollY > 0 ? 'DEEP-CLICKED-SCROLLED' : 'DEEP-CLICKED-UNSCROLLED'">Deep</button>
+<p id="deep"></p>`
 	base := servePages(t, map[string]string{
 		"/form": `<!doctype html><title>Framed form</title><style>body{margin:0;font:16px sans-serif}</style>
 <h1>Article</h1>
@@ -143,8 +147,9 @@ func TestPageToolsActInSameProcessFrames(t *testing.T) {
 	in, comment := frameRefFor(t, snap, `textbox "Comment"`)
 	inPost, post := frameRefFor(t, snap, `button "Post"`)
 	inLike, like := frameRefFor(t, snap, `button "Like"`)
+	inDeep, deep := frameRefFor(t, snap, `button "Deep"`)
 	top := refFor(t, snap, `button "Top"`)
-	if in != frame || inPost != frame || inLike == "" || inLike == frame {
+	if in != frame || inPost != frame || inDeep != frame || inLike == "" || inLike == frame {
 		t.Fatalf("the frames' controls aren't in their frames (%s; %s %s %s):\n%s", frame, in, inPost, inLike, snap)
 	}
 	if out := a.mustTool(s.ID, "find", map[string]any{"text": "moderated"}); !strings.Contains(out, "[in "+frame+"]") {
@@ -161,6 +166,12 @@ func TestPageToolsActInSameProcessFrames(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("act in the frames: missing %q in\n%s", want, out)
 		}
+	}
+
+	// A control below the frame's fold: the frame's own document scrolls
+	// to it, and the click lands on it there.
+	if out := a.mustTool(s.ID, "act", steps(map[string]any{"action": "click", "ref": deep})); !strings.Contains(out, "DEEP-CLICKED-SCROLLED") {
+		t.Errorf("click below the frame's fold:\n%s", out)
 	}
 
 	// The frame navigates: its refs go stale, the page's still work.
