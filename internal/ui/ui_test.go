@@ -291,7 +291,7 @@ func TestEveryPageRenders(t *testing.T) {
 	} else if strings.Contains(r.body, "Copy CDP URL") {
 		t.Fatal("the profile page's menu repeats its Connection card")
 	}
-	want(t, f.get("/profiles/google/side"), http.StatusOK, "Agent log")
+	want(t, f.get("/profiles/google/side"), http.StatusOK, `id="log-title">Activity</h2>`)
 	want(t, f.get("/profiles/github/edit"), http.StatusOK, "Profile settings", "Time zone")
 	want(t, f.get("/agents"), http.StatusOK, "research-bot", "bp_live_…", "Quick start")
 	// The Agent tab's message, shown and copied, points to this BrowserPier's

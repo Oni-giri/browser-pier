@@ -506,6 +506,13 @@ body.full-open{overflow:hidden}
 .log li.page{color:var(--ink-2)}
 .log li.capture{color:var(--ink-2)}
 .log li.capture::before{background:var(--blue)}
+.log li.refusal{color:var(--ink-2)}
+.log li.refusal::before{background:var(--surface);box-shadow:inset 0 0 0 1.5px var(--ink-3)}
+.refusal-name{display:block;font-size:12px;color:var(--ink);overflow-wrap:anywhere}
+.refusal-note{display:block;font-size:12px;color:var(--ink-3)}
+.refusal-sum{display:grid;gap:4px;padding-top:10px;border-top:1px solid var(--line-soft);font-size:13px;color:var(--ink-2)}
+.refusal-sum p{margin:0}
+.log+.refusal-sum{margin-top:2px}
 .log-title{color:var(--ink);overflow-wrap:anywhere;quotes:"“" "”"}
 
 /* Activity log page (PROJ-158) */

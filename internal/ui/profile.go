@@ -24,7 +24,10 @@ type profilePageData struct {
 	// it has more; LastRun the last kept run, while the browser is stopped.
 	Log     []sessions.Activity
 	LogMore bool
-	LastRun *sessions.Run
+	// Refusals are the running browser's refusals, for the Activity
+	// panel only: read on the profile page and its refresh (loadRefusals).
+	Refusals refusalsView
+	LastRun  *sessions.Run
 	// LastRunRec is the player of the last kept run's recording, if any.
 	LastRunRec string
 	// StartNow: the page was opened right after creating the profile, to
@@ -179,6 +182,7 @@ func (u *UI) profilePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.StartNow = r.URL.Query().Get("start") == "1" && !d.Live()
+	u.loadRefusals(r.Context(), &d)
 	u.render(w, r, http.StatusOK, "profile", d.Name, "profiles", d)
 }
 
@@ -189,6 +193,7 @@ func (u *UI) profileSide(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	u.loadRefusals(r.Context(), &d)
 	if r.Header.Get("HX-Request") == "true" {
 		u.fragment(w, http.StatusOK, "profile", "side-poll", d)
 		return

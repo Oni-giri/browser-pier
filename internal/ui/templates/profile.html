@@ -107,17 +107,24 @@
   {{end}}{{end}}
 </section>
 <section class="cell" aria-labelledby="log-title">
-  <div class="cell-head"><h2 class="cell-title" id="log-title">Agent log</h2><a class="cell-link" href="/profiles/{{.Name}}/log">{{if .LogMore}}All entries{{else}}Full log{{end}} →</a></div>
-  {{if .Log}}
-  <ol class="log">{{range .Log}}{{template "log-entry" (logLine . ($.LogLink .At))}}{{end}}</ol>
-  {{else if .Live}}
+  <div class="cell-head"><h2 class="cell-title" id="log-title">Activity</h2><a class="cell-link" href="/profiles/{{.Name}}/log">{{if .LogMore}}All entries{{else}}Full log{{end}} →</a></div>
+  {{with .Rows}}
+  <ol class="log">{{range .}}{{with .Refusal}}{{template "refusal-entry" .}}{{else}}{{template "log-entry" (logLine .Entry ($.LogLink .Entry.At))}}{{end}}{{end}}</ol>
+  {{else}}{{if .Live}}{{if not .Refusals.Any}}
   <p class="small muted" style="margin:0">Nothing yet. What agents do in this browser shows up here.</p>
-  {{else if .LastRun}}{{with .LastRun}}
+  {{end}}{{else if .LastRun}}{{with .LastRun}}
   <p class="small" style="margin:0">Last run ended <time datetime="{{.Ended.Format "2006-01-02T15:04:05Z07:00"}}">{{if ne (dayName .Ended) "Today"}}{{dayName .Ended}} {{end}}{{hhmm .Ended}}</time>. <span class="run-end{{if .End.Failed}} failed{{end}}">{{.EndText}}</span>.</p>
   <p style="margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px 16px"><a class="cell-link" href="/profiles/{{$.Name}}/log#run-{{.SessionID}}">What happened in it →</a>{{with $.LastRunRec}}<a class="cell-link" href="{{.}}">Play its recording →</a>{{end}}</p>
   {{end}}{{else}}
   <p class="small muted" style="margin:0">Starts when the browser does.</p>
-  {{end}}
+  {{end}}{{end}}
+  {{with .Refusals}}{{if .Any}}
+  <div class="refusal-sum">
+    {{if .More}}<p>and {{.More}} more local {{plural .More "address" "addresses"}} refused</p>{{end}}
+    {{if .Always}}<p>The browser was refused {{.Always}} {{plural .Always "connection" "connections"}} to addresses that are always blocked{{with .AlwaysLast}} (such as <span class="mono">{{.}}</span>){{end}}.</p>{{end}}
+    <p class="caption">Refused connections show only while the browser runs, and clear when it stops.</p>
+  </div>
+  {{end}}{{end}}
 </section>
 {{if or .Record .Recordings}}
 <section class="cell" aria-labelledby="rec-title">
@@ -175,5 +182,7 @@
 {{define "capture-pill"}}{{if .CaptureActive}}<span class="pill rec{{if .CapturePaused}} paused{{end}}" title="{{if .CapturePaused}}Capture is paused while a person has control, a handoff is open, or the browser is held.{{else if .CaptureVideo}}An agent is capturing this browser's video and sound ({{.CaptureRegion}}).{{else}}An agent is capturing this browser's sound.{{end}}">{{.CaptureLabel}}</span><form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>{{end}}{{end}}
 
 {{define "capture-line-body"}}{{if .CaptureActive}}<span class="pill rec{{if .CapturePaused}} paused{{end}}">{{.CaptureLabel}}</span><span class="grow">{{if .CapturePaused}}{{if .CaptureVideo}}Video + sound capture{{else}}Sound capture{{end}} by <b>{{or .CaptureToken "an agent"}}</b> is paused. Nothing is captured while a person has control or a handoff is open.{{else if .CaptureVideo}}<b>{{or .CaptureToken "An agent"}}</b> is capturing this browser’s video and sound ({{.CaptureRegion}}). Never captures while a person has control.{{else}}<b>{{or .CaptureToken "An agent"}}</b> is capturing this browser’s sound. Never captures while a person has control.{{end}}</span><form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>{{end}}{{end}}
+
+{{define "refusal-entry"}}<li class="refusal">The browser was refused <span class="mono">{{.IP}}</span> (local network){{with .Ports}}, {{if $.Many}}ports{{else}}port{{end}} {{.}}{{end}}{{if gt .Count 1}} <span class="num">(×{{.Count}})</span>{{end}}{{with .Name}}<span class="refusal-name mono">{{.}}</span>{{end}}<span class="refusal-note">{{.Note}}</span><time datetime="{{.At.Format "2006-01-02T15:04:05.000Z07:00"}}">{{clock .At}}</time></li>{{end}}
 
 {{define "side-poll"}}{{template "side" .}}<span id="capture-pill" class="cap-head" hx-swap-oob="true">{{template "capture-pill" .}}</span>{{if .Preview}}<div id="capture-line" class="capture-line{{if .CapturePaused}} paused{{end}}" role="status" hx-swap-oob="outerHTML"{{if not .CaptureActive}} hidden{{end}}>{{template "capture-line-body" .}}</div>{{end}}{{end}}
