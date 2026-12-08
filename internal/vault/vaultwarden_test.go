@@ -23,7 +23,7 @@ func standardItems() []item {
 	return []item{
 		{id: itemA, org: testOrg, typ: cipherLogin, name: "Mail", username: "me@example.com", password: "pa55", totp: "JBSWY3DPEHPK3PXP",
 			uris: []URI{{Value: "https://mail.example.com"}, {Value: ".*", Match: matchOf(MatchRegex)}}},
-		{id: itemB, org: testOrg, typ: cipherLogin, name: "Bank", password: "pw", ownKey: true, reprompt: true,
+		{id: itemB, org: testOrg, typ: cipherLogin, name: "Bank", password: "pw", ownKey: true, reprompt: 1,
 			uris: []URI{{Value: "bank.example", Match: matchOf(MatchDomain)}}},
 		{id: "aaaaaaaa-0000-4000-8000-000000000003", typ: cipherLogin, name: "Personal", password: "p"},                         // the account's own vault
 		{id: "aaaaaaaa-0000-4000-8000-000000000004", org: testOrg, typ: cipherLogin, name: "Old", password: "p", deleted: true}, // in the trash
@@ -424,5 +424,16 @@ func TestDialsOnlyTheCheckedAddress(t *testing.T) {
 	defer v2.Close()
 	if _, err := v2.ListItems(context.Background()); err == nil || !strings.Contains(err.Error(), "use https://") {
 		t.Fatalf("mixed answer over http: %v", err)
+	}
+}
+
+// Any re-prompt Bitwarden marks an item with counts, not only the master
+// password's, so one it adds later is never taken for none.
+func TestAnyRepromptCounts(t *testing.T) {
+	f := newStandardVault(t, fastArgon, false)
+	f.set(func() { f.items[1].reprompt = 2 })
+	s, err := f.client(t).Summary(context.Background(), itemB)
+	if err != nil || !s.Reprompt {
+		t.Fatalf("summary: %+v, %v", s, err)
 	}
 }

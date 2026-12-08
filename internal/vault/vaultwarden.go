@@ -369,7 +369,6 @@ type (
 const (
 	orgConfirmed = 2 // an organization membership's status once confirmed
 	cipherLogin  = 1 // a login item's type
-	repromptPass = 1 // master password re-prompt
 )
 
 // sync reads the account's whole vault and keeps the confirmed
@@ -435,7 +434,9 @@ func summary(c cipherJSON, k symKey) (ItemSummary, error) {
 	if err != nil {
 		return ItemSummary{}, fmt.Errorf("decrypting an item's name: %w", err)
 	}
-	s := ItemSummary{ID: c.ID, Name: name, Reprompt: c.Reprompt == repromptPass}
+	// Any re-prompt counts (1 is the master password's), so one Bitwarden
+	// adds later is never taken for none.
+	s := ItemSummary{ID: c.ID, Name: name, Reprompt: c.Reprompt != 0}
 	if l := c.Login; l != nil {
 		s.HasUsername = l.Username != nil && *l.Username != ""
 		s.HasPassword = l.Password != nil && *l.Password != ""
