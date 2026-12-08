@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,13 @@ import (
 	"testing"
 	"time"
 )
+
+// gated serves next through a gate, as the token named in X-Token.
+func gated(g *largeGate, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.wrap(r.Header.Get("X-Token"), next).ServeHTTP(w, r)
+	})
+}
 
 // TestLargeRequestsAreServedAFewAtATime: requests over smallBody, or of
 // unknown length, are served at most largeAtOnce at a time, while small
@@ -34,7 +42,7 @@ func TestLargeRequestsAreServedAFewAtATime(t *testing.T) {
 			<-release
 		}
 	})
-	h := gateLarge(make(chan struct{}, largeAtOnce), next)
+	h := gated(newLargeGate(largeAtOnce, time.Minute), next)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	var once sync.Once
@@ -46,6 +54,7 @@ func TestLargeRequestsAreServedAFewAtATime(t *testing.T) {
 		req, _ := http.NewRequest("POST", srv.URL, body)
 		req.ContentLength = size
 		req.Header.Set("X-Name", name)
+		req.Header.Set("X-Token", name) // a token each: only the cap of all holds them back
 		if hold {
 			req.Header.Set("X-Hold", "1")
 		}
@@ -105,5 +114,113 @@ func TestLargeRequestsAreServedAFewAtATime(t *testing.T) {
 	})
 	if n != 5 {
 		t.Errorf("%d large requests served, want 5", n)
+	}
+}
+
+// TestALargeRequestPerToken: a token has one large request in at a time,
+// so its slow uploads leave the other places to other tokens.
+func TestALargeRequestPerToken(t *testing.T) {
+	var mu sync.Mutex
+	in := map[string]int{}
+	release := make(chan struct{})
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		in[r.Header.Get("X-Token")]++
+		mu.Unlock()
+		<-release
+	})
+	srv := httptest.NewServer(gated(newLargeGate(largeAtOnce, time.Minute), next))
+	defer srv.Close()
+	defer close(release) // before srv.Close, which waits for the handlers
+	big := bytes.Repeat([]byte("x"), smallBody+10)
+	for _, tok := range []string{"slow", "slow", "other"} {
+		go func() {
+			req, _ := http.NewRequest("POST", srv.URL, bytes.NewReader(big))
+			req.Header.Set("X-Token", tok)
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		got := maps.Clone(in)
+		mu.Unlock()
+		if got["other"] == 1 && got["slow"] >= 1 {
+			time.Sleep(200 * time.Millisecond)
+			mu.Lock()
+			slow := in["slow"]
+			mu.Unlock()
+			if slow != 1 {
+				t.Fatalf("%d large requests of one token in at once, want 1", slow)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("in after 5 s: %v; want the slow token's first and the other token's", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestALargeBodyHasAReadDeadline: a large body that trickles in is cut
+// off after the gate's read time, letting go of its places.
+func TestALargeBodyHasAReadDeadline(t *testing.T) {
+	read := make(chan error, 1)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.Copy(io.Discard, r.Body)
+		read <- err
+	})
+	g := newLargeGate(1, 200*time.Millisecond)
+	srv := httptest.NewServer(gated(g, next))
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	go func() {
+		req, _ := http.NewRequest("POST", srv.URL, pr)
+		req.ContentLength = smallBody + 10
+		req.Header.Set("X-Token", "slow")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	_, _ = pw.Write([]byte("a start, then nothing"))
+	select {
+	case err := <-read:
+		if err == nil {
+			t.Fatal("the trickling body was read whole")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the trickling body still holds its place after 5 s")
+	}
+	// Its places are free again.
+	select {
+	case g.all <- struct{}{}:
+		<-g.all
+	case <-time.After(time.Second):
+		t.Fatal("the place of all wasn't let go")
+	}
+
+	// A body that arrived in time leaves its request be, however long
+	// the handler then takes.
+	after := make(chan error, 1)
+	next2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(500 * time.Millisecond)
+		after <- r.Context().Err()
+	})
+	srv2 := httptest.NewServer(gated(g, next2))
+	defer srv2.Close()
+	req, _ := http.NewRequest("POST", srv2.URL, bytes.NewReader(bytes.Repeat([]byte("x"), smallBody+10)))
+	req.Header.Set("X-Token", "quick")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if err := <-after; err != nil {
+		t.Fatalf("the request was cancelled after its body arrived: %v", err)
 	}
 }

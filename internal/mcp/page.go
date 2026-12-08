@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 	"unicode/utf8"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Oni-giri/browser-pier/internal/keyplan"
 )
 
 // The API-mode page tools: each calls its REST endpoint in-process and
@@ -18,7 +22,7 @@ func (s *Server) addPageTools(srv *sdk.Server) {
 	sdk.AddTool(srv, &sdk.Tool{Name: "find", Description: "API mode only. Find text on the page (case-insensitive), with the text around each match and the nearest ref."}, s.find)
 	sdk.AddTool(srv, &sdk.Tool{Name: "act", Description: "API mode only. Act on elements, 1 to 20 steps in order, stopping at the first that fails: click, fill (replace a field's text), type (key by key), press (keys, like Enter or ctrl+a), select (an option of a <select>), check, uncheck, hover, upload (set files from upload_file on an <input type=file> or its <label>; no chooser opens. For a page's own button that opens one, click it, then answer the chooser with choose_files: the answer ends with a file chooser is open (c3) once it is, perhaps an action late). Each step names its element by ref (from snapshot, find or an earlier answer) or by target, with no snapshot needed: " +
 		"role=button[name=\"Save\"] (an ARIA role and a part of the accessible name, ignoring case), text=Save (the innermost element whose visible text holds it) or text=\"Save\" (exactly that text), optionally followed by >> nth=0 (the first match; -1 the last). " +
-		"No CSS selectors. A target must match exactly one visible element; otherwise the step fails listing up to 5 candidates with refs you can use. Each result names what was hit, with its ref. A covered element is scrolled to the middle of the screen, then waited for up to cover_wait_ms (1 s by default); if it stays covered the step fails, naming what covers it and any open dialog. A step that navigates makes later refs stale (targets still work). No date or range inputs. Nothing inside iframes: for a banner in one (cookie consent, often), request_handoff or use Visual mode. After a snapshot of the page, the answer ends with ### Changes: the lines added (+) or removed (-) since your last snapshot, each with its ref, under the unchanged lines around it (a changed state like [expanded] is a - and a + line), at most 20 lines; refs in it work like a snapshot's. The changes become the new baseline. If the page navigated, it says so: take a snapshot. changes: false turns them off; snapshot: true gives the whole page instead. If a step started a download, the answer ends with ### Downloads: downloaded name (size), or download in progress when it isn't finished within download_wait_ms (3 s by default; list_files shows it once it is). Downloads land in the profile's files."}, s.actOnPage)
+		"No CSS selectors. A target must match exactly one visible element; otherwise the step fails listing up to 5 candidates with refs you can use. Each result names what was hit, with its ref. A covered element is scrolled to the middle of the screen, then waited for up to cover_wait_ms (1 s by default); if it stays covered the step fails, naming what covers it and any open dialog. A step that navigates makes later refs stale (targets still work). No date or range inputs. Nothing inside iframes: for a banner in one (cookie consent, often), request_handoff or use Visual mode. After a snapshot of the page, the answer ends with ### Changes: the lines added (+) or removed (-) since your last snapshot, each with its ref, under the unchanged lines around it (a changed state like [expanded] is a - and a + line), at most 20 lines; refs in it work like a snapshot's. The changes become the new baseline. If the page navigated, it says so: take a snapshot. changes: false turns them off; snapshot: true gives the whole page instead. If a step started a download, the answer ends with ### Downloads: downloaded name (size), or download in progress when it isn't finished within download_wait_ms (3 s by default; list_files shows it once it is). Downloads land in the profile's files. At human pace (a step without pace counts as one), a call estimated to take over about 45 s (about 1.5 s a click, hover, check or uncheck, 0.25 s a typed character, 0.4 s a key pressed) is refused before any step runs: split it across calls, or set pace instant."}, s.actOnPage)
 	sdk.AddTool(srv, &sdk.Tool{Name: "wait_for", Description: "API mode only. Wait for one thing: text to appear, a ref or a target (as act's: role=button[name=\"Save\"], text=Save…) to be visible or hidden, the URL to change, or load (the page loaded and the network quiet: the document complete and no request finished for 0.5 s, for a single-page app that fetches its content after loading; requests still under way aren't seen, so a long poll doesn't hold it, nor is one slower than 0.5 s waited for); up to 10 s by default, 30 s at most. " +
 		"Answers already true when wait started: … when it was so before waiting (waiting for text already on the page, your own typed text say, proves nothing), else waited 1.4 s for …, or timed out, with what a ref is now (on the page but hidden, or gone). A target is visible when exactly one visible element matches (the answer gives its ref); several for more than 1 s fail, listing them with refs."}, s.waitFor)
 	sdk.AddTool(srv, &sdk.Tool{Name: "tabs", Description: "API mode only. List the browser's tabs (the active one is the one in front), or switch to one, close one, or open a new one. Tools always act on the active tab; when a page opens a tab, results say so and you switch to it. From 10 open tabs on, results also say how many are open: close the ones you're done with, since each holds its page's memory."}, s.tabs)
@@ -203,7 +207,48 @@ func (s *Server) actOnPage(ctx context.Context, req *sdk.CallToolRequest, in act
 	if err := tooLongToType("type steps", human, true); err != nil {
 		return nil, nil, err
 	}
+	if d := actTime(in.Steps); d > maxTypeTime {
+		return nil, nil, toolError(fmt.Sprintf("steps: would take about %d s at human pace (a step without pace counts as human), past what ends before your client's timeout; split them across calls, or set pace instant on some", int(d.Seconds()+0.5)))
+	}
 	return s.pageCallWithID(ctx, req, in.SessionID, "act", map[string]any{"steps": in.Steps, "snapshot": in.Snapshot, "changes": in.Changes, "download_wait_ms": in.DownloadWaitMS}, in.CallID)
+}
+
+// How long act's human-paced steps take, at most about (internal/motion):
+// a pointer step glides (up to 1.15 s, plus a correction on a long
+// throw), pauses and holds the button; a key is held, then a typist's gap
+// follows; a typed character takes keyplan.HumanKey. Act waits actSettle
+// for the page between steps, at either pace.
+const (
+	humanPointerStep = 1500 * time.Millisecond
+	humanKeyPress    = 400 * time.Millisecond
+	actSettle        = 100 * time.Millisecond
+)
+
+// actTime estimates how long an act call's steps take, so a call that
+// would outlast an MCP client's timeout (after which it would be sent
+// again, and its steps run twice) is refused before any runs. A step
+// without a pace counts as human: MCP doesn't know the profile's default.
+func actTime(steps []stepArgs) time.Duration {
+	var d time.Duration
+	for i, st := range steps {
+		if i > 0 {
+			d += actSettle
+		}
+		if !humanPace(st.Pace) {
+			continue
+		}
+		switch st.Action {
+		case "click", "hover", "check", "uncheck":
+			d += humanPointerStep
+		case "type":
+			if st.Text != nil {
+				d += time.Duration(utf8.RuneCountInString(*st.Text)) * keyplan.HumanKey
+			}
+		case "press":
+			d += time.Duration(len(strings.Fields(st.Keys))) * humanKeyPress
+		}
+	}
+	return d
 }
 
 type waitForArgs struct {

@@ -20,7 +20,7 @@ Opens a handoff on a running session and returns its link. The agent is paused u
 | `reason` | string | yes | `sensitive_input`, `captcha`, `file_upload`, `review` or `manual_step`. |
 | `detail` | string | no | What the person should do, such as "Enter the 2FA code". Up to 500 characters; longer is cut. |
 | `require` | string | no | `link`, `pin` or `signin`. Raises the profile's policy for this handoff; a lower level is ignored. |
-| `until_url` | string | no | Ends the handoff as `done` when the tab in front reaches an address containing this text. 4 to 200 characters, matched against the origin and path, without `?` or `#`. |
+| `until_url` | string | no | Ends the handoff as `done` when the tab in front reaches an address containing this text. 4 to 200 characters, matched against the origin and path, without `?` or `#`. It must name a page: a path with at least 2 characters after its `/`, such as `/account`, or a host, such as `example.com/home`, `app.example.com` or `localhost`. Patterns like `.com` or `www.` answer `400`. |
 
 ### Response
 

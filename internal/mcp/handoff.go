@@ -31,7 +31,7 @@ type handoffArgs struct {
 	Reason    string `json:"reason" jsonschema:"sensitive_input (login, 2FA, payment), captcha, file_upload, review or manual_step"`
 	Detail    string `json:"detail" jsonschema:"what the person should do, in one sentence: Enter the 2FA code Google sent to your phone"`
 	Require   string `json:"require,omitempty" jsonschema:"ask for a stricter check than the profile's: pin or signin"`
-	UntilURL  string `json:"until_url,omitempty" jsonschema:"optional: end the handoff by itself when the tab in front navigates to an address whose origin and path contain this text, such as example.com/account or /dashboard; never the query or fragment, so no ? or #; 4 to 200 characters, naming a page (not just / or https://). A page already there when the person opens the link doesn't count"`
+	UntilURL  string `json:"until_url,omitempty" jsonschema:"optional: end the handoff by itself when the tab in front navigates to an address whose origin and path contain this text, such as example.com/account or /dashboard; never the query or fragment, so no ? or #; 4 to 200 characters, naming a page: a path with at least 2 characters after its /, or a host such as example.com or localhost (not .com or www.). A page already there when the person opens the link doesn't count"`
 }
 
 type handoffOut struct {

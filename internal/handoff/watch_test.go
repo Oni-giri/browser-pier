@@ -87,24 +87,28 @@ func eventually(t *testing.T, what string, ok func() bool) {
 
 func TestCheckUntilURL(t *testing.T) {
 	for in, want := range map[string]string{
-		"":                       "",
-		"   ":                    "",
-		"/account":               "/account",
-		"  example.com/account ": "example.com/account",
-		"/café":                  "/café",
-		"/acc":                   "/acc",
-		"x.io":                   "x.io",
-		"https://x.io":           "https://x.io",
-		"httpbin.org":            "httpbin.org",
-		strings.Repeat("a", 200): strings.Repeat("a", 200),
-		strings.Repeat("é", 200): strings.Repeat("é", 200), // characters, not bytes
+		"":                             "",
+		"   ":                          "",
+		"/account":                     "/account",
+		"  example.com/account ":       "example.com/account",
+		"/café":                        "/café",
+		"/acc":                         "/acc",
+		"x.io":                         "x.io",
+		"https://x.io":                 "https://x.io",
+		"httpbin.org":                  "httpbin.org",
+		"app.example.com":              "app.example.com",
+		"localhost:8080/admin":         "localhost:8080/admin",
+		"http://localhost":             "http://localhost",
+		"192.168.1.1/setup":            "192.168.1.1/setup",
+		"/" + strings.Repeat("a", 199): "/" + strings.Repeat("a", 199),
+		"/" + strings.Repeat("é", 199): "/" + strings.Repeat("é", 199), // characters, not bytes
 	} {
 		if got, err := CheckUntilURL(in); err != nil || got != want {
 			t.Errorf("CheckUntilURL(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
 	for _, in := range []string{
-		strings.Repeat("a", 201),
+		"/" + strings.Repeat("a", 200),
 		"/acc\nount", "/acc\tount", "/acc\x00ount", "/acc\x7fount", "/acc\u0085ount",
 		"/acc\u202eount", "/acc\u200bount", "/acc\u2028ount", // bidi, zero-width, line separator
 		"/acc\xffount",                  // not UTF-8
@@ -112,6 +116,9 @@ func TestCheckUntilURL(t *testing.T) {
 		// Too general: they would match nearly any address.
 		"/", ".", "/a", "abc", "///", "/./", "....", ":/:/", "https://", "http://", "HTTPS://", "https", "http:",
 		"https:///", "  http://  ",
+		// No path of 2 characters or more, nor a whole host.
+		".com", "www.", "https://www.", ".example.com", "example..com", "/a/", "account", "code=", "localhost.",
+		"https://.com/", "exa mple.com",
 	} {
 		if got, err := CheckUntilURL(in); !errors.Is(err, ErrBadUntilURL) {
 			t.Errorf("CheckUntilURL(%q) = %q, %v; want ErrBadUntilURL", in, got, err)

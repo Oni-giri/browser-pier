@@ -590,6 +590,38 @@ func TestHumanTypingThroughMCPIsCapped(t *testing.T) {
 	}
 }
 
+// A human-paced act call estimated to outlast a client's timeout is
+// refused before any step runs: here 100 typed characters and 19 clicks,
+// about 55 s; the same steps at instant pace, or 9 clicks, pass.
+func TestHumanActThroughMCPIsTimeBound(t *testing.T) {
+	f := newFixture(t)
+	cs := f.connect(f.all, versions[0], nil)
+	s, _, _ := f.m.Start(context.Background(), "google", "")
+	try := func(steps []any) (bool, string) {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "act", Arguments: map[string]any{"session_id": s.ID, "steps": steps}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.IsError, res.Content[0].(*sdk.TextContent).Text
+	}
+	steps := func(clicks int, pace string) []any {
+		out := []any{map[string]any{"action": "type", "ref": "e1", "text": strings.Repeat("a", 100), "pace": pace}}
+		for range clicks - 1 {
+			out = append(out, map[string]any{"action": "click", "ref": "e2", "pace": pace})
+		}
+		return out
+	}
+	if isErr, out := try(steps(20, "")); !isErr || !strings.Contains(out, "would take about 55 s at human pace") || !strings.Contains(out, "pace instant") {
+		t.Errorf("19 clicks and 100 characters at human pace: %v %s", isErr, out)
+	}
+	for name, st := range map[string][]any{"instant": steps(20, "instant"), "fewer clicks": steps(10, "human")} {
+		if _, out := try(st); strings.Contains(out, "would take about") {
+			t.Errorf("%s: %s", name, out)
+		}
+	}
+}
+
 // open_url opens the address through the browser's address bar
 // (PROJ-164): the browser gets the URL, and a refusal comes back as the
 // tool's error.

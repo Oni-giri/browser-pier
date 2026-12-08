@@ -338,7 +338,9 @@ func TestNavigateFromAnErrorPage(t *testing.T) {
 	if _, err := nav(NavigateIn{URL: "https://example.com/next"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nav(NavigateIn{Action: "back"}); !isStatus(err, 502) {
+	// Its 502 says the tab moved, so an agent doesn't go back twice.
+	if _, err := nav(NavigateIn{Action: "back"}); !isStatus(err, 502) || !strings.HasPrefix(err.Error(), "went back, but that page couldn't be loaded; the tab is now there") ||
+		!strings.Contains(err.Error(), "going back again would go back twice") || !strings.Contains(err.Error(), "Failed at: https://down.example/") {
 		t.Fatalf("back: %v", err)
 	}
 	if acts := f.m.Activity(f.sess.ID); acts[0].What != "Went back, but the page couldn't be loaded" {

@@ -425,7 +425,8 @@ type typeArgs struct {
 // timeouts, takes 500.
 const maxHumanType = 150
 
-// humanPace reports whether a call's pace is human, the default.
+// humanPace reports whether a call's pace is human, the default. An unset
+// one counts as human: MCP doesn't know the profile's default.
 func humanPace(pace string) bool { return pace == "" || pace == "human" }
 
 // tooLongToType refuses human-paced text over maxHumanType characters.
@@ -440,7 +441,8 @@ func tooLongToType(what string, n int, fill bool) error {
 	return toolError(fmt.Sprintf("%s: %d characters at human pace, at most %d per call (about 0.25 s a character, so the call ends before your client's timeout); %s", what, n, maxHumanType, alt))
 }
 
-// maxTypeTime is the longest a type_text call may be estimated to take
+// maxTypeTime is the longest a type_text call, or a human-paced act call
+// (actTime), may be estimated to take
 // (keyplan.Estimate: its keys, and the stretches of characters the
 // keyboard map lacks, as the browser plans them, PROJ-195). A longer one
 // is refused before anything is typed (PROJ-207), so the call ends before
