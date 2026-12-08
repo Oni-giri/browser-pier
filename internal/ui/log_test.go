@@ -162,9 +162,9 @@ func TestSideShowsFiftyEntries(t *testing.T) {
 	t.Logf("side fragment: %d bytes", len(r.body))
 }
 
-// While the live session's recording covers an entry, the entry links to
-// its moment in the player, on the side column and the log page (PROJ-23);
-// a kept run's entries don't.
+// While a session's recording covers an entry, the entry links to its
+// moment in the player, on the side column and the log page,
+// and still once its run is kept, to that run's recording alone.
 func TestLogEntriesLinkToTheRecording(t *testing.T) {
 	f := newFixture(t)
 	f.profile("google")
@@ -195,11 +195,7 @@ func TestLogEntriesLinkToTheRecording(t *testing.T) {
 	if _, err := f.m.StopFor(context.Background(), s.ID, sessions.StopFromApp); err != nil {
 		t.Fatal(err)
 	}
-	r := f.get("/profiles/google/log")
-	want(t, r, http.StatusOK, "Clicked at 1, 2")
-	if strings.Contains(r.body, link) {
-		t.Fatal("a kept run's entry links to the player")
-	}
+	want(t, f.get("/profiles/google/log"), http.StatusOK, "Clicked at 1, 2", link)
 
 	// A new run whose recording covers the kept run's moments: only its
 	// own entries link.
@@ -223,7 +219,7 @@ func TestLogEntriesLinkToTheRecording(t *testing.T) {
 	if err := f.recordings.Reconcile([]string{"google"}); err != nil {
 		t.Fatal(err)
 	}
-	r = f.get("/profiles/google/log")
+	r := f.get("/profiles/google/log")
 	link2 := "/profiles/google/recordings/" + s2.ID + "?t="
 	current := f.m.Activity(s2.ID)
 	for _, a := range current {
@@ -234,8 +230,12 @@ func TestLogEntriesLinkToTheRecording(t *testing.T) {
 			t.Fatalf("the kept entry %q links to the current recording", a.What)
 		}
 	}
-	if n := strings.Count(r.body, "Play the recording from here"); n != len(current) {
-		t.Fatalf("%d links for %d current entries", n, len(current))
+	kept := f.m.Runs("google")[0].Entries
+	for _, a := range kept {
+		want(t, r, http.StatusOK, link+strconv.FormatInt(a.At.UnixMilli(), 10))
+	}
+	if n := strings.Count(r.body, "Play the recording from here"); n != len(current)+len(kept) {
+		t.Fatalf("%d links for %d current and %d kept entries", n, len(current), len(kept))
 	}
 }
 

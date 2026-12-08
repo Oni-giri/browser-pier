@@ -28,7 +28,7 @@ type logPageData struct {
 }
 
 // LogLink is the player at the moment of a current run's entry, as on the
-// profile page (PROJ-23). Kept runs have none.
+// profile page.
 func (d logPageData) LogLink(at time.Time) string { return recordingAt(d.Name, d.liveRec, at) }
 
 // logLine is a log entry as the log-entry template shows it, with the
@@ -38,8 +38,17 @@ type logLine struct {
 	Link string
 }
 
-// runView is a kept run as the log page shows it.
-type runView struct{ sessions.Run }
+// runView is a kept run as the log page shows it, with its recording,
+// if any.
+type runView struct {
+	sessions.Run
+	profile string
+	rec     *recording.Index
+}
+
+// LogLink is the player at the moment of the run's entry, while the run's
+// own recording covers it, as for the current run.
+func (r runView) LogLink(at time.Time) string { return recordingAt(r.profile, r.rec, at) }
 
 // Starter says who started the run.
 func (r runView) Starter() string {
@@ -70,7 +79,13 @@ func (u *UI) profileLog(w http.ResponseWriter, r *http.Request) {
 		out.Current = u.m.Activity(d.Session.ID)
 	}
 	for _, run := range u.m.Runs(name) {
-		out.Runs = append(out.Runs, runView{run})
+		v := runView{Run: run, profile: name}
+		if u.o.Recordings != nil {
+			if ix, err := u.o.Recordings.Get(name, run.SessionID); err == nil {
+				v.rec = &ix
+			}
+		}
+		out.Runs = append(out.Runs, v)
 	}
 	u.render(w, r, http.StatusOK, "profile-log", name+" · Activity log", "profiles", out)
 }
