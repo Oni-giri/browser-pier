@@ -236,6 +236,7 @@ func run(log *slog.Logger) error {
 	vis := newVisual(cfg.Width, cfg.Height)
 	if cfg.Visual {
 		vis.tree = newTreeReader(bus.address(), cfg.Width, cfg.Height)
+		vis.secrets = true
 	}
 	srv := &http.Server{
 		Handler: newControlHandler(cdpAddr, cdpClient,
