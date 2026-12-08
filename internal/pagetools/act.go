@@ -904,7 +904,8 @@ const (
 	// the origin of the frame's own viewport there; CSS transforms aside.
 	jsFrameOrigin = `/*bp:frameorigin*/ function() {
   const r = this.getBoundingClientRect(), s = getComputedStyle(this);
-  return {x: r.left + this.clientLeft + (parseFloat(s.paddingLeft) || 0), y: r.top + this.clientTop + (parseFloat(s.paddingTop) || 0)};
+  return {x: r.left + (parseFloat(s.borderLeftWidth) || 0) + (parseFloat(s.paddingLeft) || 0),
+    y: r.top + (parseFloat(s.borderTopWidth) || 0) + (parseFloat(s.paddingTop) || 0)};
 }`
 	jsFocused = `/*bp:focused*/ function() { return this.getRootNode().activeElement === this; }`
 	jsActive  = `/*bp:active*/ function() { let a = this.getRootNode().activeElement; return a || null; }`
