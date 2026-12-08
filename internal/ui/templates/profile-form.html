@@ -2,7 +2,38 @@
 <div class="page">
   <div class="crumbs" style="margin-bottom:20px"><a href="/profiles">Profiles</a><span class="sep">/</span><h1>{{if .New}}New profile{{else}}{{.Profile.Name}}{{end}}</h1></div>
   <div class="cell" style="max-width:640px;padding:0">{{template "fields" .}}</div>
+  {{if and (not .New) .Login}}{{template "login-cell" .}}{{end}}
 </div>
+{{end}}{{end}}
+
+{{define "login-cell"}}{{$name := .Profile.Name}}{{with .Login}}
+<section class="cell" id="login" style="max-width:640px;margin-top:14px" aria-labelledby="login-title">
+  <div class="cell-head" style="align-items:flex-start">
+    <div><h2 class="cell-title big" id="login-title" style="margin:0">Login</h2>
+    <p class="small" style="margin:2px 0 0;color:var(--ink-2)">A login from your vault that BrowserPier can fill on its sites. Agents see only its label, never the user name, password or code.</p></div>
+    {{if .Link}}{{if .Broken}}<span class="pill failed">Broken</span>{{else}}<span class="pill running">Linked</span>{{end}}{{else}}<span class="pill">None</span>{{end}}
+  </div>
+  {{if .Link}}
+  <ul class="kv" style="margin-top:10px">
+    <li><span>Label</span><b style="font-weight:500">{{.Link.Label}}</b></li>
+    {{with .Item}}<li><span>Vault item</span><span class="muted">{{.Name}}</span></li>{{end}}
+  </ul>
+  {{with .Broken}}<p class="errors" role="alert" style="margin:12px 0 0">The linked login isn’t in the vault any more: {{.}} Link another, or unlink it.</p>{{end}}
+  {{with .CheckErr}}<p class="errors" role="alert" style="margin:12px 0 0">Couldn’t check the vault: {{.}}</p>{{end}}
+  {{with .LastError}}{{if .Message}}<p class="errors" style="margin:12px 0 0">Last vault error, {{ago .At}}: {{.Message}}</p>{{end}}{{end}}
+  {{if .Restart}}<p class="notice" style="margin:12px 0 0">The browser was started before this login was linked. Restart it to use the login.</p>{{end}}
+  {{if not .Configured}}<p class="notice" style="margin:12px 0 0">No vault is set up. Set one up in <a href="/settings#vault">Settings</a> to use this login.</p>{{end}}
+  <div class="actions" style="margin-top:14px">
+    {{if .Configured}}<a class="btn" href="/profiles/{{$name}}/login">Change…</a>{{end}}
+    <form method="post" action="/profiles/{{$name}}/login/unlink" data-busy="Unlinking…"><button class="btn danger-text" type="submit">Unlink</button></form>
+  </div>
+  {{else if .Configured}}
+  <p class="notice" style="margin:12px 0 0">Linking a login hides passwords saved in this profile’s Chromium.</p>
+  <div class="actions" style="margin-top:14px"><a class="btn" href="/profiles/{{$name}}/login">Link a login…</a></div>
+  {{else}}
+  <p class="notice" style="margin:12px 0 0">Set up a vault in <a href="/settings#vault">Settings</a> first.</p>
+  {{end}}
+</section>
 {{end}}{{end}}
 
 {{define "form"}}

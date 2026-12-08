@@ -32,6 +32,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
 	"github.com/Oni-giri/browser-pier/internal/settings"
+	"github.com/Oni-giri/browser-pier/internal/vault"
 )
 
 type fixture struct {
@@ -61,6 +62,11 @@ type fixture struct {
 	app     *UI
 	cookie  string // the signed-in admin session's
 	db      *sql.DB
+	// vault is the vault service, over vaultBackend (vault_test.go).
+	vault        *vault.Service
+	vaultBackend *fakeBackend
+	// logs is everything the UI logged.
+	logs *lockedBuffer
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -76,7 +82,8 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	log := slog.New(slog.DiscardHandler)
+	logs := &lockedBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	rt := sessionstest.New(dir)
 	ctl := http.NewServeMux()
 	ctl.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
@@ -125,8 +132,10 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.logs, f.vaultBackend = logs, &fakeBackend{}
+	f.vault = vault.NewService(f.settings, vault.Config{}, func(vault.Config, string) (vault.Backend, error) { return f.vaultBackend, nil }, vault.Options{})
 	app := New(m, web, f.handoffs, f.settings, log, Options{HostMemory: 16 << 30, HostFree: func() int64 { return f.free }, SetRAMLimit: func(p int) { f.ram = p },
-		Recordings: f.recordings, Picker: f.picker, Notify: f.notify})
+		Recordings: f.recordings, Picker: f.picker, Notify: f.notify, Vault: f.vault})
 	f.app = app
 	mux := http.NewServeMux()
 	web.Register(mux)

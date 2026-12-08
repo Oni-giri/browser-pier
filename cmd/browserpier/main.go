@@ -37,6 +37,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/settings"
 	"github.com/Oni-giri/browser-pier/internal/ui"
+	"github.com/Oni-giri/browser-pier/internal/vault"
 	"github.com/Oni-giri/browser-pier/internal/webrtc"
 )
 
@@ -277,7 +278,11 @@ func run(log *slog.Logger) error {
 	// The person's answer to a page's file chooser, in the live view and
 	// on a handoff link (PROJ-181).
 	people := picker.New(mgr, fileStore, log)
+	// The admin's vault (Settings → Vault): BROWSERPIER_VAULT_* over
+	// what Settings saved. It signs in only when first used.
+	vaults := vault.NewService(prefs, cfg.Vault, nil, vault.Options{})
 	app := ui.New(mgr, web, handoffs, prefs, log, ui.Options{
+		Vault:           vaults,
 		Picker:          people,
 		PublicURL:       cfg.PublicURL,
 		HostMemory:      total,

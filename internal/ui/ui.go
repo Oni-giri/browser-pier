@@ -27,6 +27,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/settings"
 	"github.com/Oni-giri/browser-pier/internal/static"
 	"github.com/Oni-giri/browser-pier/internal/theme"
+	"github.com/Oni-giri/browser-pier/internal/vault"
 )
 
 //go:embed templates static
@@ -73,6 +74,9 @@ type Options struct {
 	// Picker answers a page's file chooser for the person in control
 	// (PROJ-181); nil refuses it.
 	Picker *picker.Picker
+	// Vault is the admin's password manager (Settings → Vault, and each
+	// profile's login); nil hides it.
+	Vault *vault.Service
 }
 
 // UI is the web UI for the signed-in admin.
@@ -133,7 +137,7 @@ func New(m *sessions.Manager, web *auth.Web, handoffs *handoff.Service, st *sett
 		cookieExports: map[string]cookieExportDraft{}, readCookies: seedimport.ReadCookies, readLocalStorage: seedimport.ReadLocalStorage, now: time.Now}
 	web.OnSignOut(u.dropCookieExportOf)
 	base := template.Must(template.New("").Funcs(funcs).ParseFS(embedded, "templates/layout.html", "templates/parts.html"))
-	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "import-cookies", "export-cookies", "agents", "settings", "recording"} {
+	for _, page := range []string{"overview", "profiles", "profile", "profile-log", "profile-form", "import-cookies", "export-cookies", "agents", "settings", "recording", "profile-login"} {
 		t := template.Must(base.Clone())
 		u.pages[page] = template.Must(t.ParseFS(embedded, "templates/"+page+".html"))
 	}
@@ -224,6 +228,12 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("POST /settings/notify/remove", admin(u.removeNotify))
 	mux.Handle("POST /settings/notify/secret", admin(u.regenerateNotify))
 	mux.Handle("POST /settings/notify/test", admin(u.testNotify))
+	mux.Handle("POST /settings/vault", u.noAgents(noVault, admin(u.saveVault)))
+	mux.Handle("POST /settings/vault/remove", u.noAgents(noVault, admin(u.removeVault)))
+	mux.Handle("POST /settings/vault/test", u.noAgents(noVault, admin(u.testVault)))
+	mux.Handle("GET /profiles/{name}/login", u.noAgents(noVault, admin(u.profileLogin)))
+	mux.Handle("POST /profiles/{name}/login", u.noAgents(noVault, admin(u.linkLogin)))
+	mux.Handle("POST /profiles/{name}/login/unlink", u.noAgents(noVault, admin(u.unlinkLogin)))
 }
 
 // The 401s noAgents gives an agent's token on admin-only routes.
@@ -231,6 +241,7 @@ const (
 	noCookieExports = "cookie exports are for the admin, signed in"
 	noRecordings    = "recordings are for the admin, signed in"
 	noCaptures      = "admin capture controls require admin sign-in"
+	noVault         = "the vault and profiles' logins are for the admin, signed in"
 )
 
 // noAgents answers 401 with msg to a request that carries a token (an

@@ -33,13 +33,15 @@ type settingsData struct {
 	RecordingsUsed int64
 	// CapturesUsed is what agent sound captures hold now, in bytes.
 	CapturesUsed int64
-	// Which form the error is for: pin, password, defaults or notify.
+	// Which form the error is for: pin, password, defaults, notify or vault.
 	ErrorFor string
 	// Notify is the webhook as shown; nil when there is none to set.
 	Notify *notify.View
 	// NewSecret is the webhook's secret, shown once: just made by a first
 	// save or by Regenerate.
 	NewSecret string
+	// Vault is Settings → Vault; nil when there is none to set.
+	Vault *vaultView
 }
 
 // NotifyEvents are the webhook's events, with whether each is on.
@@ -140,6 +142,9 @@ func (u *UI) settingsData(r *http.Request) (settingsData, error) {
 	if u.o.Notify != nil {
 		v := u.o.Notify.View()
 		d.Notify = &v
+	}
+	if d.Vault, err = u.vaultView(r.Context()); err != nil {
+		return settingsData{}, err
 	}
 	return d, nil
 }

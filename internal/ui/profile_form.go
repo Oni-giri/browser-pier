@@ -26,6 +26,9 @@ type profileForm struct {
 	Running bool
 	// IconURL is the profile's favicon when editing one that has it.
 	IconURL string
+	// Login is the profile's vault login, when editing one and a vault
+	// can be set up.
+	Login *loginStatus
 }
 
 func (f profileForm) Summary() string {
@@ -125,7 +128,8 @@ func (u *UI) editProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, running := u.m.Live(p.Name)
-	f := profileForm{Profile: p, Proxy: maskProxy(p.Proxy), Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name)}
+	f := profileForm{Profile: p, Proxy: maskProxy(p.Proxy), Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name),
+		Login: u.loginStatus(r.Context(), p.Name, true)}
 	u.render(w, r, http.StatusOK, "profile-form", "Edit "+p.Name, "profiles", f)
 }
 
@@ -137,7 +141,7 @@ func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	_, running := u.m.Live(p.Name)
-	f := profileForm{Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name)}
+	f := profileForm{Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name), Login: u.loginStatus(r.Context(), p.Name, false)}
 	oldSite := p.Site
 	f.Error = readProfileForm(r, &p, p.Proxy)
 	p.TimeZone = strings.TrimSpace(r.PostFormValue("time_zone"))

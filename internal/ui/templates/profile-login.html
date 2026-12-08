@@ -1,0 +1,48 @@
+{{define "content"}}{{with .Data}}
+<div class="page">
+  <div class="crumbs" style="margin-bottom:20px"><a href="/profiles">Profiles</a><span class="sep">/</span><a href="/profiles/{{.Name}}/edit">{{.Name}}</a><span class="sep">/</span><h1>Login</h1></div>
+  <form class="cell" style="max-width:720px;padding:0" method="post" action="/profiles/{{.Name}}/login" data-busy="Linking…" autocomplete="off">
+    <div class="dlg-head">
+      <div>
+        <h2 id="login-title">{{if .Status.Link}}Change the login{{else}}Link a login{{end}}</h2>
+        <p>Logins shared with BrowserPier’s vault account. Only names and addresses show here, never a value.</p>
+      </div>
+    </div>
+    <div class="dlg-body">
+      {{with .Error}}<p class="errors" role="alert">{{.}}</p>{{end}}
+      <p class="notice">Linking a login hides passwords saved in this profile’s Chromium.{{if .Running}} The browser is running: restart it to use the login.{{end}}</p>
+      {{if not .Status.Configured}}
+        <p class="notice">No vault is set up. Set one up in <a href="/settings#vault">Settings</a> first.</p>
+      {{else if .ItemsErr}}
+        <p class="errors" role="alert">Couldn’t read the vault: {{.ItemsErr}}</p>
+      {{else if not .Items}}
+        <p class="notice">The vault shares no login with BrowserPier’s account. Share a collection with it from an organization, then come back.</p>
+      {{else}}
+      <fieldset class="field" style="border:0;padding:0;margin:0 0 18px">
+        <legend class="label" style="font-weight:500;margin-bottom:8px">Login</legend>
+        {{range .Items}}
+        <label class="radio-card"><input type="radio" name="item_id" value="{{.ID}}"{{if eq .ID $.Data.Selected}} checked{{end}} required>
+          <span style="min-width:0">
+            <b>{{.Name}}</b>
+            {{range .URIs}}<small class="mono" style="overflow-wrap:anywhere">{{.Value}}{{if .NeverMatches}} · never matches{{end}}</small>{{end}}
+            {{if not .URIs}}<small>No address: it can’t match any page.</small>{{end}}
+            <span class="fields-set">{{if .HasUsername}}<span class="pill plain">username</span>{{end}}{{if .HasPassword}}<span class="pill plain">password</span>{{end}}{{if .HasTOTP}}<span class="pill plain">TOTP</span>{{end}}{{if .Reprompt}}<span class="pill plain">master password re-prompt</span>{{end}}</span>
+            {{if .HasUnmatchable}}<small>Addresses using a regular expression or Never, and app addresses, never match in BrowserPier: give it a plain address too.</small>{{end}}
+          </span>
+        </label>
+        {{end}}
+      </fieldset>
+      {{end}}
+      <label class="field">
+        <span class="label">Label</span>
+        <input class="input" name="label" value="{{.Label}}" required maxlength="32" spellcheck="false">
+        <span class="hint">{{.LabelHint}} Letters, digits, spaces, dashes, underscores and dots, up to 32. Not the vault item’s name, which agents never see.</span>
+      </label>
+    </div>
+    <div class="dlg-foot">
+      <a class="btn" href="/profiles/{{.Name}}/edit#login">Cancel</a>
+      <button class="btn primary" type="submit"{{if not .Items}} disabled{{end}}>{{if .Status.Link}}Link this login instead{{else}}Link login{{end}}</button>
+    </div>
+  </form>
+</div>
+{{end}}{{end}}
