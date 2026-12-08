@@ -88,6 +88,15 @@ func TestExportSummaries(t *testing.T) {
 	}
 }
 
+// TestExportSkipsCookiesWithoutDomain: a cookie with no domain is listed
+// under none, not under an empty one.
+func TestExportSkipsCookiesWithoutDomain(t *testing.T) {
+	e := NewExport([]ExportCookie{{Name: "a", Value: "1", Domain: "", Session: true}, {Name: "b", Value: "2", Domain: "."}}, nil, nil)
+	if len(e.Domains) != 0 || e.SessionCookies != 0 || e.Has("") {
+		t.Fatalf("export of domainless cookies = %+v", e)
+	}
+}
+
 // TestExportGoldenRoundTrip: age -d gives Playwright storageState JSON
 // for the ticked domains only, exactly as the golden file has it, which
 // BrowserPier's own import then reads.

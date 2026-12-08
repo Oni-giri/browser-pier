@@ -68,9 +68,11 @@ func ReadLocalStorage(ctx context.Context, chromeDir, scratchParent string) ([]O
 // SweepLocalStorageCopies removes the localStorage copies a crash left in
 // dir, a profile's folder.
 func SweepLocalStorageCopies(dir string) {
-	old, _ := filepath.Glob(filepath.Join(dir, LocalStorageScratchPrefix+"*"))
-	for _, o := range old {
-		_ = os.RemoveAll(o)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), LocalStorageScratchPrefix) {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
 	}
 }
 

@@ -183,6 +183,24 @@ func TestReadLocalStorageFixture(t *testing.T) {
 	}
 }
 
+// TestSweepLocalStorageCopiesOddFolderName: a profile folder whose name
+// is a glob pattern still has its copies swept, and nothing else.
+func TestSweepLocalStorageCopiesOddFolderName(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a[b]*")
+	for _, d := range []string{LocalStorageScratchPrefix + "old", "chrome"} {
+		if err := os.MkdirAll(filepath.Join(dir, d, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	SweepLocalStorageCopies(dir)
+	if _, err := os.Stat(filepath.Join(dir, LocalStorageScratchPrefix+"old")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("copy left behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "chrome", "x")); err != nil {
+		t.Fatalf("swept the profile itself: %v", err)
+	}
+}
+
 func TestReadLocalStorageNothingStored(t *testing.T) {
 	dir := t.TempDir()
 	// Never started: no chrome/.

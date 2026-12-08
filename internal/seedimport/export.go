@@ -132,6 +132,9 @@ func NewExport(cookies []ExportCookie, storage []OriginStorage, storageErr error
 	e := &Export{StorageLeftOut: storageErr, cookies: map[string][]ExportCookie{}, storage: map[string][]OriginStorage{}}
 	for _, ck := range cookies {
 		_, reg := normalizeCookieKey(CookieKey{Domain: ck.Domain})
+		if reg == "" {
+			continue // no domain to list it under, or to export it for
+		}
 		e.cookies[reg] = append(e.cookies[reg], ck)
 		if ck.Session {
 			e.SessionCookies++
