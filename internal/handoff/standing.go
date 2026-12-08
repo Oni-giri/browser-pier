@@ -127,14 +127,39 @@ func (s *Service) alwaysFor(ctx context.Context, profile string, item vault.Item
 }
 
 // saveStanding makes the standing approval for sc, or, if there is one,
-// counts it as used now.
-func (s *Service) saveStanding(ctx context.Context, sc scope) error {
+// counts it as used now, and reports whether it did. It makes none, in
+// the same transaction as it checks, unless the token's vault fills are
+// still on, the profile's login is still sc's item and its policy isn't
+// Full sign-in: those may have changed as the fill ran, and the changes
+// that delete standing approvals (auth.Tokens.SetVaultFills,
+// profiles.Store.Unlink, SetLogin) have committed by then, so one saved
+// after them would outlive them.
+func (s *Service) saveStanding(ctx context.Context, sc scope) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	now := s.now().UnixMilli()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO vault_standing_approvals (id, token_id, profile, item_id, origin, path, field, mode, created_at, last_used_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	res, err := tx.ExecContext(ctx, `INSERT INTO vault_standing_approvals (id, token_id, profile, item_id, origin, path, field, mode, created_at, last_used_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM agent_tokens WHERE id = ? AND vault_fills = 1)
+		AND EXISTS (SELECT 1 FROM profile_logins WHERE profile_name = ? AND item_id = ?)
+		AND EXISTS (SELECT 1 FROM profiles WHERE name = ? AND handoff_policy != ?)
 		ON CONFLICT (token_id, profile, item_id, origin, path, field, mode) DO UPDATE SET last_used_at = excluded.last_used_at`,
-		"sa_"+randomToken()[:16], sc.tokenID, sc.profile, sc.itemID, sc.origin, NormalizePath(sc.path), sc.field, sc.mode, now, now)
-	return err
+		"sa_"+randomToken()[:16], sc.tokenID, sc.profile, sc.itemID, sc.origin, NormalizePath(sc.path), sc.field, sc.mode, now, now,
+		sc.tokenID, sc.profile, sc.itemID, sc.profile, profiles.PolicySignIn)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 // standingFor is the ID of the standing approval for sc that may fill now,

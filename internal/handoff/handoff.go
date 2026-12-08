@@ -139,6 +139,9 @@ type Service struct {
 	// beforeListen, if set, runs in Wait between its first read and
 	// registering to be woken (tests).
 	beforeListen func()
+	// onLetGo, if set, runs right after a fill lets its hold on a
+	// session's browser go (hold; tests).
+	onLetGo func(sessionID string)
 
 	// base ends every address watch when the service closes; watchPoll is
 	// how often a watch looks at the tabs (watchEvery; tests shorten it).

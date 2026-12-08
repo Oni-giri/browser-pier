@@ -514,9 +514,9 @@ func TestStandingApprovalsGo(t *testing.T) {
 	fixture := func(t *testing.T) *credFixture {
 		f := newCredFixture(t, profiles.ModeVisual)
 		for _, tok := range []string{"t1", "t2"} {
-			if err := f.svc.saveStanding(ctx, scope{tokenID: tok, profile: "google", itemID: itemID, origin: "https://accounts.example.com",
-				path: "/login", field: fence.CredentialPassword, mode: profiles.ModeVisual}); err != nil {
-				t.Fatal(err)
+			if saved, err := f.svc.saveStanding(ctx, scope{tokenID: tok, profile: "google", itemID: itemID, origin: "https://accounts.example.com",
+				path: "/login", field: fence.CredentialPassword, mode: profiles.ModeVisual}); err != nil || !saved {
+				t.Fatal(saved, err)
 			}
 		}
 		return f

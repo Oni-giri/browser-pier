@@ -205,7 +205,10 @@ func (s *Service) RequestCredential(ctx context.Context, r CredentialRequest) (C
 	raised := r.Require == profiles.PolicyPIN || r.Require == profiles.PolicySignIn
 	sc := scope{tokenID: r.TokenID, profile: sess.Profile, itemID: login.ItemID, origin: t.origin, path: t.path, field: r.Field, mode: sess.Mode}
 	if id := s.standingFor(ctx, sc, item); id != "" && !raised {
-		out := s.fillStanding(ctx, sess, item, id, sc, r.Agent)
+		out, err := s.fillStanding(sess, item, id, sc, r.Agent)
+		if err != nil {
+			return CredentialAnswer{}, err
+		}
 		return CredentialAnswer{Standing: &out}, nil
 	}
 	least := profiles.PolicyPIN
@@ -319,7 +322,13 @@ func (s *Service) hold(sessionID string) (func(), error) {
 	case err != nil:
 		return nil, refuse(http.StatusConflict, "the browser is busy: try again in a moment")
 	}
-	return release, nil
+	if s.onLetGo == nil {
+		return release, nil
+	}
+	return func() {
+		release()
+		s.onLetGo(sessionID)
+	}, nil
 }
 
 // checkPage checks the page as a fill needs it: the one page that would
@@ -529,12 +538,13 @@ func (s *Service) fillOnce(h Handoff) endAs {
 	out := s.fill(ctx, h)
 	cancel()
 	s.log.Info("credential fill", "handoff", h.ID, "profile", h.Profile, "field", h.Field, "approval", out.approval, "status", out.status)
-	s.lockIf(out, h.Profile, h.SessionID)
 	return endAs{status: out.status, note: out.note, how: endAny, logLine: out.logLine, origin: out.origin, attention: out.attention, approval: out.approval}
 }
 
 // lockIf stops fills into a browser when a fill's outcome says so: the
-// page moved to another site while BrowserPier typed (judgeAfter).
+// page moved to another site while BrowserPier typed (judgeAfter). Fills
+// call it under their hold, so no other fill takes the browser before
+// the lock is on.
 func (s *Service) lockIf(out outcome, profile, sessionID string) {
 	if out.lock {
 		s.m.LockFills(sessionID)
@@ -573,11 +583,12 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 	failed := func(note string) outcome {
 		return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: h.Origin, attention: true, approval: approval}
 	}
+	revoked := outcome{status: Cancelled, note: "the agent may no longer request logins", logLine: "Credential request cancelled: the agent may no longer request logins", origin: h.Origin}
 	if s.tokenFills == nil || s.vault == nil {
 		return failed("vault fills are off")
 	}
 	if ok, err := s.tokenFills(ctx, h.TokenID); err != nil || !ok {
-		return outcome{status: Cancelled, note: "the agent may no longer request logins", logLine: "Credential request cancelled: the agent may no longer request logins", origin: h.Origin}
+		return revoked
 	}
 	sess, err := s.m.Get(ctx, h.SessionID)
 	if err != nil || !sess.State.Live() {
@@ -607,6 +618,11 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 		return failed(err.Error())
 	}
 	defer release()
+	// Read again under the hold: the token may have lost its right to
+	// fills while the value was read (a TOTP code's wait).
+	if ok, err := s.tokenFills(ctx, h.TokenID); err != nil || !ok {
+		return revoked
+	}
 	t, err := s.checkPage(ctx, sess, item, h.Field)
 	if err != nil {
 		var fe *FillError
@@ -629,10 +645,19 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 	}
 	out := s.judgeAfter(ctx, sess, item, t, value, words, how)
 	out.approval = approval
+	s.lockIf(out, sess.Profile, h.SessionID)
 	if approval == ApprovalAlways && out.status == Filled {
 		sc := scope{tokenID: h.TokenID, profile: sess.Profile, itemID: h.ItemID, origin: t.origin, path: t.path, field: h.Field, mode: sess.Mode}
-		if err := s.saveStanding(ctx, sc); err != nil {
+		saved, err := s.saveStanding(ctx, sc)
+		if err != nil {
 			s.log.Warn("saving a standing approval", "handoff", h.ID, "profile", sess.Profile, "err", err)
+		}
+		if !saved {
+			// The token's fills went off, the login changed or the
+			// profile's policy was raised as it filled: no standing
+			// approval, a fill allowed once.
+			out.approval = ApprovalOnce
+			out.logLine = "Filled the " + words + " (allowed once)"
 		}
 	}
 	return out
@@ -641,21 +666,38 @@ func (s *Service) fill(ctx context.Context, h Handoff) outcome {
 // fillStanding fills sc's field under standing approval id, as an
 // allowed approval's fill does (fill), and records it: the activity log,
 // the fill history and, if it filled, the approval's last use. It runs
-// on a context of its own, bounded by fillWait, so the agent going away
-// doesn't cut typing short.
-func (s *Service) fillStanding(ctx context.Context, sess sessions.Session, item vault.ItemSummary, id string, sc scope, agent string) StandingFill {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fillWait)
+// on the service's context, bounded by fillWait, not the agent's, so the
+// agent going away doesn't cut typing short; it is counted as an end is
+// (endWG), so Close waits for it, and none starts once the service is
+// closing (ErrClosing).
+func (s *Service) fillStanding(sess sessions.Session, item vault.ItemSummary, id string, sc scope, agent string) (StandingFill, error) {
+	s.mu.Lock()
+	if s.base.Err() != nil {
+		s.mu.Unlock()
+		return StandingFill{}, ErrClosing
+	}
+	s.endWG.Add(1)
+	s.mu.Unlock()
+	defer s.endWG.Done()
+	ctx, cancel := context.WithTimeout(s.base, fillWait)
+	out, err := s.typeStanding(ctx, sess, item, id, sc)
+	cancel()
+	if err != nil {
+		// Another fill has the browser: nothing was typed, and the agent
+		// is told to try again, as at the request's own check.
+		return StandingFill{}, err
+	}
+	// Recorded even when Close cut the fill short: it may have typed.
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out := s.typeStanding(ctx, sess, item, id, sc)
 	if out.status == Filled {
 		s.usedStanding(ctx, id)
 	}
 	s.log.Info("credential fill", "profile", sc.profile, "field", sc.field, "approval", ApprovalStanding, "status", out.status)
-	s.lockIf(out, sc.profile, sess.ID)
 	s.m.NoteFill(sess.ID, agent, out.logLine, out.origin, out.attention)
 	s.recordFill(ctx, FillRecord{Profile: sc.profile, Agent: agent, Item: item.Name, Origin: sc.origin, Field: sc.field,
 		Mode: sc.mode, Approval: ApprovalStanding, Outcome: out.status})
-	return StandingFill{Status: out.status, Note: out.note, Origin: sc.origin, Field: sc.field}
+	return StandingFill{Status: out.status, Note: out.note, Origin: sc.origin, Field: sc.field}, nil
 }
 
 // typeStanding is fillStanding's fill: the value read from the vault
@@ -665,11 +707,13 @@ func (s *Service) fillStanding(ctx context.Context, sess sessions.Session, item 
 // to fills, the login and the profile; the token; the browser) and the
 // page, which must be at the exact origin and path checked at the
 // request, its field of the kind asked; the value registered and typed at
-// once, and what was typed checked (judgeAfter).
-func (s *Service) typeStanding(ctx context.Context, sess sessions.Session, item vault.ItemSummary, id string, sc scope) outcome {
+// once, and what was typed checked (judgeAfter). A hold it can't take
+// (another fill has the browser, a person took it) is its error, a
+// *FillError: nothing was typed.
+func (s *Service) typeStanding(ctx context.Context, sess sessions.Session, item vault.ItemSummary, id string, sc scope) (outcome, error) {
 	words := fieldWords[sc.field]
-	failed := func(note string) outcome {
-		return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: sc.origin, attention: true, approval: ApprovalStanding}
+	failed := func(note string) (outcome, error) {
+		return outcome{status: FillFailed, note: note, logLine: "Fill failed: " + note, origin: sc.origin, attention: true, approval: ApprovalStanding}, nil
 	}
 	if s.tokenFills == nil {
 		return failed("vault fills are off")
@@ -680,7 +724,7 @@ func (s *Service) typeStanding(ctx context.Context, sess sessions.Session, item 
 	}
 	release, err := s.hold(sess.ID)
 	if err != nil {
-		return failed(err.Error())
+		return outcome{}, err
 	}
 	defer release()
 	if s.standingFor(ctx, sc, item) != id {
@@ -712,7 +756,8 @@ func (s *Service) typeStanding(ctx context.Context, sess sessions.Session, item 
 	}
 	out := s.judgeAfter(ctx, cur, item, t, value, words, "standing approval")
 	out.approval = ApprovalStanding
-	return out
+	s.lockIf(out, sc.profile, sess.ID)
+	return out, nil
 }
 
 // recordAnswer adds a credential approval's end to the fill history: a
