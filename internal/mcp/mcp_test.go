@@ -40,6 +40,7 @@ type fixture struct {
 	rt       *sessionstest.FakeRuntime
 	tokens   *auth.Tokens
 	handoffs *handoff.Service
+	api      *api.API
 	mcp      *Server
 	srv      *httptest.Server
 	all      string // a token for every profile
@@ -108,6 +109,7 @@ func newFixture(t *testing.T) *fixture {
 	a := api.New(f.m, web, files.New(f.m.Layout().FilesDir, 1<<20, os.Getuid(), os.Getgid()), log, "")
 	f.handoffs = handoff.New(d, f.m, log)
 	a.SetHandoffs(f.handoffs)
+	f.api = a
 	routes := http.NewServeMux()
 	a.Register(routes)
 	mux := http.NewServeMux()

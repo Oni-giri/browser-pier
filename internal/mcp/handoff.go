@@ -24,6 +24,11 @@ func (s *Server) addHandoffTools(srv *sdk.Server) {
 		"once the tab in front navigates to an address with that text in its origin and path, after the person opened the link, so you don't wait for a person who forgot to tap Done."}, s.requestHandoff)
 	sdk.AddTool(srv, &sdk.Tool{Name: "wait_for_handoff", Description: "Wait for the person to hand back. Returns at once if they have; call it again while it says pending."}, s.waitForHandoff)
 	sdk.AddTool(srv, &sdk.Tool{Name: "cancel_handoff", Description: "Withdraw a handoff nobody will take: the link stops working and you get the browser back."}, s.cancelHandoff)
+	sdk.AddTool(srv, &sdk.Tool{Name: "fill_credential", Description: "Ask for the profile's login from the admin's vault to be filled into the field that has the focus: its username, password or 2FA code. " +
+		"Only for tokens the admin allowed to request logins; list_profiles shows which fields a profile's login has. Click into the field first. " +
+		"BrowserPier checks the page (the site must be the login's, the field of the kind asked), then asks a person to approve, as a handoff: " +
+		"they allow it once, say no, or do it themselves; you're paused meanwhile and get the result as wait_for_handoff's: filled, refused, fill_failed, or done/cant if they did it. " +
+		"You never see the value, and it is hidden from everything BrowserPier returns. At most 10 requests per profile in 10 minutes, refused ones included."}, s.fillCredential)
 }
 
 type handoffArgs struct {
@@ -67,16 +72,24 @@ func (s *Server) requestHandoff(ctx context.Context, req *sdk.CallToolRequest, i
 			"%sIt works once, for 15 minutes. Then call wait_for_handoff with handoff_id %s; you're paused until they hand back. "+
 			"If nobody will take it, call cancel_handoff.", why, h.URL, also, h.ID), nil, nil
 	}
-	caps := req.ClientCapabilities()
-	if caps == nil || caps.Elicitation == nil || caps.Elicitation.URL == nil || req.Session == nil {
-		return fallback("")
-	}
 	msg := "Your agent needs you in its browser"
 	if in.Detail != "" {
 		msg += ": " + in.Detail
 	}
 	if h.Origin != "" {
 		msg += " (" + h.Origin + ")"
+	}
+	return s.showLink(ctx, req, h, msg, fallback)
+}
+
+// showLink asks a client that can open URLs for its user (URL
+// elicitation) to show the handoff's link with msg, and waits for the
+// hand-back; any other, or one that doesn't show it, gets fallback's
+// answer: the link, for the agent to pass on itself.
+func (s *Server) showLink(ctx context.Context, req *sdk.CallToolRequest, h handoffOut, msg string, fallback func(why string) (*sdk.CallToolResult, any, error)) (*sdk.CallToolResult, any, error) {
+	caps := req.ClientCapabilities()
+	if caps == nil || caps.Elicitation == nil || caps.Elicitation.URL == nil || req.Session == nil {
+		return fallback("")
 	}
 	ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	res, err := req.Session.Elicit(ectx, &sdk.ElicitParams{Mode: "url", URL: h.URL, ElicitationID: h.ID,
@@ -92,6 +105,33 @@ func (s *Server) requestHandoff(ctx context.Context, req *sdk.CallToolRequest, i
 		return fallback("The link wasn't opened in your app (" + res.Action + "). If the person is elsewhere: ")
 	}
 	return s.waitAndReport(ctx, req, h.ID, inCallWait)
+}
+
+type credentialArgs struct {
+	SessionID string `json:"session_id" jsonschema:"from start_browser"`
+	Field     string `json:"field" jsonschema:"username, password or totp (the 2FA code)"`
+	Require   string `json:"require,omitempty" jsonschema:"ask for a stricter check than the profile's: signin"`
+}
+
+// fillCredential asks for a field of the login to be filled. The person
+// is asked in BrowserPier's own words (the API's prompt), never the
+// agent's: the approval page and the client's prompt say the same.
+func (s *Server) fillCredential(ctx context.Context, req *sdk.CallToolRequest, in credentialArgs) (*sdk.CallToolResult, any, error) {
+	var out struct {
+		Handoff handoffOut `json:"handoff"`
+		Prompt  string     `json:"prompt"`
+	}
+	body := map[string]string{"field": in.Field, "require": in.Require}
+	if err := s.callJSON(ctx, req.Extra, "POST", "/api/sessions/"+url.PathEscape(in.SessionID)+"/credential", body, &out); err != nil {
+		return nil, nil, err
+	}
+	h := out.Handoff
+	fallback := func(why string) (*sdk.CallToolResult, any, error) {
+		return text("%sA person must approve this fill. Send them this link through your own channel: %s\n"+
+			"It works once, for 15 minutes. Then call wait_for_handoff with handoff_id %s; you're paused until they answer. "+
+			"If nobody will, call cancel_handoff.", why, h.URL, h.ID), nil, nil
+	}
+	return s.showLink(ctx, req, h, out.Prompt, fallback)
 }
 
 type handoffIDArgs struct {
