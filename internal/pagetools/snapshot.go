@@ -229,7 +229,11 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 					}
 					continue
 				}
-				if full {
+				at := framesAhead(it.in, frameAt, shownFrames)
+				if full || len(at) > 0 && !headersMayFit(p, it, at, left) {
+					// Past the budget, or its iframes' lines and the
+					// least of its own won't fit: no ref is made for them.
+					full = true
 					if pass {
 						omittedControls++
 					} else {
@@ -237,10 +241,11 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 					}
 					continue
 				}
-				ahead, at := c.framesAhead(p, it.in, frameAt, shownFrames)
+				ahead := make([]string, len(at))
 				room := left
-				for _, a := range ahead {
-					room -= len([]rune(a)) + 1
+				for i, k := range at {
+					ahead[i] = c.line(p, p.items[k])
+					room -= len([]rune(ahead[i])) + 1
 				}
 				l := c.lineIfFits(p, it, room)
 				if l == "" {
@@ -254,7 +259,9 @@ func (c *call) render(p *page, budget int) (body, marker string) {
 						n := len([]rune(it.text))
 						if room > 40 {
 							l = capText(c.line(p, it), room-1)
-							omittedChars += n - len([]rune(l)) + 1 + len([]rune(c.framePrefix(p, it.in)))
+							// A short look-alike's "text: " can make its
+							// line longer than its text: nothing is omitted.
+							omittedChars += max(0, n-len([]rune(l))+1+len([]rune(c.framePrefix(p, it.in))))
 							lines = append(append(lines, ahead...), l)
 							for _, k := range at {
 								shownFrames[k] = true
@@ -316,19 +323,45 @@ func (c *call) summary(p *page, id int, g *group) string {
 	return fmt.Sprintf("%s with %d controls: %s… (use find for them)", label, g.controls, strings.Join(names, ", "))
 }
 
-// framesAhead are the lines of the iframes a line in document fd is
-// inside of that aren't shown yet, outermost first, with their indices
-// in the page's items.
-func (c *call) framesAhead(p *page, fd *subDoc, frameAt map[*subDoc]int, shown map[int]bool) (lines []string, at []int) {
+// framesAhead are the indices in the page's items of the iframes a line
+// in document fd is inside of whose lines aren't shown yet, outermost
+// first.
+func framesAhead(fd *subDoc, frameAt map[*subDoc]int, shown map[int]bool) (at []int) {
 	for ; fd != nil; fd = fd.parent {
 		k, ok := frameAt[fd]
 		if !ok || shown[k] {
 			break
 		}
-		lines = append([]string{c.line(p, p.items[k])}, lines...)
-		at = append(at, k)
+		at = append([]int{k}, at...)
 	}
-	return lines, at
+	return at
+}
+
+// headersMayFit says, before any ref is made for them, whether the lines
+// of iframes at and the least of item it's line (all of a control's; of
+// a text's, its line or the 40 characters it is cut to) may fit in left.
+func headersMayFit(p *page, it item, at []int, left int) bool {
+	need := 0
+	for _, k := range at {
+		need += lineEstimate(p.items[k]) + 1
+	}
+	if it.control || it.iframe {
+		return need+lineEstimate(it) <= left
+	}
+	return need+min(len([]rune(it.text))+1, 41) <= left
+}
+
+// lineEstimate is about how long a control's or iframe's line is, before
+// its ref is made.
+func lineEstimate(it item) int {
+	est := len(it.role) + len([]rune(capText(it.name, maxField))) + len([]rune(it.value)) + 16
+	if it.in != nil {
+		est += 12 // "[in e5] "
+	}
+	for _, st := range it.states {
+		est += len(st) + 3
+	}
+	return est
 }
 
 // lineIfFits is the item's line if it fits in left characters, else "".
@@ -343,14 +376,7 @@ func (c *call) lineIfFits(p *page, it item, left int) string {
 	}
 	// Estimate before making a ref, so refs aren't spent on lines that
 	// won't be shown.
-	est := len(it.role) + len([]rune(capText(it.name, maxField))) + len([]rune(it.value)) + 16
-	if it.in != nil {
-		est += 12 // "[in e5] "
-	}
-	for _, st := range it.states {
-		est += len(st) + 3
-	}
-	if est > left {
+	if lineEstimate(it) > left {
 		return ""
 	}
 	l := c.line(p, it)
