@@ -70,3 +70,27 @@ func TestFillCredentialTool(t *testing.T) {
 		t.Errorf("a refused check: %s", out)
 	}
 }
+
+// wait_for_handoff gives the person's note only for their own answer:
+// a fill's note is BrowserPier's, already in the message.
+func TestHandoffEndedSaysTheNoteOnce(t *testing.T) {
+	for _, c := range []struct {
+		h          handoffOut
+		personNote bool
+	}{
+		{handoffOut{Status: "fill_failed", Note: "typing the password failed", Message: "The fill failed (typing the password failed). Re-read the page."}, false},
+		{handoffOut{Status: "refused", Note: "the person said no", Message: "The person said no: nothing was filled."}, false},
+		{handoffOut{Status: "cancelled", Note: "five wrong PINs", Message: "The handoff was cancelled (five wrong PINs)."}, false},
+		{handoffOut{Status: "done", Note: "the page reached a matching address", Reached: true, Message: "The tab reached the address."}, false},
+		{handoffOut{Status: "done", Note: "signed in", Message: "The person handed back."}, true},
+		{handoffOut{Status: "cant", Note: "no SMS came", Message: "The person couldn't do it."}, true},
+	} {
+		out := handoffEnded(c.h)
+		if got := strings.Contains(out, "The person's note: "+c.h.Note); got != c.personNote {
+			t.Errorf("%s: %q", c.h.Status, out)
+		}
+		if n := strings.Count(out, c.h.Note); !c.personNote && c.h.Note != "" && strings.Contains(c.h.Message, c.h.Note) && n != 1 {
+			t.Errorf("%s: the note %d times: %q", c.h.Status, n, out)
+		}
+	}
+}

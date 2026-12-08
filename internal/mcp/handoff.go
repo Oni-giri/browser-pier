@@ -184,14 +184,7 @@ func (s *Server) waitAndReport(ctx context.Context, req *sdk.CallToolRequest, id
 			if req.Session != nil {
 				_ = req.Session.NotifyElicitationComplete(ctx, &sdk.ElicitationCompleteParams{ElicitationID: id})
 			}
-			out := fmt.Sprintf("Handoff %s: %s", h.Status, h.Message)
-			if !strings.HasSuffix(out, ".") {
-				out += "."
-			}
-			if h.Note != "" && !h.Reached { // a reached until_url's note is BrowserPier's, said in the message
-				out += " The person's note: " + h.Note
-			}
-			return text("%s", out), nil, nil
+			return text("%s", handoffEnded(h)), nil, nil
 		}
 		if time.Until(deadline) <= 0 || ctx.Err() != nil {
 			return text("Still waiting for the person (handoff_id %s, the link expires at %s). Call wait_for_handoff again.",
@@ -202,4 +195,20 @@ func (s *Server) waitAndReport(ctx context.Context, req *sdk.CallToolRequest, id
 				Progress: float64(turn), Message: "Waiting for the person to hand back"})
 		}
 	}
+}
+
+// handoffEnded is what wait_for_handoff says of a handoff that is over:
+// its status and message, then the person's note, which only a person's
+// answer (done or can't) has. Any other note is BrowserPier's (a fill's,
+// a reached until_url's) or the agent's own, and the message says it
+// already if it says anything.
+func handoffEnded(h handoffOut) string {
+	out := fmt.Sprintf("Handoff %s: %s", h.Status, h.Message)
+	if !strings.HasSuffix(out, ".") {
+		out += "."
+	}
+	if h.Note != "" && !h.Reached && (h.Status == "done" || h.Status == "cant") {
+		out += " The person's note: " + h.Note
+	}
+	return out
 }
