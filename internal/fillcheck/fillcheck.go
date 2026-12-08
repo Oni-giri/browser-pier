@@ -11,6 +11,12 @@
 // Runtime.callFunctionOn (in that world) and Target.detachFromTarget.
 // Insert drops Target.getTargets and adds Input.dispatchKeyEvent and
 // Input.insertText, on a list of its own, so a read can never send input.
+// CheckAfter reads one page as Read does.
+//
+// What it reads of a page is its origin and path, and of the focused
+// element (followed through open shadow roots) its attributes and its
+// value's length, never the value: the value may be the secret just
+// typed.
 //
 // Why the page's own view, and not X: in Visual mode, the address bar
 // (ctrl+l), its suggestions, a permission prompt and an HTTP sign-in
@@ -28,6 +34,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/cdp"
+	"github.com/Oni-giri/browser-pier/internal/fence"
 )
 
 var readList = cdp.NewAllowList("fill check",
@@ -41,7 +48,7 @@ var insertList = cdp.NewAllowList("fill insert",
 
 // pageTimeout bounds the read of one page: a page blocked by a
 // JavaScript dialog never answers (see internal/cdp). A variable for tests.
-var pageTimeout = 3 * time.Second
+var pageTimeout = 2 * time.Second
 
 // Page is what Read saw of one tab or pop-up.
 type Page struct {
@@ -52,6 +59,11 @@ type Page struct {
 	URL      string `json:"url"`
 	DocURL   string `json:"doc_url"`
 	OpenerID string `json:"opener_id,omitempty"`
+	// Origin is the document's own (self.origin): "null" for an opaque
+	// one, a sandboxed document's or a data: URL's. Path is its
+	// location.pathname.
+	Origin string `json:"origin"`
+	Path   string `json:"path"`
 	// Visible is document.visibilityState == "visible"; Focused is
 	// document.hasFocus(), true only while the page has the keyboard.
 	Visible bool `json:"visible"`
@@ -64,31 +76,84 @@ type Page struct {
 	Err string `json:"error,omitempty"`
 }
 
-// Element describes a focused element.
+// Element describes a focused element. Its strings are the page's.
 type Element struct {
 	Tag          string `json:"tag"`
 	Type         string `json:"type,omitempty"`
 	Autocomplete string `json:"autocomplete,omitempty"`
 	// Editable: a text input, a textarea or contenteditable, enabled and
 	// writable.
-	Editable bool `json:"editable"`
+	Editable bool   `json:"editable"`
+	Name     string `json:"name,omitempty"`
+	ID       string `json:"id,omitempty"`
+	// Label is the text of its <label>s, or its aria-label.
+	Label       string `json:"label,omitempty"`
+	Placeholder string `json:"placeholder,omitempty"`
+	MaxLength   int    `json:"max_length"` // -1 when it has none
+	Disabled    bool   `json:"disabled,omitempty"`
+	ReadOnly    bool   `json:"read_only,omitempty"`
+	// Rendered: its box has a width and a height.
+	Rendered bool `json:"rendered,omitempty"`
+	// InIframe: the focus is in a frame of the page; InClosedShadow: on a
+	// custom element whose closed shadow root holds it. Neither is read.
+	InIframe       bool `json:"in_iframe,omitempty"`
+	InClosedShadow bool `json:"in_closed_shadow,omitempty"`
+	// FormOrigin is the origin its form posts to ("" outside a form,
+	// "null" for one that posts nowhere a URL names).
+	FormOrigin string `json:"form_origin,omitempty"`
+	// ValueLength is its value's length in UTF-16 code units, as the
+	// page counts it; never the value.
+	ValueLength int `json:"value_length"`
 }
 
-// pageState is read in the isolated world: the page's own functions,
-// which the page's scripts can't wrap there. Only the input types that
-// take typed text count, so a date, a time or a type added later fails
-// closed; str keeps an SVG element's non-string type from breaking the
-// result. document.activeElement stops at an <iframe> on purpose and
-// doesn't enter open shadow roots yet (phase 2): both read as not a text
-// field.
-const pageState = `(() => {
-  const a = document.activeElement;
+// Field is the element as fence.ClassifyCredentialField judges it.
+func (e Element) Field() fence.CredentialField {
+	return fence.CredentialField{Tag: e.Tag, Type: e.Type, Name: e.Name, ID: e.ID, Autocomplete: e.Autocomplete, Label: e.Label,
+		Placeholder: e.Placeholder, MaxLength: e.MaxLength, Disabled: e.Disabled, ReadOnly: e.ReadOnly, Rendered: e.Rendered,
+		InIframe: e.InIframe, InClosedShadow: e.InClosedShadow}
+}
+
+// activeElement is the focused element, read in the isolated world: the
+// page's own functions, which the page's scripts can't wrap there. It
+// follows the focus through open shadow roots; it stops at an <iframe>
+// (never entered, so never read or filled) and at the host of a closed
+// shadow root. Only the input types that take typed text count as
+// editable, so a date, a time or a type added later fails closed; str
+// keeps an SVG element's non-string attributes from breaking the result,
+// and cap a page's long strings from bloating it. A form's origin is
+// where it posts (its action, the document's own address when it has
+// none). The value's length
+// only, never the value.
+const activeElement = `(() => {
+  let a = document.activeElement;
+  while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
   const str = v => typeof v === 'string' ? v : '';
+  const cap = v => str(v).slice(0, 200);
+  if (!a) return {tag: '', editable: false, max_length: -1, value_length: 0};
+  const tag = str(a.tagName).toLowerCase();
   const textInput = a instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'search', 'url', 'number'].includes(a.type);
-  const editable = !!a && !a.disabled && !a.readOnly && (textInput || a instanceof HTMLTextAreaElement || a.isContentEditable === true);
-  return {doc: location.href, visible: document.visibilityState === 'visible', focused: document.hasFocus(),
-    active: {tag: a ? str(a.tagName).toLowerCase() : '', type: a ? str(a.type) : '', autocomplete: a ? str(a.autocomplete) : '', editable}};
+  const editable = !a.disabled && !a.readOnly && (textInput || a instanceof HTMLTextAreaElement || a.isContentEditable === true);
+  const frame = a instanceof HTMLIFrameElement || a instanceof HTMLFrameElement || tag === 'iframe' || tag === 'frame';
+  const r = a.getBoundingClientRect();
+  let label = cap(a.getAttribute('aria-label'));
+  if (a.labels) label = cap(Array.from(a.labels, l => str(l.textContent).trim()).join(' ')) || label;
+  let form = '';
+  if (a.form) {
+    // The prototype's getter: an <input name="action"> in the form would
+    // stand in for form.action.
+    try { form = new URL(Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'action').get.call(a.form)).origin; } catch (e) { form = 'null'; }
+  }
+  return {tag, type: str(a.type), autocomplete: str(a.autocomplete), editable,
+    name: cap(a.getAttribute('name')), id: cap(a.id), label, placeholder: cap(a.getAttribute('placeholder')),
+    max_length: typeof a.maxLength === 'number' ? a.maxLength : -1, disabled: a.disabled === true, read_only: a.readOnly === true,
+    rendered: r.width > 0 && r.height > 0, in_iframe: frame,
+    in_closed_shadow: !frame && !editable && tag.includes('-') && !a.shadowRoot,
+    form_origin: form, value_length: typeof a.value === 'string' ? a.value.length : 0};
 })()`
+
+// pageState is what Read reads of a page.
+const pageState = `({doc: location.href, origin: self.origin, path: location.pathname, visible: document.visibilityState === 'visible',
+  focused: document.hasFocus(), active: ` + activeElement + `})`
 
 // Read reads every page of the browser whose control socket is sock.
 // A page that can't be read is listed with Err set.
@@ -133,6 +198,8 @@ func readPage(ctx context.Context, c *cdp.Conn, p *Page) error {
 	defer t.Detach()
 	var s struct {
 		Doc     string  `json:"doc"`
+		Origin  string  `json:"origin"`
+		Path    string  `json:"path"`
 		Visible bool    `json:"visible"`
 		Focused bool    `json:"focused"`
 		Active  Element `json:"active"`
@@ -140,8 +207,48 @@ func readPage(ctx context.Context, c *cdp.Conn, p *Page) error {
 	if err := t.Eval(ctx, world, pageState, &s); err != nil {
 		return err
 	}
-	p.DocURL, p.Visible, p.Focused, p.Active = s.Doc, s.Visible, s.Focused, s.Active
+	p.DocURL, p.Origin, p.Path, p.Visible, p.Focused, p.Active = s.Doc, s.Origin, s.Path, s.Visible, s.Focused, s.Active
 	return nil
+}
+
+// After is what CheckAfter saw of a page once a value was typed into it.
+type After struct {
+	// Origin is the document's (self.origin), which a navigation since
+	// the check changed.
+	Origin string
+	// ValueLength is the focused element's value's length in UTF-16 code
+	// units; never the value.
+	ValueLength int
+}
+
+// CheckAfter reads, once a fill has typed into page targetID, the
+// document's origin and the length of its focused element's value: the
+// field took the whole value only if that length is the value's, and
+// the page stayed where it was only if the origin is the one checked
+// before. It reads nothing else, and never the value itself.
+func CheckAfter(ctx context.Context, sock, targetID string) (After, error) {
+	c, err := cdp.Dial(ctx, sock, readList, cdp.Options{})
+	if err != nil {
+		return After{}, err
+	}
+	defer func() { _ = c.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, pageTimeout)
+	defer cancel()
+	t, world, err := attachWorld(ctx, c, targetID)
+	if err != nil {
+		return After{}, err
+	}
+	defer t.Detach()
+	var s struct {
+		Origin string `json:"origin"`
+		Active struct {
+			ValueLength int `json:"value_length"`
+		} `json:"active"`
+	}
+	if err := t.Eval(ctx, world, `({origin: self.origin, active: `+activeElement+`})`, &s); err != nil {
+		return After{}, err
+	}
+	return After{Origin: s.Origin, ValueLength: s.Active.ValueLength}, nil
 }
 
 // attachWorld attaches to a target and makes an isolated world in its
@@ -208,6 +315,33 @@ func Keyboard(pages []Page) (Page, error) {
 		return found[0], nil
 	}
 	return Page{}, fmt.Errorf("%d pages say they have the keyboard", len(found))
+}
+
+// ErrNoTab: in API mode, no single tab is the visible one, so which one
+// a fill would type into is unknown.
+var ErrNoTab = errors.New("no single tab is in front")
+
+// Pick picks the page a fill types into from what Read saw: in Visual
+// mode the one that has the keyboard (Keyboard), in API mode the one
+// visible tab, where Insert types whatever has the browser's keyboard.
+// Unless every page was read, it refuses, as Keyboard does.
+func Pick(pages []Page, visual bool) (Page, error) {
+	if visual {
+		return Keyboard(pages)
+	}
+	var found []Page
+	for _, p := range pages {
+		if p.Err != "" {
+			return Page{}, fmt.Errorf("%w: target %s: %s", ErrUnread, p.TargetID, p.Err)
+		}
+		if p.Visible {
+			found = append(found, p)
+		}
+	}
+	if len(found) != 1 {
+		return Page{}, ErrNoTab
+	}
+	return found[0], nil
 }
 
 var (

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
 	"github.com/Oni-giri/browser-pier/internal/cdp"
@@ -327,7 +328,14 @@ func xdotoolFromStdin(t *testing.T, b *browser, det *browsertest.Detector) {
 		for _, e := range env {
 			args = append(args, "-e", e)
 		}
-		args = append(args, b.name, "xdotool", "type", "--clearmodifiers", "--delay", "12", "--file", "-")
+		// The delay /input/secret uses: 12 ms for ASCII; 50 ms with
+		// non-ASCII, which xdotool binds to a spare key for each
+		// character, and slow runners dropped some at 12 ms.
+		delay := "12"
+		if strings.IndexFunc(text, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+			delay = "50"
+		}
+		args = append(args, b.name, "xdotool", "type", "--clearmodifiers", "--delay", delay, "--file", "-")
 		cmd := exec.Command("docker", args...) //nolint:gosec // the test's own container
 		cmd.Stdin = strings.NewReader(text)
 		out, err := cmd.CombinedOutput()
