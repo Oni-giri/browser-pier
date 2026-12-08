@@ -69,6 +69,23 @@ func TestURIMatching(t *testing.T) {
 		{"androidapp://com.example.app", def, "https://example.com/", false},
 		{"iosapp://com.example.app", def, "https://example.com/", false},
 		{"ftp://example.com", def, "ftp://example.com/", false},
+		// Other schemes without "//" aren't a host and a port, and a user
+		// name in a URI or a page refuses it.
+		{"mailto:user@example.com", def, "https://example.com/", false},
+		{"tel:123@example.com", def, "https://example.com/", false},
+		{"sip:alice@example.com", def, "https://example.com/", false},
+		{"androidapp:foo@example.com", def, "https://example.com/", false},
+		{"https://evil.com@example.com", def, "https://example.com/", false},
+		{"https://example.com", def, "https://evil.com@example.com/", false},
+		{"javascript:1234", def, "https://javascript:1234/", false},
+		{"JavaScript:1234", def, "https://javascript:1234/", false},
+		{"data:80/foo", def, "https://data/foo", false},
+		{"data:80/foo", def, "https://data:80/foo", false},
+		// A host and a port without a scheme still are.
+		{"example.com:8443/login", def, "https://example.com:8443/", true},
+		{"example.com:8443/login", def, "https://example.com/", false},
+		{"[::1]:8443", def, "https://[::1]:8443/", true},
+		{"localhost:3000", def, "https://localhost:3000/", true},
 		// A page that isn't an http(s) address matches nothing.
 		{"https://example.com", def, "chrome://settings", false},
 		{"https://example.com", def, "", false},
@@ -95,6 +112,9 @@ func TestUnmatchableURIsAreFlagged(t *testing.T) {
 		{Value: ".*", Match: matchOf(MatchRegex)},
 		{Value: "https://example.com", Match: matchOf(MatchNever)},
 		{Value: "androidapp://com.example"},
+		{Value: "mailto:user@example.com"},
+		{Value: "javascript:1234"},
+		{Value: "https://evil.com@example.com"},
 		{Value: "https://example.com", Match: matchOf(Match(9))},
 	} {
 		s := ItemSummary{URIs: []URI{{Value: "https://example.com"}, u}}

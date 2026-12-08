@@ -112,6 +112,18 @@ type address struct {
 	scheme, host, port, path, query string
 }
 
+// otherSchemes are schemes an item's URI may name without "//"
+// ("mailto:", "javascript:"), lower-case. Before "https://" is put in
+// front of a URI with no "://", its text up to the first ":" is checked
+// against them, so that "javascript:1234" or "data:80/foo" isn't read as
+// a host and a port. (One with "@" in it, such as "mailto:a@example.com",
+// is refused as a URL with a user name anyway.)
+var otherSchemes = map[string]bool{
+	"about": true, "androidapp": true, "blob": true, "chrome": true, "data": true, "file": true, "ftp": true,
+	"http": true, "https": true, "intent": true, "iosapp": true, "javascript": true, "mailto": true,
+	"sip": true, "sips": true, "sms": true, "tel": true, "vbscript": true, "ws": true, "wss": true,
+}
+
 // parseItemURI reads an item's URI. One without a scheme is https://.
 func parseItemURI(raw string) (address, bool) {
 	raw = strings.TrimSpace(raw)
@@ -119,16 +131,19 @@ func parseItemURI(raw string) (address, bool) {
 		return address{}, false
 	}
 	if !strings.Contains(raw, "://") {
+		if head, _, ok := strings.Cut(raw, ":"); ok && otherSchemes[strings.ToLower(head)] {
+			return address{}, false
+		}
 		raw = "https://" + raw
 	}
 	return parseAddress(raw)
 }
 
-// parseAddress reads an http(s) URL with a host; nothing else is an
-// address a login can go to.
+// parseAddress reads an http(s) URL with a host and no user name or
+// password; nothing else is an address a login can go to.
 func parseAddress(raw string) (address, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Opaque != "" {
+	if err != nil || u.Opaque != "" || u.User != nil {
 		return address{}, false
 	}
 	a := address{scheme: strings.ToLower(u.Scheme)}
