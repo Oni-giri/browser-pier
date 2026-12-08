@@ -6,9 +6,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -118,7 +122,7 @@ func TestLevelerHeardNothingIsSilent(t *testing.T) {
 
 func TestLevelerRefusesBadWindowsAndASecondReader(t *testing.T) {
 	l := &leveler{command: fakeLevels("-30")}
-	for _, q := range []string{"ms=10", "ms=20000", "ms=x"} {
+	for _, q := range []string{"ms=10", "ms=5001", "ms=x"} {
 		rec := httptest.NewRecorder()
 		l.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/audio/level?"+q, nil))
 		if rec.Code != http.StatusBadRequest {
@@ -157,5 +161,69 @@ func TestControlHandlerServesAudioLevel(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /audio/level: status %d", resp.StatusCode)
+	}
+}
+
+// A pipeline whose leader exits while a child that ignores SIGTERM holds
+// stdout open is ended whole, within levelKill, not as the window ends:
+// the child is killed with its group, and the leveler is free again.
+func TestLevelerKillsProcessGroupWhenItsLeaderExits(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	l := &leveler{command: func() *exec.Cmd {
+		return exec.Command("sh", "-c",
+			`echo 'New clock: GstPulseSrcClock'; sh -c 'trap "" TERM; echo $$ > "$1"; exec sleep 30' _ "$1" & while [ ! -s "$1" ]; do sleep 0.01; done; exit 0`,
+			"_", pidFile)
+	}}
+	srv := httptest.NewServer(l)
+	defer srv.Close()
+	began := time.Now()
+	resp, err := http.Get(srv.URL + "/audio/level?ms=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if took := time.Since(began); took >= levelMax {
+		t.Fatalf("took %v: the group wasn't ended as its leader exited", took)
+	}
+	if l.busy.Load() {
+		t.Fatal("the leveler is still busy")
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); err == nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("the child %d outlived its pipeline", pid)
+	}
+}
+
+// A request cancelled ends a leader that ignores SIGTERM and its child
+// holding stdout, both, within levelKill.
+func TestLevelerKillsProcessGroupOnDisconnect(t *testing.T) {
+	l := &leveler{command: func() *exec.Cmd {
+		return exec.Command("sh", "-c", `trap '' TERM; echo 'New clock: GstPulseSrcClock'; sleep 30 & while :; do sleep 1; done`)
+	}}
+	srv := httptest.NewServer(l)
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/audio/level?ms=5000", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+	deadline := time.Now().Add(levelKill + 2*time.Second)
+	for l.busy.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the leveler is still busy: its pipeline wasn't ended")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

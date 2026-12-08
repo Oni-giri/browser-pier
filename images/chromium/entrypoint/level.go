@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,8 +30,9 @@ const (
 	// levelDefault, levelMin and levelMax bound the listening window.
 	levelDefault = time.Second
 	levelMin     = 200 * time.Millisecond
-	levelMax     = 10 * time.Second
-	// levelKill is how long the pipeline gets to end after SIGTERM.
+	levelMax     = 5 * time.Second
+	// levelKill is how long the pipeline's processes get to end after
+	// SIGTERM.
 	levelKill = 2 * time.Second
 	// silentDB is what a window without one level message reads as.
 	silentDB = -200.0
@@ -97,7 +100,7 @@ func (l *leveler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("ms"); v != "" {
 		ms, err := strconv.Atoi(v)
 		if err != nil || time.Duration(ms)*time.Millisecond < levelMin || time.Duration(ms)*time.Millisecond > levelMax {
-			http.Error(w, "ms: want 200 to 10000", http.StatusBadRequest)
+			http.Error(w, "ms: want 200 to 5000", http.StatusBadRequest)
 			return
 		}
 		window = time.Duration(ms) * time.Millisecond
@@ -120,18 +123,25 @@ func (l *leveler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // listen runs the pipeline for window, or until ctx ends, and reads the
-// peaks it prints. The pipeline is always ended and reaped before it
-// returns.
+// peaks it prints. The pipeline runs in a process group of its own, as
+// the video stream's does, and the whole group is ended and its leader
+// reaped before it returns: a child left holding stdout can't keep it
+// waiting.
 func (l *leveler) listen(ctx context.Context, window time.Duration) (levelAnswer, error) {
 	ans := levelAnswer{PeakDB: silentDB}
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return ans, err
 	}
-	defer func() { _ = pr.Close() }()
+	closePR := sync.OnceFunc(func() { _ = pr.Close() })
+	defer closePR()
 	cmd := l.command()
 	cmd.Stdout = pw
-	exited, err := procs.start(cmd)
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+	exited, pid, err := procs.startPid(cmd)
 	_ = pw.Close()
 	if err != nil {
 		return ans, err
@@ -143,16 +153,10 @@ func (l *leveler) listen(ctx context.Context, window time.Duration) (levelAnswer
 		defer close(stopped)
 		select {
 		case <-exited:
-			return
+			exited = nil // the leader is reaped
 		case <-ctx.Done():
 		}
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-exited:
-		case <-time.After(levelKill):
-			_ = cmd.Process.Kill()
-			<-exited
-		}
+		endGroup(pid, exited)
 	}()
 	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 4096), 64<<10)
@@ -164,6 +168,38 @@ func (l *leveler) listen(ctx context.Context, window time.Duration) (levelAnswer
 			ans.Playing = true
 		}
 	}
-	<-stopped // the pipe closes as the pipeline exits
+	// The pipe ended, or a line was too long: the group is ended now, and
+	// the pipe closed, so nothing left in it blocks on a write.
+	cancel()
+	closePR()
+	<-stopped
 	return ans, nil
+}
+
+// endGroup ends process group pid, whose leader's exit exited reports
+// (nil once it has): SIGTERM, then SIGKILL to whatever is left after
+// levelKill. It returns once the leader has exited and the group is
+// empty.
+func endGroup(pid int, exited <-chan syscall.WaitStatus) {
+	groupAlive := func() bool {
+		err := syscall.Kill(-pid, 0)
+		return err == nil || errors.Is(err, syscall.EPERM)
+	}
+	if exited == nil && !groupAlive() {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	kill := time.NewTimer(levelKill)
+	defer kill.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for exited != nil || groupAlive() {
+		select {
+		case <-exited:
+			exited = nil
+		case <-tick.C:
+		case <-kill.C:
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
 }
