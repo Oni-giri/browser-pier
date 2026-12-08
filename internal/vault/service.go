@@ -104,18 +104,16 @@ func (s *Service) current(ctx context.Context) (Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !cfg.Complete() {
-		return nil, ErrNotConfigured
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !cfg.Complete() {
+		s.drop()
+		return nil, ErrNotConfigured
+	}
 	if s.backend != nil && s.cfg == cfg {
 		return s.backend, nil
 	}
-	if c, ok := s.backend.(interface{ Close() }); ok {
-		c.Close()
-	}
-	s.backend, s.cfg = nil, Config{}
+	s.drop()
 	id, err := s.store.VaultDeviceID(ctx)
 	if err != nil {
 		return nil, err
@@ -126,6 +124,23 @@ func (s *Service) current(ctx context.Context) (Backend, error) {
 	}
 	s.backend, s.cfg = b, cfg
 	return b, nil
+}
+
+// Reset closes the backend, so its token and unlocked keys are forgotten
+// now rather than when the settings are next read: on saving or removing
+// the settings.
+func (s *Service) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drop()
+}
+
+// drop closes and forgets the backend. s.mu must be held.
+func (s *Service) drop() {
+	if c, ok := s.backend.(interface{ Close() }); ok {
+		c.Close()
+	}
+	s.backend, s.cfg = nil, Config{}
 }
 
 // record keeps err as the last error, or clears the last error after a

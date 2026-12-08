@@ -32,6 +32,7 @@ type vaultView struct {
 	SecretSet, PasswordSet bool
 	Locked                 vault.Locked
 	Complete               bool
+	Saved                  bool // some setting is saved here, for Remove to forget
 	LastError              vault.LastError
 	Test                   *vault.TestResult // a test just run
 	TestErr                string
@@ -45,8 +46,12 @@ func (u *UI) vaultView(ctx context.Context) (*vaultView, error) {
 	if err != nil {
 		return nil, err
 	}
+	saved, err := u.settings.VaultConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
 	v := &vaultView{URL: cfg.URL, Email: cfg.Email, ClientID: cfg.ClientID, SecretSet: cfg.ClientSecret != "", PasswordSet: cfg.MasterPassword != "",
-		Locked: locked, Complete: cfg.Complete()}
+		Locked: locked, Complete: cfg.Complete(), Saved: saved != (vault.Config{})}
 	if v.LastError, err = u.o.Vault.LastError(ctx); err != nil {
 		u.log.Warn("reading the last vault error", "err", err)
 	}
@@ -97,6 +102,7 @@ func (u *UI) saveVault(w http.ResponseWriter, r *http.Request) {
 		u.settingsError(w, r, "vault", sentence(err.Error()))
 		return
 	}
+	u.o.Vault.Reset() // the old settings' token and keys go now
 	u.log.Info("vault settings saved from the UI", "complete", u.o.Vault.Configured(r.Context()))
 	done(w, r, "/settings#vault", "Vault settings saved", false)
 }
@@ -114,6 +120,7 @@ func (u *UI) removeVault(w http.ResponseWriter, r *http.Request) {
 		done(w, r, "/settings#vault", "Couldn't remove the vault settings", true)
 		return
 	}
+	u.o.Vault.Reset() // the token and unlocked keys go with them
 	u.log.Info("vault settings removed from the UI")
 	done(w, r, "/settings#vault", "Vault settings removed", false)
 }
@@ -203,6 +210,7 @@ func (u *UI) loginStatus(ctx context.Context, name string, check bool) *loginSta
 		st.LastError = vault.LastError{} // the same error, shown once
 	default:
 		st.Item = &item
+		st.LastError = vault.LastError{} // read before the check, which cleared it
 	}
 	return st
 }

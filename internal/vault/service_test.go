@@ -117,6 +117,72 @@ func TestServiceReusesTheBackendAndKeepsOneDevice(t *testing.T) {
 	}
 }
 
+// closingBackend is a Backend that counts its Close calls.
+type closingBackend struct {
+	Backend
+	closed *int
+}
+
+func (b closingBackend) ListItems(context.Context) ([]ItemSummary, error) { return nil, nil }
+func (b closingBackend) Close()                                           { *b.closed++ }
+
+func TestServiceDropsTheBackendOnResetAndRemoval(t *testing.T) {
+	st := &memStore{cfg: Config{URL: "https://vault.example", Email: "a@example.com", ClientID: "user.x", ClientSecret: "s", MasterPassword: "pw"}}
+	made, closed := 0, 0
+	s := NewService(st, Config{}, func(Config, string) (Backend, error) {
+		made++
+		return closingBackend{closed: &closed}, nil
+	}, Options{})
+	ctx := context.Background()
+	list := func() error { _, err := s.ListItems(ctx); return err }
+	if err := list(); err != nil {
+		t.Fatal(err)
+	}
+	// Reset closes the backend at once; the next call makes another.
+	s.Reset()
+	if closed != 1 || s.backend != nil {
+		t.Fatalf("after Reset: %d closed, backend %v", closed, s.backend)
+	}
+	if err := list(); err != nil || made != 2 {
+		t.Fatalf("after Reset: %v, %d made", err, made)
+	}
+	// Settings no longer complete (removed): the backend is closed on the
+	// next call, not kept for when they come back.
+	st.mu.Lock()
+	st.cfg = Config{}
+	st.mu.Unlock()
+	if err := list(); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("removed: %v", err)
+	}
+	if closed != 2 || s.backend != nil || s.cfg != (Config{}) {
+		t.Fatalf("removed: %d closed, backend %v, settings kept %v", closed, s.backend, s.cfg != (Config{}))
+	}
+	s.Reset() // nothing to close
+	if closed != 2 {
+		t.Fatalf("Reset with no backend closed %d", closed)
+	}
+}
+
+func TestVaultwardenCloseForgetsTheKeys(t *testing.T) {
+	f := newStandardVault(t, fastArgon, false)
+	v := f.client(t)
+	ctx := context.Background()
+	if _, err := v.ListItems(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v.keys == nil || v.token == "" || len(v.orgs) == 0 {
+		t.Fatal("not unlocked")
+	}
+	v.Close()
+	if v.keys != nil || v.token != "" || v.orgs != nil {
+		t.Fatal("Close kept the token or keys")
+	}
+	// Used again, it signs in and unlocks afresh.
+	if _, err := v.ListItems(ctx); err != nil || f.signInCount() != 2 {
+		t.Fatalf("after Close: %v, %d sign-ins", err, f.signInCount())
+	}
+}
+
 func TestServiceRecordsAndClearsTheLastError(t *testing.T) {
 	f := newStandardVault(t, fastArgon, false)
 	st := &memStore{cfg: f.config()}

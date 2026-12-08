@@ -169,7 +169,7 @@
         <div class="actions" style="margin-top:16px">
           <button class="btn primary" type="submit">Save</button>
           <button class="btn" type="submit" form="vault-test"{{if not .Complete}} disabled{{end}}>Test connection</button>
-          {{if or .URL .Email .ClientID .SecretSet .PasswordSet}}<button class="btn danger-text" type="submit" form="vault-remove">Remove</button>{{end}}
+          {{if .Saved}}<button class="btn danger-text" type="submit" form="vault-remove">Remove</button>{{end}}
         </div>
       </form>
       <form id="vault-test" method="post" action="/settings/vault/test" data-busy="Testing…"></form>

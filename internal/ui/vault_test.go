@@ -45,10 +45,23 @@ func (b *lockedBuffer) String() string {
 
 // fakeBackend is a vault the tests control.
 type fakeBackend struct {
-	mu    sync.Mutex
-	items []vault.ItemSummary
-	test  vault.TestResult
-	err   error // every call fails with it
+	mu     sync.Mutex
+	items  []vault.ItemSummary
+	test   vault.TestResult
+	err    error // every call fails with it
+	closed int   // how many times the service closed it
+}
+
+func (b *fakeBackend) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed++
+}
+
+func (b *fakeBackend) closes() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
 }
 
 func (b *fakeBackend) set(f func(b *fakeBackend)) {
@@ -163,12 +176,37 @@ func TestVaultSettingsKeepSecretsWriteOnly(t *testing.T) {
 	want(t, r, http.StatusUnprocessableEntity, "personal API key")
 	f.noCanaries("a refused client ID", r.body)
 
-	// Remove forgets them all.
+	// Remove forgets them all, and the unlocked vault with them: the
+	// backend is closed at once, not on the next call.
+	want(t, f.get("/settings"), http.StatusOK, `form="vault-remove">Remove</button>`)
+	if _, err := f.vault.ListItems(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closed := f.vaultBackend.closes()
 	if r := f.post("/settings/vault/remove", url.Values{}); r.code != http.StatusSeeOther {
 		t.Fatalf("remove: %d", r.code)
 	}
 	if cfg, _ := f.settings.VaultConfig(ctx); cfg != (vault.Config{}) {
 		t.Fatalf("after remove: %+v", cfg.URL)
+	}
+	if n := f.vaultBackend.closes(); n != closed+1 {
+		t.Fatalf("remove closed the backend %d times, want once", n-closed)
+	}
+	if r := f.get("/settings"); strings.Contains(r.body, `form="vault-remove">Remove</button>`) {
+		t.Fatal("Remove offered with nothing saved")
+	}
+}
+
+func TestSavingVaultSettingsDropsTheUnlockedVault(t *testing.T) {
+	f := newFixture(t)
+	f.setUpVault()
+	if _, err := f.vault.ListItems(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	closed := f.vaultBackend.closes()
+	f.post("/settings/vault", url.Values{"email": {"other@example.com"}})
+	if n := f.vaultBackend.closes(); n != closed+1 {
+		t.Fatalf("saving closed the backend %d times, want once", n-closed)
 	}
 }
 
@@ -190,6 +228,17 @@ func TestVaultSettingsFromTheEnvironmentAreLocked(t *testing.T) {
 		t.Fatal("the environment's secret is shown")
 	}
 	f.noCanaries("Settings", r.body)
+	// Remove is offered for what is saved here, never for the
+	// environment's settings alone.
+	if !strings.Contains(cell, `form="vault-remove">Remove</button>`) {
+		t.Fatal("no Remove with settings saved")
+	}
+	envOnly := newFixture(t)
+	envOnly.app.o.Vault = vault.NewService(envOnly.settings, vault.Config{URL: "https://env-vault.example.com", Email: "env@example.com"},
+		func(vault.Config, string) (vault.Backend, error) { return envOnly.vaultBackend, nil }, vault.Options{})
+	if r := envOnly.get("/settings"); r.code != http.StatusOK || strings.Contains(r.body, `form="vault-remove">Remove</button>`) {
+		t.Fatalf("Remove offered for the environment's settings alone: %d", r.code)
+	}
 	// A form trying to change them anyway leaves the saved ones alone.
 	f.post("/settings/vault", url.Values{"url": {"https://evil.example.com"}, "client_secret": {"x"}, "email": {"new@example.com"}})
 	cfg, _ := f.settings.VaultConfig(ctx)
@@ -223,6 +272,23 @@ func TestVaultTestConnection(t *testing.T) {
 	want(t, f.get("/settings"), http.StatusOK, "Last vault error", "refused the sign-in")
 	want(t, f.get("/profiles/mail"), http.StatusOK, "Last vault error", "refused the sign-in")
 	want(t, f.get("/profiles/mail/side"), http.StatusOK, "Last vault error")
+	// The edit page's check fails the same way, shown once; when the
+	// vault answers again, the old error goes with the next check.
+	r = f.get("/profiles/mail/edit")
+	want(t, r, http.StatusOK, "refused the sign-in")
+	if strings.Contains(r.body, "Last vault error") {
+		t.Fatal("the check's error shown twice")
+	}
+	f.vaultBackend.set(func(b *fakeBackend) { b.err = nil })
+	r = f.get("/profiles/mail/edit")
+	want(t, r, http.StatusOK, "Work mail")
+	if strings.Contains(r.body, "Last vault error") || strings.Contains(r.body, "refused the sign-in") {
+		t.Fatal("the edit page showed a vault error its own check had just cleared")
+	}
+	f.vaultBackend.set(func(b *fakeBackend) {
+		b.err = fmt.Errorf("the vault refused the sign-in (400): check the client ID and client secret")
+	})
+	f.post("/settings/vault/test", url.Values{})
 	// A test that works clears it.
 	f.vaultBackend.set(func(b *fakeBackend) { b.err = nil })
 	f.post("/settings/vault/test", url.Values{})
