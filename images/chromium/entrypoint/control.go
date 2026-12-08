@@ -34,6 +34,7 @@ import (
 //	GET /geo           the location the browser runs with
 //	GET /network       whether Chromium has its own network namespace, and if not why
 //	GET /proxy/stats   bytes through the upstream proxy, connections refused, and blocked for the ad list
+//	GET /proxy/refusals   this session's refusals by the egress ranges, for the admin (proxy.go)
 //	POST /proxy/blocking/off, POST /proxy/exempt   the ad list's controls (block.go)
 //	GET /chooser, POST /chooser/{id}   the page's file choosers (portal.go)
 func newControlHandler(cdp string, cdpClient *http.Client, stream, record, audio, video, level http.Handler, vis *visual, fwd *forwarder, where geo, network netnsStatus, portal *portal, portalOff string) http.Handler {
@@ -80,6 +81,7 @@ func newControlHandler(cdp string, cdpClient *http.Client, stream, record, audio
 	registerChooser(mux, portal, portalOff, fence)
 	if fwd != nil {
 		mux.HandleFunc("GET /proxy/stats", fwd.stats)
+		mux.HandleFunc("GET /proxy/refusals", fwd.refusalsHandler)
 		if fwd.block != nil {
 			fwd.block.register(mux)
 		}

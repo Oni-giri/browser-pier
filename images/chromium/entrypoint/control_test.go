@@ -3,9 +3,12 @@ package main
 import (
 	"bufio"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -263,5 +266,49 @@ func TestCDPClientKeepsNoConnection(t *testing.T) {
 	tr, ok := newCDPClient(nil).Transport.(*http.Transport)
 	if !ok || !tr.DisableKeepAlives {
 		t.Fatalf("transport = %#v, want keep-alives off", newCDPClient(nil).Transport)
+	}
+}
+
+// TestControlServesRefusals: GET /proxy/refusals answers the session's
+// refusals and settings, and /proxy/stats stays as it was.
+func TestControlServesRefusals(t *testing.T) {
+	u, _ := url.Parse("socks5://proxy.test:1080")
+	fwd, err := newForwarder(u, egressPolicy{localNetwork: true}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fwd.refusals.now = func() time.Time { return at }
+	fwd.refusals.add(&egressRefusal{class: classLocal, ip: netip.MustParseAddr("192.168.1.20"), name: "printer.lan", port: 443})
+	fwd.refusals.add(&egressRefusal{class: classAlways, ip: netip.MustParseAddr("127.0.0.1"), port: 9222})
+	ctl := httptest.NewServer(newControlHandler("127.0.0.1:1", http.DefaultClient, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, fwd, geo{}, netnsStatus{}, nil, "off"))
+	defer ctl.Close()
+
+	get := func(path string) string {
+		resp, err := http.Get(ctl.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("%s: %d %s", path, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+		return strings.TrimSpace(string(b))
+	}
+	want := `{"local_network":true,"upstream":true,"entries":[{"first_seen":"2026-12-01T10:00:00Z","last_seen":"2026-12-01T10:00:00Z","count":1,"ip":"192.168.1.20","name":"printer.lan","ports":[443]}],"local_evicted":0,"always":{"count":1,"last":"127.0.0.1"}}`
+	if got := get("/proxy/refusals"); got != want {
+		t.Errorf("refusals\n%s\nwant\n%s", got, want)
+	}
+	if got := get("/proxy/stats"); got != `{"block_list":0,"blocked":0,"bytes_received":0,"bytes_sent":0,"refused":0}` {
+		t.Errorf("stats changed: %s", got)
+	}
+
+	// Nothing refused: an empty list, not null.
+	empty, _ := newForwarder(nil, egressPolicy{}, slog.New(slog.DiscardHandler))
+	rec := httptest.NewRecorder()
+	empty.refusalsHandler(rec, httptest.NewRequest(http.MethodGet, "/proxy/refusals", nil))
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"local_network":false,"upstream":false,"entries":[],"local_evicted":0,"always":{"count":0,"last":""}}` {
+		t.Errorf("empty: %s", got)
 	}
 }

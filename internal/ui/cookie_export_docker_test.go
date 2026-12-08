@@ -30,6 +30,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/db"
 	"github.com/Oni-giri/browser-pier/internal/docker"
 	"github.com/Oni-giri/browser-pier/internal/files"
+	"github.com/Oni-giri/browser-pier/internal/handoff"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/seedimport"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
@@ -91,7 +92,10 @@ func newExportRig(t *testing.T) *exportRig {
 		t.Fatal(err)
 	}
 	web := auth.NewWeb(r.admin, tokens, log, auth.WebOptions{CookieSecure: "auto"})
-	r.app = New(r.m, web, nil, nil, log, Options{HostMemory: 16 << 30})
+	// The profile page reads open handoffs (TestActivityPanelRefusalsInABrowser).
+	ho := handoff.New(d, r.m, log)
+	t.Cleanup(ho.Close)
+	r.app = New(r.m, web, ho, nil, log, Options{HostMemory: 16 << 30})
 	mux := http.NewServeMux()
 	web.Register(mux)
 	api.New(r.m, web, files.New(r.m.Layout().FilesDir, 1<<20, os.Getuid(), os.Getgid()), log, "").Register(mux)
