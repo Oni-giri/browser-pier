@@ -22,7 +22,7 @@ const (
 const (
 	refusalViaProxy = "This profile uses a proxy: local addresses would be reached from the proxy's network, not yours."
 	refusalRestart  = "Local network access is on for this profile; restart the browser to apply it."
-	refusalSetting  = "This profile doesn't allow the local network (Edit → Local network access; applies at the next start)."
+	refusalSetting  = "This profile doesn't allow the local network (Edit settings → Let pages reach the local network; applies at the next start)."
 )
 
 // refusalRow is a local-network address the browser was refused, as the

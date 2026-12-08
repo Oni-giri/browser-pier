@@ -109,12 +109,12 @@ func TestActivityPanelRefusalsInABrowser(t *testing.T) {
 		row = `<span class="refusal-name mono">` + host + `</span>`
 	}
 	got := waitSide("lan", "refused without the local network", row, `(local network), port `+port,
-		"(Edit → Local network access; applies at the next start)",
+		"(Edit settings → Let pages reach the local network; applies at the next start)",
 		`addresses that are always blocked (such as <span class="mono">127.0.0.1</span>)`)
 	if served.Load() != 0 {
 		t.Fatal("the LAN page was served without the local network")
 	}
-	if strings.Contains(between(got, `class="refusal-sum"`, `</div>`), "Local network access") {
+	if sum := between(got, `class="refusal-sum"`, `</div>`); strings.Contains(sum, "Local network access") || strings.Contains(sum, "Let pages reach") {
 		t.Error("the always-blocked summary names the setting")
 	}
 
@@ -166,7 +166,7 @@ func TestActivityPanelRefusalsInABrowser(t *testing.T) {
 	s, page = start("lan")
 	open(page, "http://192.168.255.254:8080/")
 	got = waitSide("lan", "behind a proxy", `<span class="mono">192.168.255.254</span> (local network), port 8080`, "This profile uses a proxy")
-	if strings.Contains(got, "Local network access") {
+	if strings.Contains(got, "Local network access") || strings.Contains(got, "Let pages reach") {
 		t.Error("the proxy's refusal names the setting")
 	}
 	stop(s, page)

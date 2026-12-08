@@ -28,7 +28,7 @@ func TestToolsGiveNoRefusals(t *testing.T) {
 		next.ServeHTTP(w, r)
 	})
 	f.rt.LastLog = `{"level":"INFO","msg":"refused a connection","class":"local","to":"10.1.2.3","name":"printer.lan"}`
-	hints := []string{"Local network access", "local network access", "Edit →", "restart the browser to apply", "proxy's network", "always blocked", "applies at the next start", "192.168.77.77"}
+	hints := []string{"Local network access", "local network access", "Let pages reach the local network", "Edit →", "Edit settings →", "restart the browser to apply", "proxy's network", "always blocked", "applies at the next start", "192.168.77.77"}
 	clean := func(where, text string) {
 		t.Helper()
 		for _, h := range hints {

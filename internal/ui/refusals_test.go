@@ -54,7 +54,7 @@ func TestRefusalsFor(t *testing.T) {
 			t.Errorf("upstream %t, running %t, profile %t: %q", c.upstream, c.running, c.profile, got)
 		}
 	}
-	if strings.Contains(refusalViaProxy, "Local network access") || strings.Contains(refusalViaProxy, "Edit") {
+	if strings.Contains(refusalViaProxy, "Local network access") || strings.Contains(refusalViaProxy, "Let pages reach") || strings.Contains(refusalViaProxy, "Edit") {
 		t.Error("the proxy's line points to the setting")
 	}
 	if (refusalsFor(sessions.Refusals{}, false)).Any() {
@@ -127,7 +127,7 @@ func TestActivityPanelRefusals(t *testing.T) {
 	side := f.get("/profiles/google/side").body
 	want(t, reply{code: 200, body: side}, 200,
 		`id="log-title">Activity</h2>`,
-		`<li class="refusal">The browser was refused <span class="mono">192.168.1.20</span> (local network), ports 80, 443 <span class="num">(×12)</span><span class="refusal-name mono">&lt;script&gt;alert(1)&lt;/script&gt;?printer.lan</span><span class="refusal-note">This profile doesn&#39;t allow the local network (Edit → Local network access; applies at the next start).</span>`,
+		`<li class="refusal">The browser was refused <span class="mono">192.168.1.20</span> (local network), ports 80, 443 <span class="num">(×12)</span><span class="refusal-name mono">&lt;script&gt;alert(1)&lt;/script&gt;?printer.lan</span><span class="refusal-note">This profile doesn&#39;t allow the local network (Edit settings → Let pages reach the local network; applies at the next start).</span>`,
 		`The browser was refused <span class="mono">10.0.0.7</span> (local network), port 8080<span class="refusal-note">`,
 		`The browser was refused 3 connections to addresses that are always blocked (such as <span class="mono">169.254.169.254</span>).`,
 		"Refused connections show only while the browser runs, and clear when it stops.",
@@ -144,7 +144,7 @@ func TestActivityPanelRefusals(t *testing.T) {
 		t.Error("a refusal links somewhere")
 	}
 	sum := between(side, `class="refusal-sum"`, `</div>`)
-	if strings.Contains(sum, "Local network access") || strings.Contains(sum, "Edit") || strings.Contains(sum, "proxy") {
+	if strings.Contains(sum, "Local network access") || strings.Contains(sum, "Let pages reach") || strings.Contains(sum, "Edit") || strings.Contains(sum, "proxy") {
 		t.Errorf("the always-blocked summary hints at a setting: %s", sum)
 	}
 	// The full page renders the panel too.
@@ -176,7 +176,7 @@ func TestActivityPanelRefusals(t *testing.T) {
 	answer.Store(answerJSON(`{"local_network":false,"upstream":true,"entries":[{"first_seen":"` + stamp(0) + `","last_seen":"` + stamp(0) + `","count":1,"ip":"192.168.1.20"}],"local_evicted":0,"always":{"count":0,"last":""}}`))
 	side = f.get("/profiles/google/side").body
 	want(t, reply{code: 200, body: side}, 200, "This profile uses a proxy: local addresses would be reached from the proxy&#39;s network, not yours.")
-	if strings.Contains(side, "Local network access") || strings.Contains(side, "always blocked") {
+	if strings.Contains(side, "Local network access") || strings.Contains(side, "Let pages reach") || strings.Contains(side, "always blocked") {
 		t.Error("the proxy's refusal names the setting, or an always-blocked summary with none")
 	}
 

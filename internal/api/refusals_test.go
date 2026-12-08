@@ -12,7 +12,7 @@ import (
 // refusalHints are the words the profile page uses for a browser's
 // refused connections, and an address only its refusals hold: none may
 // reach an agent.
-var refusalHints = []string{"Local network access", "local network access", "Edit →", "restart the browser to apply", "proxy's network", "always blocked", "applies at the next start", "192.168.77.77"}
+var refusalHints = []string{"Local network access", "local network access", "Let pages reach the local network", "Edit →", "Edit settings →", "restart the browser to apply", "proxy's network", "always blocked", "applies at the next start", "192.168.77.77"}
 
 // noRefusalHints fails if raw holds any of refusalHints, or a field about
 // the local network other than the profile's local_network.

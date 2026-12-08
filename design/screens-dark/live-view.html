@@ -246,7 +246,7 @@ class Component extends DCLogic {
     // Refusals (admin only): which context line the local rows carry.
     const refusals = this.props.refusals || 'local';
     const note = {
-      local: 'This profile doesn’t allow the local network (Edit → Local network access; applies at the next start).',
+      local: 'This profile doesn’t allow the local network (Edit settings → Let pages reach the local network; applies at the next start).',
       restart: 'Local network access is on for this profile; restart the browser to apply it.',
       proxy: 'This profile uses a proxy: local addresses would be reached from the proxy’s network, not yours.'
     }[refusals] || '';
