@@ -87,21 +87,25 @@ func eventually(t *testing.T, what string, ok func() bool) {
 
 func TestCheckUntilURL(t *testing.T) {
 	for in, want := range map[string]string{
-		"":                             "",
-		"   ":                          "",
-		"/account":                     "/account",
-		"  example.com/account ":       "example.com/account",
-		"/café":                        "/café",
-		"/acc":                         "/acc",
-		"x.io":                         "x.io",
-		"https://x.io":                 "https://x.io",
-		"httpbin.org":                  "httpbin.org",
-		"app.example.com":              "app.example.com",
-		"localhost:8080/admin":         "localhost:8080/admin",
-		"http://localhost":             "http://localhost",
-		"192.168.1.1/setup":            "192.168.1.1/setup",
-		"/" + strings.Repeat("a", 199): "/" + strings.Repeat("a", 199),
-		"/" + strings.Repeat("é", 199): "/" + strings.Repeat("é", 199), // characters, not bytes
+		"":                                 "",
+		"   ":                              "",
+		"/account":                         "/account",
+		"  example.com/account ":           "example.com/account",
+		"/café":                            "/café",
+		"/acc":                             "/acc",
+		"x.io":                             "x.io",
+		"https://x.io":                     "https://x.io",
+		"httpbin.org":                      "httpbin.org",
+		"app.example.com":                  "app.example.com",
+		"localhost:8080/admin":             "localhost:8080/admin",
+		"http://localhost":                 "http://localhost",
+		"192.168.1.1/setup":                "192.168.1.1/setup",
+		"/ok/":                             "/ok/",
+		"[::1]:8080/admin":                 "[::1]:8080/admin",
+		"http://[::1]/setup":               "http://[::1]/setup",
+		"http://[fd7a:115c:a1e0::1]/setup": "http://[fd7a:115c:a1e0::1]/setup",
+		"/" + strings.Repeat("a", 199):     "/" + strings.Repeat("a", 199),
+		"/" + strings.Repeat("é", 199):     "/" + strings.Repeat("é", 199), // characters, not bytes
 	} {
 		if got, err := CheckUntilURL(in); err != nil || got != want {
 			t.Errorf("CheckUntilURL(%q) = %q, %v; want %q", in, got, err, want)
@@ -116,9 +120,15 @@ func TestCheckUntilURL(t *testing.T) {
 		// Too general: they would match nearly any address.
 		"/", ".", "/a", "abc", "///", "/./", "....", ":/:/", "https://", "http://", "HTTPS://", "https", "http:",
 		"https:///", "  http://  ",
-		// No path of 2 characters or more, nor a whole host.
+		// No path with 2 characters besides / and ., nor a whole host.
 		".com", "www.", "https://www.", ".example.com", "example..com", "/a/", "account", "code=", "localhost.",
 		"https://.com/", "exa mple.com",
+		// Under 4 characters, or under 2 besides / and . in the path.
+		"/ok", "/a//", "/a/.",
+		// A scheme with no host.
+		"https:///account", "http:///ab",
+		// Not a bracketed IPv6 address, or garbage after it.
+		"[not-ip]/a", "[::1", "[::1]garbage/a", "[::1]:/a", "[::1]:99999/a",
 	} {
 		if got, err := CheckUntilURL(in); !errors.Is(err, ErrBadUntilURL) {
 			t.Errorf("CheckUntilURL(%q) = %q, %v; want ErrBadUntilURL", in, got, err)
@@ -138,6 +148,7 @@ func TestMatchesOriginAndPathOnly(t *testing.T) {
 		{"welcome", "https://x/account#welcome", false},  // only in the fragment
 		{"secret", "https://me:secret@x/account", false}, // only in the user info
 		{"x:8443/account", "https://x:8443/account/settings", true},
+		{"[::1]:8080/admin", "http://[::1]:8080/admin/users", true},
 		{"/café", "https://x/caf%C3%A9", true},
 		{"/caf%C3%A9", "https://x/caf%C3%A9", true},
 		{"/Account", "https://x/account", false}, // the path as it is

@@ -37,7 +37,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -84,29 +86,46 @@ func CheckUntilURL(raw string) (string, error) {
 		return "", nil
 	}
 	rest := strings.ToLower(p)
+	hasScheme := false
 	for _, scheme := range []string{"https://", "http://"} {
 		if r, ok := strings.CutPrefix(rest, scheme); ok {
-			rest = r
+			rest, hasScheme = r, true
 			break
 		}
 	}
-	if utf8.RuneCountInString(p) < minUntilURL || !namesAPage(rest) {
-		return "", fmt.Errorf("%w: too general, it would match nearly any address; give a path with at least 2 characters after its /, like /account, or a host, like example.com/home, app.example.com or localhost", ErrBadUntilURL)
+	if utf8.RuneCountInString(p) < minUntilURL || !namesAPage(rest, hasScheme) {
+		return "", fmt.Errorf("%w: too general, it would match nearly any address; give at least %d characters naming a page: a path with at least 2 characters besides / and . (/account, /ok/), or a host (example.com/home, app.example.com, localhost, [::1]:8080)", ErrBadUntilURL, minUntilURL)
 	}
 	return p, nil
 }
 
 // namesAPage reports whether a pattern, without its scheme, names a page:
-// a path with at least 2 characters after its "/" (/account), or a host
-// whose labels are all there (example.com, app.example.com, or localhost
-// alone), with or without a port and path after it. ".com" or "www."
-// would match nearly any site.
-func namesAPage(rest string) bool {
-	if path, ok := strings.CutPrefix(rest, "/"); ok {
+// a path with at least 2 characters besides "/" and "." (/account, /ok/),
+// unless a scheme came before it (https:///account has no host), or a
+// host whose labels are all there (example.com, app.example.com, or
+// localhost alone) or a bracketed IPv6 address ([::1]), with or without a
+// port and path after it. ".com" or "www." would match nearly any site.
+func namesAPage(rest string, hasScheme bool) bool {
+	if path, ok := strings.CutPrefix(rest, "/"); ok && !hasScheme {
 		return utf8.RuneCountInString(strings.Trim(path, "/.")) >= 2
 	}
-	host, _, _ := strings.Cut(rest, "/")
-	host, _, _ = strings.Cut(host, ":")
+	hostPort, _, _ := strings.Cut(rest, "/")
+	if lit, ok := strings.CutPrefix(hostPort, "["); ok {
+		ip, after, ok := strings.Cut(lit, "]")
+		if !ok {
+			return false
+		}
+		if _, err := netip.ParseAddr(ip); err != nil {
+			return false
+		}
+		if after == "" {
+			return true
+		}
+		port, ok := strings.CutPrefix(after, ":")
+		_, err := strconv.ParseUint(port, 10, 16)
+		return ok && err == nil
+	}
+	host, _, _ := strings.Cut(hostPort, ":")
 	labels := strings.Split(host, ".")
 	if len(labels) < 2 && host != "localhost" {
 		return false

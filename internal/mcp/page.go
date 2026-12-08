@@ -13,6 +13,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Oni-giri/browser-pier/internal/keyplan"
+	"github.com/Oni-giri/browser-pier/internal/pagetools"
 )
 
 // The API-mode page tools: each calls its REST endpoint in-process and
@@ -198,17 +199,20 @@ type actArgs struct {
 }
 
 func (s *Server) actOnPage(ctx context.Context, req *sdk.CallToolRequest, in actArgs) (*sdk.CallToolResult, any, error) {
-	human := 0
-	for _, st := range in.Steps {
-		if st.Action == "type" && st.Text != nil && humanPace(st.Pace) {
-			human += utf8.RuneCountInString(*st.Text)
+	// Too many steps: act's own 400 says so, before any time estimate.
+	if len(in.Steps) <= pagetools.MaxSteps {
+		human := 0
+		for _, st := range in.Steps {
+			if st.Action == "type" && st.Text != nil && humanPace(st.Pace) {
+				human += utf8.RuneCountInString(*st.Text)
+			}
 		}
-	}
-	if err := tooLongToType("type steps", human, true); err != nil {
-		return nil, nil, err
-	}
-	if d := actTime(in.Steps); d > maxTypeTime {
-		return nil, nil, toolError(fmt.Sprintf("steps: would take about %d s at human pace (a step without pace counts as human), past what ends before your client's timeout; split them across calls, or set pace instant on some", int(d.Seconds()+0.5)))
+		if err := tooLongToType("type steps", human, true); err != nil {
+			return nil, nil, err
+		}
+		if d := actTime(in.Steps); d > maxTypeTime {
+			return nil, nil, toolError(fmt.Sprintf("steps: would take about %d s at human pace (a step without pace counts as human), past what ends before your client's timeout; split them across calls, or set pace instant on some", int(d.Seconds()+0.5)))
+		}
 	}
 	return s.pageCallWithID(ctx, req, in.SessionID, "act", map[string]any{"steps": in.Steps, "snapshot": in.Snapshot, "changes": in.Changes, "download_wait_ms": in.DownloadWaitMS}, in.CallID)
 }
@@ -228,8 +232,11 @@ const (
 // would outlast an MCP client's timeout (after which it would be sent
 // again, and its steps run twice) is refused before any runs. A step
 // without a pace counts as human: MCP doesn't know the profile's default.
+// A call with no human-paced step is 0: it isn't held to the bound (a
+// pace act refuses counts as not human, so act's 400 names it).
 func actTime(steps []stepArgs) time.Duration {
 	var d time.Duration
+	human := false
 	for i, st := range steps {
 		if i > 0 {
 			d += actSettle
@@ -237,6 +244,7 @@ func actTime(steps []stepArgs) time.Duration {
 		if !humanPace(st.Pace) {
 			continue
 		}
+		human = true
 		switch st.Action {
 		case "click", "hover", "check", "uncheck":
 			d += humanPointerStep
@@ -247,6 +255,9 @@ func actTime(steps []stepArgs) time.Duration {
 		case "press":
 			d += time.Duration(len(strings.Fields(st.Keys))) * humanKeyPress
 		}
+	}
+	if !human {
+		return 0
 	}
 	return d
 }

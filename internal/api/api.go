@@ -843,7 +843,7 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 	if first != nil {
 		first(ctx)
 	}
-	body = a.withDefaultPace(r.Context(), s.Profile, body)
+	body = a.withDefaultPace(ctx, s.Profile, body)
 	resp, err := a.control(ctx, s.Profile, http.MethodPost, path, body)
 	if err != nil {
 		if ctx.Err() != nil && r.Context().Err() == nil {

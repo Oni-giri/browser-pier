@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"maps"
 	"net/http"
@@ -196,11 +197,13 @@ func TestALargeBodyHasAReadDeadline(t *testing.T) {
 		t.Fatal("the trickling body still holds its place after 5 s")
 	}
 	// Its places are free again.
-	select {
-	case g.all <- struct{}{}:
-		<-g.all
-	case <-time.After(time.Second):
-		t.Fatal("the place of all wasn't let go")
+	for name, sem := range map[string]chan struct{}{"all": g.all, "the token's": g.token("slow")} {
+		select {
+		case sem <- struct{}{}:
+			<-sem
+		case <-time.After(time.Second):
+			t.Fatalf("the place of %s wasn't let go", name)
+		}
 	}
 
 	// A body that arrived in time leaves its request be, however long
@@ -222,5 +225,43 @@ func TestALargeBodyHasAReadDeadline(t *testing.T) {
 	_ = resp.Body.Close()
 	if err := <-after; err != nil {
 		t.Fatalf("the request was cancelled after its body arrived: %v", err)
+	}
+}
+
+// TestACancelWhileWaitingLetsGoOfTheTokensPlace: a large request that
+// holds its token's place and waits for one of all, then is cancelled,
+// lets go of its token's place, so the token's next one isn't held up.
+func TestACancelWhileWaitingLetsGoOfTheTokensPlace(t *testing.T) {
+	g := newLargeGate(1, time.Minute)
+	g.all <- struct{}{} // all's only place, taken
+	served := make(chan struct{}, 1)
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served <- struct{}{} })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/", bytes.NewReader(bytes.Repeat([]byte("x"), smallBody+10)))
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		g.wrap("t", next).ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	tok := g.token("t")
+	for deadline := time.Now().Add(5 * time.Second); len(tok) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the request didn't take its token's place")
+		}
+	}
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled request is still waiting")
+	}
+	if len(tok) != 0 {
+		t.Fatal("the cancelled request kept its token's place")
+	}
+	select {
+	case <-served:
+		t.Fatal("the cancelled request was served")
+	default:
 	}
 }
