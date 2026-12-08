@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -157,8 +159,15 @@ func TestAdBlocking(t *testing.T) {
 	if sawUpstream("ads.blocked.test") {
 		t.Errorf("blocking on, the upstream proxy was asked for the listed host: %v", up.Targets())
 	}
-	if n, ok := a.m.Blocked(context.Background(), name); !ok || n < 1 {
-		t.Errorf("blocked count %d, %v", n, ok)
+	before, ok := a.m.Blocked(context.Background(), name)
+	if !ok || before < 1 {
+		t.Errorf("blocked count %d, %v", before, ok)
+	}
+	// snapshot says how many, after the fence.
+	snap := a.mustTool(s.ID, "snapshot", nil)
+	after, _ := a.m.Blocked(context.Background(), name)
+	if n := blockedLine(t, snap); n < before || n > after {
+		t.Errorf("snapshot says %d connections blocked, the forwarder %d then %d:\n%s", n, before, after, snap)
 	}
 
 	// A page whose own host is listed loads when the agent opens it with
@@ -208,6 +217,9 @@ func TestAdBlocking(t *testing.T) {
 	if got, _ := a.m.Profiles().Get(context.Background(), name); !got.BlockAds {
 		t.Error("turning blocking off for a session changed the profile")
 	}
+	if snap := a.mustTool(s.ID, "snapshot", nil); strings.Contains(snap, "blocked") {
+		t.Errorf("blocking off, snapshot says:\n%s", snap)
+	}
 	pg.Close()
 
 	// Turned off on a running session: an attach with block_ads false.
@@ -227,4 +239,19 @@ func TestAdBlocking(t *testing.T) {
 	if script, image := loaded(pg); !script || !image {
 		t.Errorf("turned off while running, the script ran %v, image loaded %v", script, image)
 	}
+}
+
+// blockedLine is the count of snapshot's "N connections blocked" line,
+// which must come after the fence.
+func blockedLine(t *testing.T, snap string) int64 {
+	t.Helper()
+	m := regexp.MustCompile(`\n(\d+) connections? blocked(\n|$)`).FindStringSubmatchIndex(snap)
+	if m == nil || m[0] < strings.LastIndex(snap, "</untrusted-content-") {
+		t.Fatalf("no blocked line after the fence:\n%s", snap)
+	}
+	n, err := strconv.ParseInt(snap[m[2]:m[3]], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
