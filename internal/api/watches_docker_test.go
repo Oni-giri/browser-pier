@@ -921,3 +921,193 @@ func TestWatchesStayQuiet(t *testing.T) {
 		})
 	}
 }
+
+// Phase 2 on a real browser: sound and silence, a file chooser and a
+// download, and elements by role and name.
+
+// watchRig is a page with something for each Phase 2 watch: sound to play
+// and stop, a file chooser, a download and a dialog to show and close.
+const watchRig = `<!doctype html><html><head><title>Watch rig</title></head><body>
+<button id="play">Play</button> <button id="stop">Stop</button>
+<button id="choose">Choose a file</button><input type="file" id="f" style="display:none">
+<a href="/dl" id="dl">Download report</a>
+<button id="show">Show</button>
+<div id="box"></div>
+<script>
+let ctx = null;
+document.getElementById('play').onclick = async () => {
+  ctx = new AudioContext(); await ctx.resume();
+  const g = ctx.createGain(); g.gain.value = 0.3;
+  const o = ctx.createOscillator(); o.connect(g); g.connect(ctx.destination); o.start();
+};
+document.getElementById('stop').onclick = () => { if (ctx) { ctx.close(); ctx = null; } };
+document.getElementById('choose').onclick = () => document.getElementById('f').click();
+document.getElementById('show').onclick = () => {
+  const box = document.getElementById('box');
+  box.innerHTML = '<div role="dialog" aria-label="Checkout"><button id="pay">Pay now</button> <button id="close">Close</button></div>';
+  document.getElementById('close').onclick = () => { box.innerHTML = ''; };
+};
+</script></body></html>`
+
+func serveWatchRig(t *testing.T) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, watchRig)
+	})
+	mux.HandleFunc("/dl", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		w.Header().Set("Content-Disposition", `attachment; filename="report.csv"`)
+		_, _ = io.WriteString(w, "a,b\n1,2\n")
+	})
+	return serveSite(t, mux)
+}
+
+// press clicks one of the rig's controls by role and name, as an agent in
+// mode would.
+func (a agent) press(t *testing.T, mode, id, role, name string) {
+	t.Helper()
+	if mode == "visual" {
+		ref := vref(t, a.vsnap(id, nil), role+` "`+name+`"`)
+		if code, msg := a.tool(id, "click", map[string]any{"ref": ref}); code != http.StatusOK {
+			t.Fatalf("click %s: %d %s", name, code, msg)
+		}
+		return
+	}
+	a.mustTool(id, "act", map[string]any{"steps": []map[string]any{{"action": "click", "target": "role=" + role + `[name="` + name + `"]`}}})
+}
+
+// waitEvent polls from *after until an event of watch wid comes, within
+// limit, and returns it; *after moves past what was read.
+func (a agent) waitEvent(t *testing.T, id string, after *uint64, wid string, limit time.Duration) eventJSON {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		got := a.poll(t, id, *after, max(1, int(time.Until(deadline)/time.Second)))
+		*after = got.Cursor
+		for _, e := range got.Events {
+			if e.WatchID == wid {
+				return e
+			}
+		}
+	}
+	t.Fatalf("no event of watch %s within %v", wid, limit)
+	return eventJSON{}
+}
+
+// noEvent checks that watch wid sends nothing for d.
+func (a agent) noEvent(t *testing.T, id string, after *uint64, wid string, d time.Duration) {
+	t.Helper()
+	got := a.poll(t, id, *after, int(d/time.Second))
+	for _, e := range got.Events {
+		if e.WatchID == wid {
+			t.Fatalf("watch %s fired: %+v", wid, e)
+		}
+	}
+	*after = got.Cursor
+}
+
+// TestWatchSoundAndSilence: silent fires once the page has been quiet for
+// its for_s; sound fires as the page starts playing, not before, and
+// silent again once it stops. The level comes from the container's
+// /audio/level, the same in either mode.
+func TestWatchSoundAndSilence(t *testing.T) {
+	a := newRealAPI(t)
+	s := a.startWatched(t, "api", serveWatchRig(t)+"/")
+	sound := a.setWatch(t, s.ID, `{"kind": "sound", "cooldown_s": 0}`)
+	silent := a.setWatch(t, s.ID, `{"kind": "silent", "for_s": 3, "cooldown_s": 0}`)
+	var after uint64
+	if e := a.waitEvent(t, s.ID, &after, silent.ID, 20*time.Second); e.What != "the browser has played no sound for 3 s" {
+		t.Errorf("silent: %+v", e)
+	}
+	a.noEvent(t, s.ID, &after, sound.ID, 3*time.Second)
+	a.press(t, "api", s.ID, "button", "Play")
+	if e := a.waitEvent(t, s.ID, &after, sound.ID, 20*time.Second); e.What != "the browser started playing sound" || e.Initial {
+		t.Errorf("sound: %+v", e)
+	}
+	a.press(t, "api", s.ID, "button", "Stop")
+	a.waitEvent(t, s.ID, &after, silent.ID, 20*time.Second)
+}
+
+// TestWatchChooserAndDownload: a chooser the page opens is told of with
+// its id, and a download that finishes with its name.
+func TestWatchChooserAndDownload(t *testing.T) {
+	a := newRealAPI(t)
+	s := a.startWatched(t, "api", serveWatchRig(t)+"/")
+	chooser := a.setWatch(t, s.ID, `{"kind": "chooser_opened", "once": true}`)
+	download := a.setWatch(t, s.ID, `{"kind": "download_finished"}`)
+	var after uint64
+	a.noEvent(t, s.ID, &after, download.ID, 3*time.Second) // its baseline
+	a.press(t, "api", s.ID, "button", "Choose a file")
+	e := a.waitEvent(t, s.ID, &after, chooser.ID, 20*time.Second)
+	if !strings.HasPrefix(e.What, "a file chooser is open (c") || !strings.HasSuffix(e.What, "): choose_files answers or cancels it") {
+		t.Fatalf("chooser: %+v", e)
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(e.What, "a file chooser is open ("), "): choose_files answers or cancels it")
+	if code := a.do(http.MethodPost, "/api/sessions/"+s.ID+"/chooser", `{"id": "`+id+`", "cancel": true}`, nil); code != http.StatusOK {
+		t.Fatalf("cancelling the chooser: %d", code)
+	}
+	a.press(t, "api", s.ID, "link", "Download report")
+	e = a.waitEvent(t, s.ID, &after, download.ID, 30*time.Second)
+	if len(e.Files) != 1 || e.Files[0] != "report.csv" || e.What != "a download finished: list_files has it" {
+		t.Fatalf("download: %+v", e)
+	}
+}
+
+// TestWatchElementByRoleAndName: a button that appears is told of with a
+// snapshot whose ref the agent can click, and a dialog that goes by a
+// watch for it going, in both modes. Visual mode reads the accessibility
+// tree, with nothing attached to the page, and refuses role=generic.
+func TestWatchElementByRoleAndName(t *testing.T) {
+	for _, mode := range watchModes {
+		t.Run(mode, func(t *testing.T) {
+			a := newRealAPI(t)
+			s := a.startWatched(t, mode, serveWatchRig(t)+"/")
+			stop, attached := func() {}, func() []string { return nil }
+			if mode == "visual" {
+				stop, attached = watchAttached(t, a.m.Layout().ControlSocket(s.Profile))
+				var out map[string]string
+				if code := a.do(http.MethodPost, "/api/sessions/"+s.ID+"/watches", `{"kind": "element", "target": "role=generic"}`, &out); code != http.StatusBadRequest ||
+					!strings.Contains(out["error"], "role=generic isn't for Visual mode") {
+					t.Errorf("role=generic: %d %v", code, out)
+				}
+			}
+			pay := a.setWatch(t, s.ID, `{"kind": "element", "target": "role=button[name=\"pay NOW\"]", "interval_s": 5, "cooldown_s": 0, "snapshot": true}`)
+			gone := a.setWatch(t, s.ID, `{"kind": "element", "target": "role=dialog", "gone": true, "interval_s": 5, "cooldown_s": 0}`)
+			var after uint64
+			if e := a.waitEvent(t, s.ID, &after, gone.ID, 20*time.Second); !e.Initial || e.What != `element "role=dialog" isn't visible on the page` {
+				t.Errorf("no dialog at first: %+v", e)
+			}
+			a.press(t, mode, s.ID, "button", "Show")
+			e := a.waitEvent(t, s.ID, &after, pay.ID, 30*time.Second)
+			if e.Initial || !strings.Contains(e.Snapshot, `button "Pay now"`) || e.SnapshotMissing != "" {
+				t.Fatalf("the button appears: %+v", e)
+			}
+			// The snapshot's ref is the agent's to use.
+			ref := ""
+			for _, l := range strings.Split(e.Snapshot, "\n") {
+				if strings.Contains(l, `button "Close"`) {
+					ref = strings.Fields(l)[0]
+				}
+			}
+			if ref == "" {
+				t.Fatalf("no ref for Close in:\n%s", e.Snapshot)
+			}
+			if mode == "visual" {
+				if code, msg := a.tool(s.ID, "click", map[string]any{"ref": ref}); code != http.StatusOK {
+					t.Fatalf("click %s: %d %s", ref, code, msg)
+				}
+			} else {
+				a.mustTool(s.ID, "act", map[string]any{"steps": []map[string]any{{"action": "click", "ref": ref}}})
+			}
+			if e := a.waitEvent(t, s.ID, &after, gone.ID, 30*time.Second); e.Initial {
+				t.Errorf("the dialog goes: %+v", e)
+			}
+			stop()
+			if got := attached(); len(got) != 0 {
+				t.Errorf("in Visual mode, a CDP client was attached to %v", got)
+			}
+		})
+	}
+}
