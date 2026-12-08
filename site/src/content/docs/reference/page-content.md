@@ -75,7 +75,7 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/content" \
 
 Reads named values off the active tab by CSS selector and returns them as JSON. Use it when you know the page's markup and want its data, such as a list of results. Requires API mode.
 
-### Request
+### Extract request
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -92,16 +92,16 @@ Each field in `schema` is one of:
 | `["figure", "img@src"]` | A value from inside each visible match. |
 | `["li.result", {"title": "h3", "url": "a@href"}]` | An object from each visible match. Lists nest up to 3 deep. |
 
-- A value is `null` when nothing visible matches. Hidden elements (`display:none`, `visibility:hidden`), scripts, styles and form fields give `null`. Field values, hidden inputs and password inputs are never read.
+- A value is `null` when nothing matches or the first match is hidden. Hidden elements (`display:none`, `visibility:hidden`), scripts, styles and form fields give `null`. Field values, hidden inputs and password inputs are never read.
 - `href` and `src` come back as absolute `http` or `https` addresses (`href` also `mailto`) of up to 512 characters, or `null`.
 - Selectors don't enter shadow roots or iframes. XPath isn't accepted.
-- Limits: 500 list items in all, 1,000 characters per value, 100 kB of values. A line after the fence says what was left out.
+- Limits: 500 list items in all (nested lists count too), 1,000 characters per value, 100 kB of values (after that, values are `null` and lists stop). A line after the fence says what was left out.
 
-### Response
+### Extract response
 
 `200 OK` with `{"text": "…"}`: compact JSON in the [page envelope](#the-page-envelope) with `format="json"`. `<`, `>` and `&` in page text are escaped as `\u003c`, `\u003e` and `\u0026`.
 
-### Example
+### Extract example
 
 ```sh
 curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/extract" \
@@ -115,7 +115,7 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/extract" \
 }
 ```
 
-### Errors
+### Extract errors
 
 | Status | `error` | What to do |
 |---|---|---|
@@ -130,7 +130,7 @@ Over MCP, the `extract` tool takes the same `schema`.
 
 ## The page envelope
 
-*Since 0.7.* Page-reading responses (`snapshot`, `page_content` with `outline`, `markdown` or `readability`, `find`, `act` snapshots and outline diffs) wrap page metadata and content in XML tags inside the untrusted-content fence:
+*Since 0.7.* Page-reading responses (`snapshot`, `page_content` with `outline`, `markdown` or `readability`, `find`, `extract`, `act` snapshots and outline diffs) wrap page metadata and content in XML tags inside the untrusted-content fence:
 
 ```xml
 <untrusted-content-3fa9c1d2e4b5a6f7 source="page as Markdown">

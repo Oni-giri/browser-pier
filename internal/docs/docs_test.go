@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -254,4 +255,36 @@ func get(t *testing.T, url string) (reply, string) {
 func fsRead(d *Docs, name string) (string, error) {
 	b, err := fs.ReadFile(d.fsys, name)
 	return string(b), err
+}
+
+// TestHeadingsAreUnique: within each page of the site's sources, every
+// heading search can link to has an anchor of its own, so read_docs
+// never points two sections at one id.
+func TestHeadingsAreUnique(t *testing.T) {
+	src := os.DirFS("../../site/src/content/docs")
+	n := 0
+	err := fs.WalkDir(src, ".", func(path string, e fs.DirEntry, err error) error {
+		if err != nil || e.IsDir() || !strings.HasSuffix(path, ".md") && !strings.HasSuffix(path, ".mdx") {
+			return err
+		}
+		b, err := fs.ReadFile(src, path)
+		if err != nil {
+			return err
+		}
+		n++
+		seen := map[string]string{}
+		for _, sec := range sections(Page{Path: path, Markdown: string(b)}) {
+			if sec.Anchor == "" {
+				continue
+			}
+			if prev, ok := seen[sec.Anchor]; ok {
+				t.Errorf("%s: %q and %q both make the id %q", path, prev, sec.Heading, sec.Anchor)
+			}
+			seen[sec.Anchor] = sec.Heading
+		}
+		return nil
+	})
+	if err != nil || n == 0 {
+		t.Fatalf("%d pages: %v", n, err)
+	}
 }
