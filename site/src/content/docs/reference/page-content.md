@@ -27,7 +27,8 @@ Returns the active tab in the requested format. `screenshot` works in both API m
 ### Response
 
 - `outline`, `markdown`, `readability`: `200 OK` with `{"text": "…"}`, fenced in the [page envelope](#the-page-envelope).
-- `markdown` and `readability` render iframes in the page's process (same origin, `srcdoc`) in place, by the same rules as the page. Other iframes are one `[iframe: origin]` line. `outline` lists every iframe as one line.
+- All three formats read iframes in the page's process (same origin, `srcdoc`, `about:blank`) in place, by the same rules as the page. `markdown` and `readability` show iframes from other sites as one `[iframe: origin]` line.
+- In `outline`, a read iframe is a line `a7e3 iframe about:srcdoc`, and each line inside it starts with that iframe's ref: `[in a7e3] a7e4 button "Post"`. Refs inside it work with `act` like any other. An iframe from another site is one line, `a7e5 iframe https://ads.example (not read)`. `outline` reads at most 16 iframes, 4 levels deep.
 - `screenshot`: `200 OK` with `image/png` from the X display.
 - `pdf`: `200 OK` with `application/pdf` as a sandboxed attachment.
 
