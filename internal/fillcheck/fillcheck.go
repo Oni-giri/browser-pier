@@ -214,18 +214,20 @@ func readPage(ctx context.Context, c *cdp.Conn, p *Page) error {
 // After is what CheckAfter saw of a page once a value was typed into it.
 type After struct {
 	// Origin is the document's (self.origin), which a navigation since
-	// the check changed.
-	Origin string
-	// ValueLength is the focused element's value's length in UTF-16 code
-	// units; never the value.
+	// the check changed, and URL its address.
+	Origin, URL string
+	// Editable says the focused element is a text field, and ValueLength
+	// is its value's length in UTF-16 code units; never the value.
+	Editable    bool
 	ValueLength int
 }
 
 // CheckAfter reads, once a fill has typed into page targetID, the
-// document's origin and the length of its focused element's value: the
-// field took the whole value only if that length is the value's, and
-// the page stayed where it was only if the origin is the one checked
-// before. It reads nothing else, and never the value itself.
+// document's origin and address and the length of its focused element's
+// value: the field took the whole value only if that length is the
+// value's, and the page stayed where it was only if the origin and
+// address are the ones checked before. It reads nothing else, and never
+// the value itself.
 func CheckAfter(ctx context.Context, sock, targetID string) (After, error) {
 	c, err := cdp.Dial(ctx, sock, readList, cdp.Options{})
 	if err != nil {
@@ -241,14 +243,16 @@ func CheckAfter(ctx context.Context, sock, targetID string) (After, error) {
 	defer t.Detach()
 	var s struct {
 		Origin string `json:"origin"`
+		URL    string `json:"doc"`
 		Active struct {
-			ValueLength int `json:"value_length"`
+			Editable    bool `json:"editable"`
+			ValueLength int  `json:"value_length"`
 		} `json:"active"`
 	}
-	if err := t.Eval(ctx, world, `({origin: self.origin, active: `+activeElement+`})`, &s); err != nil {
+	if err := t.Eval(ctx, world, `({origin: self.origin, doc: location.href, active: `+activeElement+`})`, &s); err != nil {
 		return After{}, err
 	}
-	return After{Origin: s.Origin, ValueLength: s.Active.ValueLength}, nil
+	return After{Origin: s.Origin, URL: s.URL, Editable: s.Active.Editable, ValueLength: s.Active.ValueLength}, nil
 }
 
 // attachWorld attaches to a target and makes an isolated world in its

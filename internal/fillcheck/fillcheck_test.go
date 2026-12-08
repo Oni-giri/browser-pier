@@ -341,10 +341,10 @@ func TestReadSeesTheFieldNeverItsValue(t *testing.T) {
 
 func TestCheckAfter(t *testing.T) {
 	b, sock := browser(t, map[string]map[string]any{
-		"tab1": {"origin": "https://a.example", "active": map[string]any{"value_length": 12}},
+		"tab1": {"origin": "https://a.example", "doc": "https://a.example/login", "active": map[string]any{"editable": true, "value_length": 12}},
 	})
 	got, err := CheckAfter(context.Background(), sock, "tab1")
-	if err != nil || got.Origin != "https://a.example" || got.ValueLength != 12 {
+	if err != nil || got != (After{Origin: "https://a.example", URL: "https://a.example/login", Editable: true, ValueLength: 12}) {
 		t.Fatalf("CheckAfter = %+v, %v", got, err)
 	}
 	for _, m := range b.Received() {

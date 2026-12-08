@@ -11,7 +11,7 @@
 {{if eq .Step "ending"}}<noscript><meta http-equiv="refresh" content="15"></noscript>{{end}}
 </head>
 <body class="handoff"{{if eq .Step "control"}} data-profile="{{.H.Profile}}" data-offer="/h/{{.Token}}/offer" data-ice="/h/{{.Token}}/ice" data-status="/h/{{.Token}}/status" data-chooser="/h/{{.Token}}/chooser" data-expires="{{.ExpiresMs}}" data-remaining="{{.RemainingMs}}"{{else if eq .Step "ending"}} data-ending="/h/{{.Token}}/status"{{else if eq .Step "pin"}} data-ending-status="/h/{{.Token}}/status" data-expires="{{.ExpiresMs}}" data-remaining="{{.RemainingMs}}"{{else if .Token}} data-expires="{{.ExpiresMs}}" data-remaining="{{.RemainingMs}}"{{end}}>
-<header class="ho-top"><span class="logo"><svg width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="#0F172A"/><path class="logo-mark" d="M5.5 13.8h17M8.5 5.6v13M14 13.8v4.8M19.5 13.8v4.8" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/><polygon points="10.8,5.4 21.5,5.4 19,8.1 21.5,10.8 10.8,10.8" fill="#2F6BFF"/><path d="M5.5 22.2q4.25-1.5 8.5 0t8.5 0" fill="none" stroke="#2F6BFF" stroke-width="2" stroke-linecap="round"/></svg>BrowserPier</span>{{if or (eq .Step "pin") (eq .Step "control")}}<span class="ho-timer num" id="timer"></span>{{end}}</header>
+<header class="ho-top"><span class="logo"><svg width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="#0F172A"/><path class="logo-mark" d="M5.5 13.8h17M8.5 5.6v13M14 13.8v4.8M19.5 13.8v4.8" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/><polygon points="10.8,5.4 21.5,5.4 19,8.1 21.5,10.8 10.8,10.8" fill="#2F6BFF"/><path d="M5.5 22.2q4.25-1.5 8.5 0t8.5 0" fill="none" stroke="#2F6BFF" stroke-width="2" stroke-linecap="round"/></svg>BrowserPier</span>{{if or (eq .Step "pin") (eq .Step "control") (eq .Step "approve")}}<span class="ho-timer num" id="timer"></span>{{end}}</header>
 
 {{if eq .Step "pin"}}
 <main class="ho">
@@ -24,10 +24,31 @@
     <input class="input ho-pin{{if .Error}} bad{{end}}" id="pin" name="pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]*" maxlength="6" required autofocus>
     {{if .Error}}<p class="ho-error" role="alert">{{.Error}} {{.TriesLeft}} {{if eq .TriesLeft 1}}try{{else}}tries{{end}} left before this link is cancelled.</p>{{end}}
     <p class="caption">The agent never sees your PIN.</p>
-    <div class="ho-bottom"><button class="btn blue wide" type="submit">Unlock and take control</button></div>
+    <div class="ho-bottom"><button class="btn blue wide" type="submit">{{if eq .H.Reason "credential"}}Unlock{{else}}Unlock and take control{{end}}</button></div>
   </form>
 </main>
-{{else if eq .Step "control"}}
+{{else if eq .Step "approve"}}{{with .Approval}}
+<main class="ho">
+  <section class="cell ho-ask">
+    <div class="ho-who"><span class="badge c0">{{initials $.H.Agent}}</span><div><h1>{{$.H.Agent}} asks to fill your {{.Field}}</h1><span class="caption">{{$.H.Profile}}</span></div><span class="pill help plain">{{$.Reason}}</span></div>
+    <dl class="ho-facts">
+      <dt>Site</dt><dd><code class="ho-origin">{{$.H.Origin}}</code></dd>
+      <dt>Field</dt><dd>{{.Field}}</dd>
+      <dt>Login</dt><dd>{{.Label}}{{with .Item}} · {{.}}{{end}}</dd>
+      <dt>Mode</dt><dd>{{if .API}}API{{else}}Visual{{end}}</dd>
+    </dl>
+    <p class="caption ho-warn">BrowserPier types it; {{$.H.Agent}} never sees it, and it is hidden from everything BrowserPier returns. Screenshots, PDFs and downloads can't be hidden: they show the page as it is.{{if .Short}} A short, numbers-only code is easier to guess from what a page echoes.{{end}}</p>
+    {{if .API}}<p class="caption ho-warn">In API mode the agent's own browser connection could still read what's typed; BrowserPier hides it from what it returns, but can't stop an agent that tries to read it.</p>{{end}}
+  </section>
+  <form method="post" action="/h/{{$.Token}}/approve" class="ho-form ho-approve">
+    <div class="ho-row">
+      <button class="btn" type="submit" name="choice" value="no">No</button>
+      <button class="btn primary" type="submit" name="choice" value="allow" autofocus>Allow once</button>
+    </div>
+    <button class="btn wide ho-self" type="submit" name="choice" value="self">I'll do it myself</button>
+  </form>
+</main>
+{{end}}{{else if eq .Step "control"}}
 <div class="ho-viewer" data-viewer>
 <div class="ho-tools"><span id="who" class="pill you">You're driving</span><span class="grow"></span><button id="type" class="btn small" type="button" hidden>Keyboard</button><button id="fit" class="btn small" type="button" hidden>Fit</button><button id="clip" class="btn small" type="button" aria-expanded="false" aria-controls="clipbox" hidden>Clipboard</button><button id="full" class="btn small" type="button">Full screen</button><button class="btn small full-only" type="submit" form="finish" name="status" value="cant">Can’t do this</button><button class="btn small primary full-only" type="submit" form="finish" name="status" value="done">Done, hand back</button>
 <div id="clipbox" class="clipbox" role="dialog" aria-labelledby="clip-title" hidden>
@@ -58,7 +79,7 @@
 <dialog id="chooser" aria-labelledby="chooser-title" data-keep></dialog>
 <script src="/static/live.js"></script>
 {{else if eq .Step "ending"}}
-<main class="ho"><section class="cell ho-end" data-handing-back><h1>Handing back…</h1><p>The browser is going back to {{.H.Agent}}. This page updates by itself once it has.</p></section></main>
+<main class="ho"><section class="cell ho-end" data-handing-back>{{if and (eq .H.Reason "credential") (ne .H.Choice "self")}}<h1>Finishing…</h1><p>BrowserPier is answering {{.H.Agent}}. This page updates by itself once it has.</p>{{else}}<h1>Handing back…</h1><p>The browser is going back to {{.H.Agent}}. This page updates by itself once it has.</p>{{end}}</section></main>
 {{else if eq .Step "other"}}
 <main class="ho"><section class="cell ho-end"><h1>This link is open on another device</h1><p>Handoff links work once, in one browser.</p></section></main>
 {{else}}
@@ -66,6 +87,9 @@
   {{if eq .Ended "done"}}<h1>Handed back</h1><p>{{.H.Agent}} has your note and is carrying on. This link no longer works.</p>
   {{else if eq .Ended "auto"}}<h1>Done: handed back automatically</h1><p>The page reached the address {{.H.Agent}} was waiting for, so it is carrying on. This link no longer works.</p>
   {{else if eq .Ended "cant"}}<h1>Told the agent you couldn’t</h1><p>{{.H.Agent}} will stop this task and report back. This link no longer works.</p>
+  {{else if eq .Ended "filled"}}<h1>Filled</h1><p>BrowserPier filled it in; {{.H.Agent}} is carrying on and never saw it. This link no longer works.</p>
+  {{else if eq .Ended "refused"}}<h1>Nothing was filled</h1><p>{{.H.Agent}} has been told you said no. This link no longer works.</p>
+  {{else if eq .Ended "fill_failed"}}<h1>The fill didn’t work</h1><p>{{if .H.Note}}{{.H.Note}}. {{end}}{{.H.Agent}} has been told. This link no longer works.</p>
   {{else if eq .Ended "cancelled"}}<h1>This link was cancelled</h1><p>{{if .H.Note}}{{.H.Note}}. {{end}}The agent has been told.</p>
   {{else if eq .Ended "insecure"}}<h1>This link needs HTTPS</h1><p>It was opened over plain HTTP from outside your network, where a PIN or password would travel in the clear. Open BrowserPier over HTTPS, or from your LAN or Tailscale.</p>
   {{else if eq .Ended "expired"}}<h1>This link has expired</h1><p>Handoff links last 15 minutes and work once. You can still help from the full app.</p><a class="btn" href="/login">Sign in to BrowserPier</a>
