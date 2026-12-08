@@ -795,6 +795,12 @@ func TestCaptureActivityLog(t *testing.T) {
 	if _, err := pw.Write(buildTestOpusStream(1, bytes.Repeat([]byte{0xab}, 2048))); err != nil {
 		t.Fatal(err)
 	}
+	// The capturer reads what was written in its own goroutine: wait until
+	// it has counted some, so a loaded runner never stops it first.
+	eventually(t, "capture bytes counted", func() bool {
+		info, active := f.m.CaptureStatus(s.ID)
+		return active && info.TotalBytes > 0
+	})
 	clk.Advance(2 * time.Minute)
 	stopped, err := f.m.StopCapture(s.ID, "tok-a", "", false)
 	if err != nil {
