@@ -3,6 +3,8 @@ package notify
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"maps"
 	"net/url"
 	"strings"
@@ -46,10 +48,26 @@ func (n *Notifier) View() View {
 type Change struct {
 	// URL is the webhook's; its masked form keeps the saved one, and ""
 	// removes it.
-	URL      string
+	URL      string `json:"-"`
 	On       map[Kind]bool
 	LinkBase string
 }
+
+// LogValue masks the webhook URL for slog.
+func (c Change) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("url", Mask(c.URL)),
+		slog.String("link_base", c.LinkBase),
+	)
+}
+
+// String masks the webhook URL in fmt formatting.
+func (c Change) String() string {
+	return fmt.Sprintf("notify.Change{URL:%q LinkBase:%q}", Mask(c.URL), c.LinkBase)
+}
+
+// GoString masks the webhook URL in %#v formatting.
+func (c Change) GoString() string { return c.String() }
 
 // Save checks and stores a change. A first URL gets a new secret, which
 // is returned to show once; changing the URL keeps the secret.

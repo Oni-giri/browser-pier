@@ -20,6 +20,23 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check commits carry no AI attribution trailers
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
+            range="$PR_BASE..$PR_HEAD"
+          else
+            range="HEAD"
+          fi
+          msgs="$(git log --format=%B "$range")"
+          if printf '%s\n' "$msgs" | grep -qiE '(^[[:space:]]*Co-Authored-By:.*\b(claude|anthropic|gemini|codex|openai|copilot|cursor|antigravity)\b|\bgenerated (with|by)\b.*\b(claude|anthropic|gemini|codex|openai|copilot|cursor|antigravity|chatgpt|ai)\b|\bai-generated\b)'; then
+            echo "::error::commits must not carry AI attribution trailers"
+            exit 1
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

@@ -1,11 +1,13 @@
 package webrtc
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1" //nolint:gosec // as in turn.go
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -411,5 +413,41 @@ func TestICEServersNeedTheAdmin(t *testing.T) {
 	}
 	if userID(t, servers(other)) == userID(t, first) {
 		t.Fatal("two signed-in browsers share a TURN id")
+	}
+}
+
+func TestTURNRedactsSecrets(t *testing.T) {
+	turnCfg := TURN{
+		URLs:     []string{"turn:pier.example.com:3478?transport=udp"},
+		Secret:   "turn-shared-secret-xyz",
+		Username: "turn-user",
+		Password: "turn-static-password-xyz",
+		PeerIPs:  []string{"10.0.0.2"},
+	}
+	var textBuf, jsonBuf bytes.Buffer
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("turn", "t", turnCfg, "p", &turnCfg, "list", []TURN{turnCfg})
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("turn", "t", turnCfg, "p", &turnCfg, "list", []TURN{turnCfg})
+	rawJSON, err := json.Marshal(turnCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{
+		textBuf.String(),
+		jsonBuf.String(),
+		string(rawJSON),
+		turnCfg.String(),
+		fmt.Sprintf("%v", turnCfg),
+		fmt.Sprintf("%+v", turnCfg),
+		fmt.Sprintf("%#v", turnCfg),
+		fmt.Sprintf("%v %+v %#v", &turnCfg, &turnCfg, &turnCfg),
+	} {
+		for _, sec := range []string{turnCfg.Secret, turnCfg.Password} {
+			if strings.Contains(out, sec) {
+				t.Errorf("secret %q leaked in output: %s", sec, out)
+			}
+		}
+	}
+	if !strings.Contains(textBuf.String(), "[redacted]") || !strings.Contains(turnCfg.String(), "[redacted]") {
+		t.Errorf("expected [redacted] marker in text/String output")
 	}
 }

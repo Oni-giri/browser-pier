@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -45,7 +46,7 @@ type Config struct {
 
 	// AdminPassword, when set (BROWSERPIER_ADMIN_PASSWORD), is the admin
 	// password; it wins over one set in the UI, at every start. Never log it.
-	AdminPassword string
+	AdminPassword string `json:"-"`
 	// PublicURL is how users reach BrowserPier (BROWSERPIER_PUBLIC_URL),
 	// e.g. https://pier.example.com. An https URL makes cookies Secure.
 	PublicURL string
@@ -73,11 +74,12 @@ type Config struct {
 	// TURNSecret is the TURN REST API's shared secret
 	// (BROWSERPIER_TURN_SECRET; coturn's static-auth-secret), from which
 	// each viewer gets credentials that expire. Never log it.
-	TURNSecret string
+	TURNSecret string `json:"-"`
 	// TURNUsername and TURNPassword are one static TURN login that every
 	// viewer gets (BROWSERPIER_TURN_USERNAME, BROWSERPIER_TURN_PASSWORD),
 	// for services without the REST API. Never log the password.
-	TURNUsername, TURNPassword string
+	TURNUsername string
+	TURNPassword string `json:"-"`
 	// TURNPeerIPs are this server's addresses as the TURN server reaches
 	// it, advertised besides WebRTCIPs (BROWSERPIER_TURN_PEER_IPS): the
 	// compose network's address, for the bundled coturn.
@@ -319,3 +321,32 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	return c, nil
 }
+
+func redactSet(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+// LogValue masks secret fields so Config can be logged safely with slog.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("listen", c.Listen),
+		slog.String("data_dir", c.DataDir),
+		slog.String("public_url", c.PublicURL),
+		slog.String("admin_password", redactSet(c.AdminPassword)),
+		slog.String("turn_secret", redactSet(c.TURNSecret)),
+		slog.String("turn_password", redactSet(c.TURNPassword)),
+		slog.Any("vault", c.Vault),
+	)
+}
+
+// String redacts secret fields in fmt formatting.
+func (c Config) String() string {
+	return fmt.Sprintf("Config{Listen:%q DataDir:%q PublicURL:%q AdminPassword:%q TURNSecret:%q TURNPassword:%q Vault:%s}",
+		c.Listen, c.DataDir, c.PublicURL, redactSet(c.AdminPassword), redactSet(c.TURNSecret), redactSet(c.TURNPassword), c.Vault)
+}
+
+// GoString redacts secret fields in %#v formatting.
+func (c Config) GoString() string { return c.String() }

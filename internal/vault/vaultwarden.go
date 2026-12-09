@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,13 +22,68 @@ type Config struct {
 	URL            string // https://vault.example.com, or http:// on the local network
 	Email          string // the account's email, the KDF's salt
 	ClientID       string // the personal API key's client_id: user.<uuid>
-	ClientSecret   string
-	MasterPassword string
+	ClientSecret   string `json:"-"`
+	MasterPassword string `json:"-"`
 }
 
 // Complete says whether every field is set.
 func (c Config) Complete() bool {
 	return c.URL != "" && c.Email != "" && c.ClientID != "" && c.ClientSecret != "" && c.MasterPassword != ""
+}
+
+func redactSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "[redacted]"
+	}
+	if u.User != nil {
+		return u.Scheme + "://[redacted]@" + u.Host + u.Path
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+// LogValue redacts ClientSecret, MasterPassword, and any URL userinfo for slog.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("url", redactURL(c.URL)),
+		slog.String("email", c.Email),
+		slog.String("client_id", c.ClientID),
+		slog.String("client_secret", redactSecret(c.ClientSecret)),
+		slog.String("master_password", redactSecret(c.MasterPassword)),
+	)
+}
+
+// String redacts secret fields in fmt formatting.
+func (c Config) String() string {
+	return fmt.Sprintf("vault.Config{URL:%q Email:%q ClientID:%q ClientSecret:%q MasterPassword:%q}",
+		redactURL(c.URL), c.Email, c.ClientID, redactSecret(c.ClientSecret), redactSecret(c.MasterPassword))
+}
+
+// GoString redacts secret fields in %#v formatting.
+func (c Config) GoString() string { return c.String() }
+
+// MarshalJSON redacts secret fields and any URL userinfo so json.Marshal and
+// slog.JSONHandler on slices/wrapper structs cannot leak vault credentials.
+func (c Config) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		URL      string `json:"url,omitempty"`
+		Email    string `json:"email,omitempty"`
+		ClientID string `json:"client_id,omitempty"`
+	}{
+		URL:      redactURL(c.URL),
+		Email:    c.Email,
+		ClientID: c.ClientID,
+	})
 }
 
 var clientIDRE = regexp.MustCompile(`^user\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)

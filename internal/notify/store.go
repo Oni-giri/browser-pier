@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -13,14 +15,38 @@ import (
 // URL and Secret are credentials: stored as they are (the secret is an
 // HMAC key, so it can't be hashed), never logged, never shown again.
 type config struct {
-	URL    string
-	Secret string // 64 hex characters, the HMAC key as ASCII
+	URL    string `json:"-"`
+	Secret string `json:"-"` // 64 hex characters, the HMAC key as ASCII
 	// On says which events are sent.
 	On map[Kind]bool
 	// LinkBase is the admin's "Address for links", used when
 	// BROWSERPIER_PUBLIC_URL isn't set.
 	LinkBase string
 }
+
+func redactSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+// LogValue masks the webhook URL and redacts the HMAC secret for slog.
+func (c config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("url", Mask(c.URL)),
+		slog.String("secret", redactSecret(c.Secret)),
+		slog.String("link_base", c.LinkBase),
+	)
+}
+
+// String redacts credentials in fmt formatting.
+func (c config) String() string {
+	return fmt.Sprintf("notify.config{URL:%q Secret:%q LinkBase:%q}", Mask(c.URL), redactSecret(c.Secret), c.LinkBase)
+}
+
+// GoString redacts credentials in %#v formatting.
+func (c config) GoString() string { return c.String() }
 
 // Keys in the settings table.
 const (

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -979,5 +980,45 @@ func TestSendTestSharesTheWorkersSlots(t *testing.T) {
 	wg.Wait()
 	if busy.Load() != 3 {
 		t.Errorf("%d tests refused as busy, want 3", busy.Load())
+	}
+}
+
+func TestNotifyConfigRedactsSecrets(t *testing.T) {
+	cfg := config{
+		URL:      "https://hooks.slack.com/services/T000/B000/secret-token-xyz",
+		Secret:   testSecret,
+		LinkBase: "https://pier.example.com",
+	}
+	ch := Change{URL: cfg.URL, LinkBase: cfg.LinkBase}
+	var textBuf, jsonBuf bytes.Buffer
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("notify", "cfg", cfg, "cfgp", &cfg, "ch", ch, "chp", &ch, "list", []Change{ch})
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("notify", "cfg", cfg, "cfgp", &cfg, "ch", ch, "chp", &ch, "list", []Change{ch})
+	rawCfg, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCh, err := json.Marshal(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{
+		textBuf.String(),
+		jsonBuf.String(),
+		string(rawCfg),
+		string(rawCh),
+		fmt.Sprintf("%s %s", cfg, ch),
+		fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg),
+		fmt.Sprintf("%v %+v %#v", &cfg, &cfg, &cfg),
+		fmt.Sprintf("%v %+v %#v", ch, ch, ch),
+		fmt.Sprintf("%v %+v %#v", &ch, &ch, &ch),
+	} {
+		for _, sec := range []string{"secret-token-xyz", testSecret} {
+			if strings.Contains(out, sec) {
+				t.Errorf("secret %q leaked in output: %s", sec, out)
+			}
+		}
+	}
+	if !strings.Contains(textBuf.String(), "https://hooks.slack.com/…") {
+		t.Errorf("expected masked webhook URL in output: %s", textBuf.String())
 	}
 }

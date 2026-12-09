@@ -1,8 +1,12 @@
 package profiles
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -384,5 +388,46 @@ func TestCreateWithImportState(t *testing.T) {
 	gotNorm, err := s.Get(ctx, "normal")
 	if err != nil || gotNorm.ImportState != ImportNone {
 		t.Fatalf("Get normal = (%+v, %v), want empty ImportState", gotNorm, err)
+	}
+}
+
+func TestProfileRedactsProxyCredentials(t *testing.T) {
+	proxies := []struct {
+		raw      string
+		wantHost string
+	}{
+		{"socks5://proxyuser:proxypassword123@proxy.example.com:1080", "proxy.example.com:1080"},
+		{"proxyuser:proxypassword123@proxy.example.com:1080", ""},
+	}
+	for _, tc := range proxies {
+		p := New("work")
+		p.Proxy = tc.raw
+		p.StickyToken = "abc12345"
+		var textBuf, jsonBuf bytes.Buffer
+		slog.New(slog.NewTextHandler(&textBuf, nil)).Info("profile", "p", p, "ptr", &p, "list", []Profile{p})
+		slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("profile", "p", p, "ptr", &p, "list", []Profile{p})
+		rawJSON, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, out := range []string{
+			textBuf.String(),
+			jsonBuf.String(),
+			string(rawJSON),
+			p.String(),
+			fmt.Sprintf("%v", p),
+			fmt.Sprintf("%+v", p),
+			fmt.Sprintf("%#v", p),
+			fmt.Sprintf("%v %+v %#v", &p, &p, &p),
+		} {
+			for _, sec := range []string{"proxyuser", "proxypassword123", "abc12345"} {
+				if strings.Contains(out, sec) {
+					t.Errorf("proxy %q: secret %q leaked in output: %s", tc.raw, sec, out)
+				}
+			}
+		}
+		if tc.wantHost != "" && !strings.Contains(p.String(), tc.wantHost) {
+			t.Errorf("proxy %q: expected host %q in %s", tc.raw, tc.wantHost, p.String())
+		}
 	}
 }
