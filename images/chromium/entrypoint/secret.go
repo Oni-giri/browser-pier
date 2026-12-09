@@ -74,7 +74,7 @@ func decodeSecret(r *http.Request) (string, error) {
 func secretCommand(value string) (*exec.Cmd, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		return nil, err
+		return nil, errors.New("couldn't hand the value to xdotool")
 	}
 	// A value of at most 1 KiB fits the pipe's buffer: written whole
 	// before xdotool starts.
@@ -98,6 +98,9 @@ func secretCommand(value string) (*exec.Cmd, error) {
 func runSecretCommand(ctx context.Context, cmd *exec.Cmd) error {
 	if f, ok := cmd.Stdin.(*os.File); ok {
 		defer func() { _ = f.Close() }()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	stderr, err := withheldStderr("xdotool")
 	if err != nil {
