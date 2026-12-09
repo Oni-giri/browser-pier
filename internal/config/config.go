@@ -46,7 +46,7 @@ type Config struct {
 
 	// AdminPassword, when set (BROWSERPIER_ADMIN_PASSWORD), is the admin
 	// password; it wins over one set in the UI, at every start. Never log it.
-	AdminPassword string
+	AdminPassword string `json:"-"`
 	// PublicURL is how users reach BrowserPier (BROWSERPIER_PUBLIC_URL),
 	// e.g. https://pier.example.com. An https URL makes cookies Secure.
 	PublicURL string
@@ -74,11 +74,12 @@ type Config struct {
 	// TURNSecret is the TURN REST API's shared secret
 	// (BROWSERPIER_TURN_SECRET; coturn's static-auth-secret), from which
 	// each viewer gets credentials that expire. Never log it.
-	TURNSecret string
+	TURNSecret string `json:"-"`
 	// TURNUsername and TURNPassword are one static TURN login that every
 	// viewer gets (BROWSERPIER_TURN_USERNAME, BROWSERPIER_TURN_PASSWORD),
 	// for services without the REST API. Never log the password.
-	TURNUsername, TURNPassword string
+	TURNUsername string
+	TURNPassword string `json:"-"`
 	// TURNPeerIPs are this server's addresses as the TURN server reaches
 	// it, advertised besides WebRTCIPs (BROWSERPIER_TURN_PEER_IPS): the
 	// compose network's address, for the bundled coturn.

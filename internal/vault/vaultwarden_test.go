@@ -1,8 +1,12 @@
 package vault
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -435,5 +439,43 @@ func TestAnyRepromptCounts(t *testing.T) {
 	s, err := f.client(t).Summary(context.Background(), itemB)
 	if err != nil || !s.Reprompt {
 		t.Fatalf("summary: %+v, %v", s, err)
+	}
+}
+
+func TestVaultConfigRedactsSecrets(t *testing.T) {
+	cases := []Config{
+		{
+			URL:            "https://vuser:vpass@vault.example.com/api",
+			Email:          "pier@example.com",
+			ClientID:       "user.22222222-2222-4222-8222-222222222222",
+			ClientSecret:   "vault-client-secret-xyz",
+			MasterPassword: "vault-master-password-xyz",
+		},
+		{
+			URL:            "vuser:vpass@vault.example.com",
+			ClientSecret:   "vault-client-secret-xyz",
+			MasterPassword: "vault-master-password-xyz",
+		},
+	}
+	secrets := []string{"vuser", "vpass", "vault-client-secret-xyz", "vault-master-password-xyz"}
+	for _, c := range cases {
+		var textBuf, jsonBuf bytes.Buffer
+		slog.New(slog.NewTextHandler(&textBuf, nil)).Info("vault", "c", c, "p", &c, "list", []Config{c})
+		slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("vault", "c", c, "p", &c, "list", []Config{c})
+		rawJSON, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, out := range []string{
+			textBuf.String(), jsonBuf.String(), string(rawJSON),
+			c.String(), fmt.Sprintf("%v", c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c),
+			fmt.Sprintf("%v %+v %#v", &c, &c, &c),
+		} {
+			for _, sec := range secrets {
+				if strings.Contains(out, sec) {
+					t.Errorf("secret %q leaked in output: %s", sec, out)
+				}
+			}
+		}
 	}
 }

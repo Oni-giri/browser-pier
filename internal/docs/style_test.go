@@ -12,6 +12,7 @@ import (
 var (
 	inlineCodeRE = regexp.MustCompile("`[^`]+`")
 	headingRE    = regexp.MustCompile(`^(#{1,6})\s+(.+)$`)
+	fenceRE      = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
 	badLinkRE    = regexp.MustCompile(`(?i)\[(?:this link|click here)\]`)
 	bannedProse  = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bsimply\b`),
@@ -34,14 +35,13 @@ var (
 		regexp.MustCompile(`(?i)\bi\.e\.`),
 		regexp.MustCompile(`(?i)\bclick here\b`),
 		regexp.MustCompile(`(?i)\bthe user\b`),
-		regexp.MustCompile(`(?i)\bAPI key\b`),
+		// "API key" and "master password" are valid for Bitwarden/Vaultwarden vault docs.
 		regexp.MustCompile(`(?i)\bmagic link\b`),
 		regexp.MustCompile(`(?i)\bVNC\b`),
 		regexp.MustCompile(`(?i)\bremote desktop\b`),
 		regexp.MustCompile(`(?i)\bpasscode\b`),
 		regexp.MustCompile(`(?i)\bCDP mode\b`),
 		regexp.MustCompile(`(?i)\bhuman mode\b`),
-		// "master password" is valid for Bitwarden/Vaultwarden vault docs (BROWSERPIER_VAULT_MASTER_PASSWORD).
 		regexp.MustCompile(`(?i)\bhuman-in-the-loop\b`),
 	}
 )
@@ -82,6 +82,14 @@ func TestDocsSiteStyle(t *testing.T) {
 	}
 }
 
+func nonEmptyYAMLValue(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
+	return v != ""
+}
+
 func checkDocPage(t *testing.T, path, content string) {
 	t.Helper()
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
@@ -96,10 +104,11 @@ func checkDocPage(t *testing.T, path, content string) {
 			fmEnd = i
 			break
 		}
-		if v, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "title:"); ok && strings.TrimSpace(v) != "" {
+		// Match top-level keys only (no leading indentation).
+		if v, ok := strings.CutPrefix(lines[i], "title:"); ok && nonEmptyYAMLValue(v) {
 			hasTitle = true
 		}
-		if v, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "description:"); ok && strings.TrimSpace(v) != "" {
+		if v, ok := strings.CutPrefix(lines[i], "description:"); ok && nonEmptyYAMLValue(v) {
 			hasDesc = true
 		}
 	}
@@ -112,27 +121,28 @@ func checkDocPage(t *testing.T, path, content string) {
 	}
 
 	inFence := false
-	fenceChar := ""
+	fenceChar := byte(0)
+	fenceLen := 0
+	fenceStartLine := 0
 	prevHeading := 1
 	for i := fmEnd + 1; i < len(lines); i++ {
 		lineNo := i + 1
 		line := lines[i]
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "````") {
-			tick := "```"
-			if strings.HasPrefix(trimmed, "````") {
-				tick = "````"
-			}
+		if m := fenceRE.FindStringSubmatch(trimmed); m != nil {
+			marker, rest := m[1], strings.TrimSpace(m[2])
 			if !inFence {
 				inFence = true
-				fenceChar = tick
-				lang := strings.TrimSpace(strings.TrimPrefix(trimmed, tick))
-				if lang == "" {
+				fenceChar = marker[0]
+				fenceLen = len(marker)
+				fenceStartLine = lineNo
+				if rest == "" {
 					t.Errorf("%s:%d: fenced code block must declare a language", path, lineNo)
 				}
-			} else if strings.HasPrefix(trimmed, fenceChar) && strings.TrimSpace(strings.TrimPrefix(trimmed, fenceChar)) == "" {
+			} else if marker[0] == fenceChar && len(marker) >= fenceLen && rest == "" {
 				inFence = false
-				fenceChar = ""
+				fenceChar = 0
+				fenceLen = 0
 			}
 			continue
 		}
@@ -148,20 +158,24 @@ func checkDocPage(t *testing.T, path, content string) {
 			}
 			prevHeading = lvl
 		}
+		prose := inlineCodeRE.ReplaceAllString(line, "")
 		if strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|") {
-			cols := strings.Count(trimmed, "|") - 1
+			noEscaped := strings.ReplaceAll(strings.TrimSpace(prose), `\|`, "")
+			cols := strings.Count(noEscaped, "|") - 1
 			if cols > 4 {
 				t.Errorf("%s:%d: table has %d columns, max is 4", path, lineNo, cols)
 			}
 		}
-		if badLinkRE.MatchString(line) {
+		if badLinkRE.MatchString(prose) {
 			t.Errorf("%s:%d: link text must name the destination, not 'this link' or 'click here'", path, lineNo)
 		}
-		prose := inlineCodeRE.ReplaceAllString(line, "")
 		for _, re := range bannedProse {
 			if re.MatchString(prose) {
 				t.Errorf("%s:%d: forbidden term/word matching %s", path, lineNo, re.String())
 			}
 		}
+	}
+	if inFence {
+		t.Errorf("%s:%d: unclosed fenced code block", path, fenceStartLine)
 	}
 }

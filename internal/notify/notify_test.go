@@ -991,22 +991,34 @@ func TestNotifyConfigRedactsSecrets(t *testing.T) {
 	}
 	ch := Change{URL: cfg.URL, LinkBase: cfg.LinkBase}
 	var textBuf, jsonBuf bytes.Buffer
-	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("notify", "cfg", cfg, "change", ch)
-	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("notify", "cfg", cfg, "change", ch)
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("notify", "cfg", cfg, "cfgp", &cfg, "ch", ch, "chp", &ch, "list", []Change{ch})
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("notify", "cfg", cfg, "cfgp", &cfg, "ch", ch, "chp", &ch, "list", []Change{ch})
+	rawCfg, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCh, err := json.Marshal(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, out := range []string{
 		textBuf.String(),
 		jsonBuf.String(),
+		string(rawCfg),
+		string(rawCh),
 		fmt.Sprintf("%s %s", cfg, ch),
-		fmt.Sprintf("%v %v", cfg, ch),
-		fmt.Sprintf("%#v %#v", cfg, ch),
+		fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg),
+		fmt.Sprintf("%v %+v %#v", &cfg, &cfg, &cfg),
+		fmt.Sprintf("%v %+v %#v", ch, ch, ch),
+		fmt.Sprintf("%v %+v %#v", &ch, &ch, &ch),
 	} {
 		for _, sec := range []string{"secret-token-xyz", testSecret} {
 			if strings.Contains(out, sec) {
 				t.Errorf("secret %q leaked in output: %s", sec, out)
 			}
 		}
-		if !strings.Contains(out, "https://hooks.slack.com/…") {
-			t.Errorf("expected masked webhook URL in output: %s", out)
-		}
+	}
+	if !strings.Contains(textBuf.String(), "https://hooks.slack.com/…") {
+		t.Errorf("expected masked webhook URL in output: %s", textBuf.String())
 	}
 }

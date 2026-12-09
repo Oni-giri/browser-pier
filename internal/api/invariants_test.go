@@ -7,9 +7,11 @@ import (
 	"testing"
 )
 
-// TestVisualModeNeverTouchesCDP verifies that in Visual mode every CDP proxy
-// path, cdp-ticket endpoint, and API-mode page tool returns 409 and zero
-// requests reach /cdp/* on the browser control socket.
+// TestVisualModeNeverTouchesCDP verifies that in Visual mode every agent
+// CDP proxy path, cdp-ticket endpoint, and API-mode page tool returns 409 and
+// zero requests reach /cdp/* on the browser control socket. (The only narrow
+// Visual-mode CDP touch is internal/fillcheck's short-lived read-only check
+// during human-approved vault fills; see SPEC.md §3.)
 func TestVisualModeNeverTouchesCDP(t *testing.T) {
 	f := newFixture(t)
 	var cdpHits atomic.Int32
@@ -35,6 +37,8 @@ func TestVisualModeNeverTouchesCDP(t *testing.T) {
 		{http.MethodPost, "/api/sessions/" + visual.ID + "/navigate", `{"url":"https://example.com"}`},
 		{http.MethodPost, "/api/sessions/" + visual.ID + "/act", `{"steps":[{"action":"press","keys":"Enter"}]}`},
 		{http.MethodPost, "/api/sessions/" + visual.ID + "/wait", `{"text":"x"}`},
+		{http.MethodPost, "/api/sessions/" + visual.ID + "/extract", `{"schema":{"title":"h1"}}`},
+		{http.MethodGet, "/api/sessions/" + visual.ID + "/tabs", ""},
 		{http.MethodPost, "/api/sessions/" + visual.ID + "/tabs", `{"action":"list"}`},
 		{http.MethodPost, "/api/sessions/" + visual.ID + "/content", `{"format":"markdown"}`},
 	} {

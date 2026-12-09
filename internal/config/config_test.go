@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -212,26 +213,34 @@ func TestConfigRedactsSecrets(t *testing.T) {
 		TURNSecret:    "super-secret-turn-key",
 		TURNPassword:  "super-secret-turn-pw",
 		Vault: vault.Config{
-			URL:            "https://vault.example.com",
+			URL:            "https://vaultuser:vault-url-pw@vault.example.com",
 			Email:          "pier@example.com",
 			ClientID:       "user.22222222-2222-4222-8222-222222222222",
 			ClientSecret:   "super-secret-vault-client",
 			MasterPassword: "super-secret-vault-master",
 		},
 	}
-	secrets := []string{c.AdminPassword, c.TURNSecret, c.TURNPassword, c.Vault.ClientSecret, c.Vault.MasterPassword}
+	secrets := []string{
+		c.AdminPassword, c.TURNSecret, c.TURNPassword,
+		"vaultuser", "vault-url-pw", c.Vault.ClientSecret, c.Vault.MasterPassword,
+	}
 	var textBuf, jsonBuf bytes.Buffer
-	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("cfg", "config", c, "vault", c.Vault)
-	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("cfg", "config", c, "vault", c.Vault)
+	type wrap struct{ C Config }
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("cfg", "c", c, "p", &c, "list", []Config{c}, "wrap", wrap{c})
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("cfg", "c", c, "p", &c, "list", []Config{c}, "wrap", wrap{c})
+	rawJSON, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	outputs := []string{
 		textBuf.String(),
 		jsonBuf.String(),
+		string(rawJSON),
 		c.String(),
 		fmt.Sprintf("%v", c),
+		fmt.Sprintf("%+v", c),
 		fmt.Sprintf("%#v", c),
-		c.Vault.String(),
-		fmt.Sprintf("%v", c.Vault),
-		fmt.Sprintf("%#v", c.Vault),
+		fmt.Sprintf("%v %+v %#v", &c, &c, &c),
 	}
 	for _, out := range outputs {
 		for _, sec := range secrets {
@@ -239,9 +248,9 @@ func TestConfigRedactsSecrets(t *testing.T) {
 				t.Errorf("secret %q leaked in output: %s", sec, out)
 			}
 		}
-		if !strings.Contains(out, "[redacted]") {
-			t.Errorf("expected [redacted] marker in output: %s", out)
-		}
+	}
+	if !strings.Contains(textBuf.String(), "[redacted]") || !strings.Contains(c.String(), "[redacted]") {
+		t.Errorf("expected [redacted] marker in text/String output")
 	}
 }
 

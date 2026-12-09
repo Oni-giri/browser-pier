@@ -15,8 +15,8 @@ import (
 // URL and Secret are credentials: stored as they are (the secret is an
 // HMAC key, so it can't be hashed), never logged, never shown again.
 type config struct {
-	URL    string
-	Secret string // 64 hex characters, the HMAC key as ASCII
+	URL    string `json:"-"`
+	Secret string `json:"-"` // 64 hex characters, the HMAC key as ASCII
 	// On says which events are sent.
 	On map[Kind]bool
 	// LinkBase is the admin's "Address for links", used when

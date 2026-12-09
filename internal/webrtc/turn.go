@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 )
@@ -20,10 +22,11 @@ type TURN struct {
 	// Secret, if set, is the TURN REST API's shared secret (coturn's
 	// static-auth-secret): each viewer gets its own credentials, derived
 	// from it, that expire. The secret itself never leaves this process.
-	Secret string
+	Secret string `json:"-"`
 	// Username and Password are the one static login every viewer gets,
 	// for TURN services that offer nothing else. Unused with Secret.
-	Username, Password string
+	Username string
+	Password string `json:"-"`
 	// PeerIPs are this server's addresses as the TURN server reaches it,
 	// when they differ from the advertised ones: the orchestrator's
 	// address on the compose network, for the bundled coturn. They are
@@ -33,6 +36,33 @@ type TURN struct {
 
 // Enabled reports whether viewers are offered a TURN server.
 func (t TURN) Enabled() bool { return len(t.URLs) > 0 }
+
+func redactTURN(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+// LogValue redacts Secret and Password for slog.
+func (t TURN) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Any("urls", t.URLs),
+		slog.String("secret", redactTURN(t.Secret)),
+		slog.String("username", t.Username),
+		slog.String("password", redactTURN(t.Password)),
+		slog.Any("peer_ips", t.PeerIPs),
+	)
+}
+
+// String redacts Secret and Password in fmt formatting.
+func (t TURN) String() string {
+	return fmt.Sprintf("TURN{URLs:%q Secret:%q Username:%q Password:%q PeerIPs:%q}",
+		t.URLs, redactTURN(t.Secret), t.Username, redactTURN(t.Password), t.PeerIPs)
+}
+
+// GoString redacts Secret and Password in %#v formatting.
+func (t TURN) GoString() string { return t.String() }
 
 // ICEServer is one entry of RTCPeerConnection's iceServers, as the
 // browser takes it.

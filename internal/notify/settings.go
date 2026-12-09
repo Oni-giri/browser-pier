@@ -48,7 +48,7 @@ func (n *Notifier) View() View {
 type Change struct {
 	// URL is the webhook's; its masked form keeps the saved one, and ""
 	// removes it.
-	URL      string
+	URL      string `json:"-"`
 	On       map[Kind]bool
 	LinkBase string
 }

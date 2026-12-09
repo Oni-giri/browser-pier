@@ -79,13 +79,13 @@ type Profile struct {
 	// name or password, stored and shown to the admin as such (agents see
 	// only that a profile is proxied) and filled in only when the browser
 	// starts.
-	Proxy string
+	Proxy string `json:"-"`
 	// StickyToken is what StickyPlaceholder becomes in this profile's
 	// proxy: 8 characters from a-z0-9, given once (see Store.StickyToken)
 	// and changed only by Store.NewExit. It is as secret as the proxy's
 	// password: never log it, show it, or hand it to an agent. Update
 	// never changes it.
-	StickyToken   string
+	StickyToken   string `json:"-"`
 	HandoffPolicy HandoffPolicy
 	// TimeZone and Locale, when set, are used instead of the ones matching
 	// the exit location: an IANA zone such as Europe/Berlin and a BCP 47
@@ -167,10 +167,13 @@ func redactProxy(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return "[redacted]"
 	}
-	return u.Redacted()
+	if u.User != nil {
+		return u.Scheme + "://[redacted]@" + u.Host
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // LogValue redacts Proxy credentials and StickyToken for slog.

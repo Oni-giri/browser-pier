@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -234,7 +235,8 @@ func TestNoUploadsWithoutAFilesStore(t *testing.T) {
 }
 
 // TestAllowedMethodsIsAClosedSet pins AllowedMethods() and
-// ContentAllowedMethods() as closed sets and forbids any *.enable method.
+// ContentAllowedMethods() as closed sets, keeps SPEC.md's list in sync,
+// and forbids any *.enable method.
 func TestAllowedMethodsIsAClosedSet(t *testing.T) {
 	wantTools := []string{
 		"Accessibility.getFullAXTree", "Accessibility.getPartialAXTree",
@@ -267,5 +269,28 @@ func TestAllowedMethodsIsAClosedSet(t *testing.T) {
 	}
 	if !slices.Contains(gotTools, "DOM.setFileInputFiles") || slices.Contains(gotContent, "DOM.setFileInputFiles") {
 		t.Error("DOM.setFileInputFiles belongs to the tools' allow-list only")
+	}
+
+	// Keep SPEC.md §8's allow-list in sync with AllowedMethods().
+	spec, err := os.ReadFile("../../SPEC.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line string
+	for _, l := range strings.Split(string(spec), "\n") {
+		if strings.HasPrefix(l, "- **The tools' allow-list**") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatal("SPEC.md has no line starting with - **The tools' allow-list**")
+	}
+	var listed []string
+	for _, m := range regexp.MustCompile("`([A-Z][A-Za-z]+\\.[a-z][A-Za-z]+)`").FindAllStringSubmatch(line, -1) {
+		listed = append(listed, m[1])
+	}
+	slices.Sort(listed)
+	if !slices.Equal(listed, gotTools) {
+		t.Errorf("SPEC.md lists %v\nAllowedMethods() is %v", listed, gotTools)
 	}
 }

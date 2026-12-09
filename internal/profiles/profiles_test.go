@@ -3,6 +3,7 @@ package profiles
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -391,26 +392,42 @@ func TestCreateWithImportState(t *testing.T) {
 }
 
 func TestProfileRedactsProxyCredentials(t *testing.T) {
-	p := New("work")
-	p.Proxy = "socks5://proxyuser:proxypassword123@proxy.example.com:1080"
-	p.StickyToken = "abc12345"
-	var textBuf, jsonBuf bytes.Buffer
-	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("profile", "profile", p)
-	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("profile", "profile", p)
-	for _, out := range []string{
-		textBuf.String(),
-		jsonBuf.String(),
-		p.String(),
-		fmt.Sprintf("%v", p),
-		fmt.Sprintf("%#v", p),
-	} {
-		for _, sec := range []string{"proxypassword123", "abc12345"} {
-			if strings.Contains(out, sec) {
-				t.Errorf("secret %q leaked in output: %s", sec, out)
+	proxies := []struct {
+		raw      string
+		wantHost string
+	}{
+		{"socks5://proxyuser:proxypassword123@proxy.example.com:1080", "proxy.example.com:1080"},
+		{"proxyuser:proxypassword123@proxy.example.com:1080", ""},
+	}
+	for _, tc := range proxies {
+		p := New("work")
+		p.Proxy = tc.raw
+		p.StickyToken = "abc12345"
+		var textBuf, jsonBuf bytes.Buffer
+		slog.New(slog.NewTextHandler(&textBuf, nil)).Info("profile", "p", p, "ptr", &p, "list", []Profile{p})
+		slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("profile", "p", p, "ptr", &p, "list", []Profile{p})
+		rawJSON, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, out := range []string{
+			textBuf.String(),
+			jsonBuf.String(),
+			string(rawJSON),
+			p.String(),
+			fmt.Sprintf("%v", p),
+			fmt.Sprintf("%+v", p),
+			fmt.Sprintf("%#v", p),
+			fmt.Sprintf("%v %+v %#v", &p, &p, &p),
+		} {
+			for _, sec := range []string{"proxyuser", "proxypassword123", "abc12345"} {
+				if strings.Contains(out, sec) {
+					t.Errorf("proxy %q: secret %q leaked in output: %s", tc.raw, sec, out)
+				}
 			}
 		}
-		if !strings.Contains(out, "proxy.example.com:1080") {
-			t.Errorf("expected redacted proxy host in output: %s", out)
+		if tc.wantHost != "" && !strings.Contains(p.String(), tc.wantHost) {
+			t.Errorf("proxy %q: expected host %q in %s", tc.raw, tc.wantHost, p.String())
 		}
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -17,8 +18,9 @@ func repoRoot(t *testing.T) string {
 	return filepath.Join("..", "..")
 }
 
-// TestDockerTestsCarryBuildTag ensures every *_docker_test.go file declares
-// `//go:build docker` so `make test` stays fast and Docker-free.
+// TestDockerTestsCarryBuildTag ensures every docker_test.go and
+// *_docker_test.go file requires the `docker` build tag so `make test` stays
+// fast and Docker-free.
 func TestDockerTestsCarryBuildTag(t *testing.T) {
 	root := repoRoot(t)
 	var checked int
@@ -32,7 +34,9 @@ func TestDockerTestsCarryBuildTag(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), "_docker_test.go") {
+		isDockerFile := strings.HasSuffix(d.Name(), "_docker_test.go") ||
+			(d.Name() == "docker_test.go" && filepath.Base(filepath.Dir(path)) != "docker")
+		if !isDockerFile {
 			return nil
 		}
 		checked++
@@ -41,8 +45,14 @@ func TestDockerTestsCarryBuildTag(t *testing.T) {
 			t.Fatal(err)
 		}
 		first := strings.SplitN(strings.TrimLeft(string(b), "\r\n\t "), "\n", 2)[0]
-		if !strings.HasPrefix(first, "//go:build ") || !strings.Contains(first, "docker") {
-			t.Errorf("%s: first line %q must declare //go:build docker", path, first)
+		expr, err := constraint.Parse(strings.TrimRight(first, "\r"))
+		if err != nil {
+			t.Errorf("%s: first line %q is not a valid //go:build constraint: %v", path, first, err)
+			return nil
+		}
+		// Must not be selected without the docker tag (rejects //go:build !docker, etc.).
+		if expr.Eval(func(tag string) bool { return tag != "docker" }) {
+			t.Errorf("%s: constraint %q allows building without the docker tag", path, first)
 		}
 		return nil
 	})
@@ -50,7 +60,7 @@ func TestDockerTestsCarryBuildTag(t *testing.T) {
 		t.Fatal(err)
 	}
 	if checked == 0 {
-		t.Fatal("found no *_docker_test.go files")
+		t.Fatal("found no docker test files")
 	}
 }
 
