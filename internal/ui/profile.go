@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/handoff"
+	"github.com/Oni-giri/browser-pier/internal/profiles"
 	"github.com/Oni-giri/browser-pier/internal/recording"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
@@ -24,7 +25,12 @@ type profilePageData struct {
 	// it has more; LastRun the last kept run, while the browser is stopped.
 	Log     []sessions.Activity
 	LogMore bool
-	LastRun *sessions.Run
+	// Refusals are the running browser's refusals, for the Activity
+	// panel only: read on the profile page and its refresh (loadRefusals).
+	Refusals refusalsView
+	LastRun  *sessions.Run
+	// LastRunRec is the player of the last kept run's recording, if any.
+	LastRunRec string
 	// StartNow: the page was opened right after creating the profile, to
 	// log in; it starts the browser itself.
 	StartNow bool
@@ -37,17 +43,73 @@ type profilePageData struct {
 	// RetentionDays how long they are kept.
 	Recordings    []recordingRow
 	RetentionDays int
-	// Captures are the profile's agent sound captures, newest first.
-	Captures []captureRow
+	// Captures are the profile's agent sound and video+sound captures, newest first.
+	Captures      []captureRow
+	CaptureVideo  bool
+	CaptureRegion string
 	// liveRec is the live session's recording so far, for LogLink.
 	liveRec *recording.Index
 	// Losing: the session may be recorded, but nothing is kept for now.
 	Losing bool
+	// Login is the profile's vault login, nil when no vault can be set up.
+	Login *loginStatus
+	// Vault is the profile's standing approvals and fill history, nil
+	// when it has neither and no login (vaultActivity).
+	Vault *vaultActivity
+}
+
+// vaultActivity is what the profile's page shows of vault fills: its
+// standing approvals, which the admin can revoke, and its fill history.
+type vaultActivity struct {
+	Standing []handoff.StandingApproval
+	Fills    []handoff.FillRecord
+	// Paused: the profile's handoff policy is Full sign-in, under which
+	// no standing approval fills.
+	Paused bool
+}
+
+// vaultActivity reads what the profile's page shows of vault fills: nil
+// when no vault can be set up, or the profile has no login, no standing
+// approval and no fill in its history, so profiles that don't use the
+// vault stay uncluttered.
+func (u *UI) vaultActivity(ctx context.Context, p profiles.Profile, login *loginStatus) *vaultActivity {
+	if login == nil {
+		return nil
+	}
+	v := &vaultActivity{Paused: p.HandoffPolicy == profiles.PolicySignIn}
+	var err error
+	if v.Standing, err = u.handoffs.StandingApprovals(ctx, p.Name); err != nil {
+		u.log.Warn("reading a profile's standing approvals", "profile", p.Name, "err", err)
+	}
+	if v.Fills, err = u.handoffs.FillHistory(ctx, p.Name); err != nil {
+		u.log.Warn("reading a profile's fill history", "profile", p.Name, "err", err)
+	}
+	if login.Link == nil && len(v.Standing) == 0 && len(v.Fills) == 0 {
+		return nil
+	}
+	return v
+}
+
+// revokeStanding deletes one of a profile's standing approvals: the
+// agent's next request for that field on that page asks the admin again.
+func (u *UI) revokeStanding(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	back := "/profiles/" + url.PathEscape(name)
+	err := u.handoffs.RevokeStanding(r.Context(), name, r.PathValue("id"))
+	switch {
+	case errors.Is(err, handoff.ErrNotFound):
+		done(w, r, back, "That standing approval had already gone", true)
+	case err != nil:
+		u.log.Error("revoking a standing approval", "profile", name, "err", err)
+		done(w, r, back, "Couldn't revoke the standing approval", true)
+	default:
+		done(w, r, back, "Standing approval revoked: the agent will ask again", false)
+	}
 }
 
 // LogLink is the player at the moment of an agent log entry, while the
-// live session's recording covers it; "" otherwise. A kept run (PROJ-158)
-// has none: after a stop the player stands alone.
+// live session's recording covers it; "" otherwise. A kept run's entries
+// link to its own recording on the log page.
 func (d profilePageData) LogLink(at time.Time) string { return recordingAt(d.Name, d.liveRec, at) }
 
 // recordingAt is the player of profile's recording ix at the moment at,
@@ -128,7 +190,9 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 			mem[b.Profile] = b.Bytes
 		}
 	}
-	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name), Captures: u.captures(name)}
+	d := profilePageData{profileView: u.view(r, p, last, asks, mem), Recordings: u.recordings(name), Captures: u.captures(name),
+		Login: u.loginStatus(ctx, name, false)}
+	d.Vault = u.vaultActivity(ctx, p, d.Login)
 	if u.o.Recordings != nil {
 		d.RetentionDays = int(u.o.Recordings.Limits().Retention / (24 * time.Hour))
 		if d.Live() {
@@ -143,10 +207,23 @@ func (u *UI) profileData(ctx context.Context, r *http.Request, name string) (pro
 		if d.Session.BlockAds {
 			d.Blocked, d.BlockedRead = u.m.Blocked(ctx, name)
 		}
+		if info, ok := u.m.CaptureStatus(d.Session.ID); ok && info.Video {
+			d.CaptureVideo = true
+			if info.Region != nil {
+				d.CaptureRegion = fmt.Sprintf("%d×%d", info.Region.W, info.Region.H)
+			} else {
+				d.CaptureRegion = "Full screen"
+			}
+		}
 	}
 	if !d.Live() {
 		if run, ok := u.m.LastRun(name); ok {
 			d.LastRun = &run
+			if u.o.Recordings != nil {
+				if _, err := u.o.Recordings.Get(name, run.SessionID); err == nil {
+					d.LastRunRec = "/profiles/" + url.PathEscape(name) + "/recordings/" + run.SessionID
+				}
+			}
 		}
 	}
 	return d, true
@@ -159,6 +236,7 @@ func (u *UI) profilePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.StartNow = r.URL.Query().Get("start") == "1" && !d.Live()
+	u.loadRefusals(r.Context(), &d)
 	u.render(w, r, http.StatusOK, "profile", d.Name, "profiles", d)
 }
 
@@ -169,6 +247,7 @@ func (u *UI) profileSide(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	u.loadRefusals(r.Context(), &d)
 	if r.Header.Get("HX-Request") == "true" {
 		u.fragment(w, http.StatusOK, "profile", "side-poll", d)
 		return

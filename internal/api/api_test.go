@@ -99,8 +99,21 @@ func (b *browser) handler() http.Handler {
 				return
 			}
 			var call struct {
-				ID     int64  `json:"id"`
-				Method string `json:"method"`
+				ID     int64           `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if typ == websocket.MessageText && json.Unmarshal(msg, &call) == nil && call.Method == "Test.echo" {
+				// Its params back as its result, as JSON (the relay's tests).
+				out, _ := json.Marshal(map[string]any{"id": call.ID, "result": call.Params})
+				_ = conn.Write(r.Context(), typ, out)
+				continue
+			}
+			if typ == websocket.MessageText && json.Unmarshal(msg, &call) == nil && call.Method == "Test.big" {
+				var n int
+				_ = json.Unmarshal(call.Params, &n)
+				_ = conn.Write(r.Context(), typ, []byte(`"`+strings.Repeat("x", n)+`"`))
+				continue
 			}
 			if json.Unmarshal(msg, &call) == nil && call.Method != "" {
 				b.mu.Lock()
@@ -538,6 +551,23 @@ func TestProfiles(t *testing.T) {
 	f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "strict", "handoff_policy": "signin"}`, &p)
 	if p.HandoffPolicy != "signin" {
 		t.Fatalf("an agent couldn't raise the handoff policy: %s", p.HandoffPolicy)
+	}
+	// An agent may choose a profile's default pace either way: human
+	// unless it says.
+	if p.Pace != "human" {
+		t.Fatalf("a new profile's pace is %q, want human", p.Pace)
+	}
+	if code := f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "quick", "pace": "instant"}`, &p); code != http.StatusCreated || p.Pace != "instant" {
+		t.Fatalf("pace instant: %d %+v", code, p)
+	}
+	if code := f.call(f.all, http.MethodPost, "/api/profiles", `{"name": "slow", "pace": "slow"}`, nil); code != http.StatusBadRequest {
+		t.Fatalf("pace slow: %d, want 400", code)
+	}
+	f.call(f.all, http.MethodGet, "/api/profiles", "", &list)
+	for _, lp := range list.Profiles {
+		if lp.Name == "quick" && lp.Pace != "instant" {
+			t.Fatalf("listed with pace %q", lp.Pace)
+		}
 	}
 }
 

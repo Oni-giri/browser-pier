@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -23,14 +24,15 @@ const maxDOMNodes = 60000
 
 // Tiers, in the order the snapshot's budget is spent.
 const (
-	tierModal = iota // inside an open modal
+	tierModal   = iota // inside an open modal
+	tierOverlay        // in a position:fixed box or an open popover (overlayBoxes)
 	tierViewport
 	tierMain
 	tierRest
 	nTiers
 )
 
-var tierNames = [nTiers]string{"in the open dialog", "in view", "in the main content", "elsewhere"}
+var tierNames = [nTiers]string{"in the open dialog", "on top of the page", "in view", "in the main content", "elsewhere"}
 
 // item is one line of a page read: a control, an iframe marker or a run
 // of text.
@@ -54,6 +56,22 @@ type item struct {
 	parent int
 	// key is itemKey's, once worked out for a kept list (compact).
 	key uint64
+	// in is the same-process iframe document the item is in, nil for the
+	// top document; sub, on an iframe's line, is the document of it that
+	// was read, nil if it wasn't (out of process, past the bounds).
+	in, sub *subDoc
+}
+
+// subDoc is a same-process iframe's document that a page read read: its
+// frame and document, and how it is reached from the top document.
+type subDoc struct {
+	id, loader string
+	// owner is the iframe element showing it, in parent's document (nil:
+	// the top document); owners the path of such elements from the top
+	// document down, as refKey.owners holds it.
+	owner  int64
+	owners string
+	parent *subDoc
 }
 
 // group is a navigation landmark or a menu.
@@ -80,6 +98,18 @@ type page struct {
 	axRead bool
 	// cf is set when the page is a Cloudflare challenge (PROJ-120).
 	cf *cfInfo
+	// live lists the documents the tab's frames showed as it was read,
+	// whose refs stay (refs.dropStale).
+	live []string
+}
+
+// key is the ref key of node backend in document fd of the page (nil:
+// its top document).
+func (p *page) key(target string, fd *subDoc, backend int64) refKey {
+	if fd == nil {
+		return refKey{target: target, frame: p.frame, loader: p.loader, backend: backend}
+	}
+	return refKey{target: target, frame: fd.id, loader: fd.loader, backend: backend, owners: fd.owners}
 }
 
 // controlRoles are the AX roles shown as controls, with a ref.
@@ -94,8 +124,12 @@ var controlRoles = map[string]bool{
 // snapshotStyles are the computed styles asked of DOMSnapshot.captureSnapshot, in order:
 // display and visibility first, as dom.shown expects; pointer-events and
 // z-index tell an iframe that clicks would land on (see markCovered);
-// cursor tells a control built from a div (styleCursor, findGenerics).
-var snapshotStyles = []string{"display", "visibility", "pointer-events", "z-index", "cursor"}
+// cursor tells a control built from a div (styleCursor, findGenerics);
+// position finds a box fixed on top of the page (overlayBoxes).
+var snapshotStyles = []string{"display", "visibility", "pointer-events", "z-index", "cursor", "position"}
+
+// stylePosition is position's place in snapshotStyles.
+const stylePosition = 5
 
 type rareStrings struct {
 	Index []int `json:"index"`
@@ -112,42 +146,48 @@ type rareInts struct {
 }
 
 type domSnapshot struct {
-	Documents []struct {
-		DocumentURL int `json:"documentURL"`
-		BaseURL     int `json:"baseURL"`
-		Title       int `json:"title"`
-		FrameID     int `json:"frameId"`
-		Nodes       struct {
-			ParentIndex          []int       `json:"parentIndex"`
-			NodeType             []int       `json:"nodeType"`
-			NodeName             []int       `json:"nodeName"`
-			NodeValue            []int       `json:"nodeValue"`
-			BackendNodeID        []int64     `json:"backendNodeId"`
-			Attributes           [][]int     `json:"attributes"`
-			InputValue           rareStrings `json:"inputValue"`
-			TextValue            rareStrings `json:"textValue"`
-			InputChecked         rareBools   `json:"inputChecked"`
-			OptionSelected       rareBools   `json:"optionSelected"`
-			ContentDocumentIndex rareInts    `json:"contentDocumentIndex"`
-		} `json:"nodes"`
-		Layout struct {
-			NodeIndex []int        `json:"nodeIndex"`
-			Styles    [][]int      `json:"styles"`
-			Bounds    [][4]float64 `json:"bounds"`
-			// PaintOrders is each layout node's paint layer, in the order
-			// layers are painted (includePaintOrder): nodes of one layer
-			// share it.
-			PaintOrders []int `json:"paintOrders"`
-		} `json:"layout"`
-		ScrollOffsetX float64 `json:"scrollOffsetX"`
-		ScrollOffsetY float64 `json:"scrollOffsetY"`
-	} `json:"documents"`
-	Strings []string `json:"strings"`
+	Documents []snapDoc `json:"documents"`
+	Strings   []string  `json:"strings"`
 }
 
-// dom is the top document of a DOM snapshot, indexed.
+// snapDoc is one document of a DOM snapshot: the top document first, then
+// those of the iframes in the page's process (contentDocumentIndex).
+type snapDoc struct {
+	DocumentURL int `json:"documentURL"`
+	BaseURL     int `json:"baseURL"`
+	Title       int `json:"title"`
+	FrameID     int `json:"frameId"`
+	Nodes       struct {
+		ParentIndex          []int       `json:"parentIndex"`
+		NodeType             []int       `json:"nodeType"`
+		NodeName             []int       `json:"nodeName"`
+		NodeValue            []int       `json:"nodeValue"`
+		BackendNodeID        []int64     `json:"backendNodeId"`
+		Attributes           [][]int     `json:"attributes"`
+		InputValue           rareStrings `json:"inputValue"`
+		TextValue            rareStrings `json:"textValue"`
+		InputChecked         rareBools   `json:"inputChecked"`
+		OptionSelected       rareBools   `json:"optionSelected"`
+		ContentDocumentIndex rareInts    `json:"contentDocumentIndex"`
+	} `json:"nodes"`
+	Layout struct {
+		NodeIndex []int        `json:"nodeIndex"`
+		Styles    [][]int      `json:"styles"`
+		Bounds    [][4]float64 `json:"bounds"`
+		// PaintOrders is each layout node's paint layer, in the order
+		// layers are painted (includePaintOrder): nodes of one layer
+		// share it.
+		PaintOrders []int `json:"paintOrders"`
+	} `json:"layout"`
+	ScrollOffsetX float64 `json:"scrollOffsetX"`
+	ScrollOffsetY float64 `json:"scrollOffsetY"`
+}
+
+// dom is one document of a DOM snapshot, indexed: the top document
+// (indexDOM) or a same-process iframe's (indexDoc).
 type dom struct {
 	s      *domSnapshot
+	di     int           // the document's index in s.Documents
 	byBack map[int64]int // backend node ID → node index
 	layout map[int]int   // node index → layout index
 	values map[int]string
@@ -235,9 +275,15 @@ func (d *dom) str(i int) string {
 	return d.s.Strings[i]
 }
 
-func indexDOM(s *domSnapshot) *dom {
-	doc := &s.Documents[0]
-	d := &dom{s: s, byBack: map[int64]int{}, layout: map[int]int{}, values: map[int]string{},
+// doc is the document d indexes.
+func (d *dom) doc() *snapDoc { return &d.s.Documents[d.di] }
+
+func indexDOM(s *domSnapshot) *dom { return indexDoc(s, 0) }
+
+// indexDoc indexes document di of a snapshot.
+func indexDoc(s *domSnapshot, di int) *dom {
+	doc := &s.Documents[di]
+	d := &dom{s: s, di: di, byBack: map[int64]int{}, layout: map[int]int{}, values: map[int]string{},
 		texts: map[int]string{}, check: map[int]bool{}, sel: map[int]bool{}, sub: map[int]int{},
 		valueIdx: map[int]int{}, text: map[int]string{}, blocks: make([]int32, len(doc.Nodes.ParentIndex)),
 		secrets: map[[6]int]bool{}, secretPart: map[[2]int]bool{}}
@@ -269,7 +315,7 @@ func indexDOM(s *domSnapshot) *dom {
 	return d
 }
 
-func (d *dom) name(i int) string { return d.str(d.s.Documents[0].Nodes.NodeName[i]) }
+func (d *dom) name(i int) string { return d.str(d.doc().Nodes.NodeName[i]) }
 
 func (d *dom) attr(i int, key string) (string, bool) {
 	idx := d.attrIdx(i, key)
@@ -278,7 +324,7 @@ func (d *dom) attr(i int, key string) (string, bool) {
 
 // attrIdx is the string index of node i's attribute key, -1 if it has none.
 func (d *dom) attrIdx(i int, key string) int {
-	attrs := d.s.Documents[0].Nodes.Attributes
+	attrs := d.doc().Nodes.Attributes
 	if i >= len(attrs) {
 		return -1
 	}
@@ -291,7 +337,7 @@ func (d *dom) attrIdx(i int, key string) int {
 	return -1
 }
 
-func (d *dom) parent(i int) int { return d.s.Documents[0].Nodes.ParentIndex[i] }
+func (d *dom) parent(i int) int { return d.doc().Nodes.ParentIndex[i] }
 
 // shown reports whether node i is laid out, not display:none or
 // visibility:hidden, with a non-zero box; and its bounds if so.
@@ -300,7 +346,7 @@ func (d *dom) shown(i int) (box [4]float64, ok bool) {
 	if !ok {
 		return box, false // display:none, or under it
 	}
-	l := d.s.Documents[0].Layout
+	l := d.doc().Layout
 	if li < len(l.Styles) {
 		st := l.Styles[li]
 		if len(st) > 0 && d.str(st[0]) == "none" {
@@ -328,7 +374,7 @@ func (d *dom) display(i int) string {
 	if !ok {
 		return ""
 	}
-	if st := d.s.Documents[0].Layout.Styles; li < len(st) && len(st[li]) > 0 {
+	if st := d.doc().Layout.Styles; li < len(st) && len(st[li]) > 0 {
 		return d.str(st[li][0])
 	}
 	return ""
@@ -353,7 +399,7 @@ func (d *dom) blockOf(i int) int {
 			found = int(d.blocks[p]) - 1
 			break
 		}
-		if d.s.Documents[0].Nodes.NodeType[p] == 1 {
+		if d.doc().Nodes.NodeType[p] == 1 {
 			if disp := d.display(p); disp != "" && disp != "inline" && disp != "contents" {
 				found = p
 				break
@@ -510,8 +556,22 @@ var errBusy = &Error{Status: http.StatusServiceUnavailable, Msg: "BrowserPier is
 // every session's snapshots, finds and content calls, waiting at most
 // readWait (or the call's shorter slotWait); release gives it back. Hold
 // it for as long as the page's answer is held in memory, rendering
-// included.
+// included. A watch's read takes one only if it is free and the other
+// isn't taken either, so a watch never holds the last slot an agent's
+// call could have had: else it is busy at once.
 func (c *call) readSlot(ctx context.Context) (release func(), err error) {
+	if c.watch {
+		select {
+		case c.t.reads <- struct{}{}:
+		default:
+			return nil, errBusy
+		}
+		if len(c.t.reads) > 1 {
+			<-c.t.reads
+			return nil, errBusy
+		}
+		return func() { <-c.t.reads }, nil
+	}
 	d := c.t.readWait
 	if c.slotWait > 0 {
 		d = min(d, c.slotWait)
@@ -554,10 +614,21 @@ func (c *call) readDOM(ctx context.Context) (*dom, error) {
 
 // readAX takes the accessibility tree of the target's top frame.
 func (c *call) readAX(ctx context.Context) ([]axNode, error) {
+	return c.readFrameAX(ctx, "")
+}
+
+// readFrameAX takes the accessibility tree of one frame's document, the
+// top frame's when frameID is "". The browser gives only that document's
+// nodes: an iframe in it is one node.
+func (c *call) readFrameAX(ctx context.Context, frameID string) ([]axNode, error) {
+	var params map[string]any
+	if frameID != "" {
+		params = map[string]any{"frameId": frameID}
+	}
 	var r struct {
 		Nodes []axNode `json:"nodes"`
 	}
-	if err := c.renderer(ctx, c.t.slow, "Accessibility.getFullAXTree", nil, &r); err != nil {
+	if err := c.renderer(ctx, c.t.slow, "Accessibility.getFullAXTree", params, &r); err != nil {
 		if errors.Is(err, cdp.ErrTooLarge) {
 			return nil, errTooLarge
 		}
@@ -589,7 +660,8 @@ func (c *call) info(ctx context.Context) (pageInfo, error) {
 }
 
 // read reads the active tab: the DOM snapshot first, then, unless the page
-// is past the size cap, the AX tree, joined on backend node IDs.
+// is past the size cap, the AX tree, joined on backend node IDs, with the
+// shown iframes in the page's process read in their place (joinFrames).
 func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 	release, err := c.readSlot(ctx)
 	if err != nil {
@@ -604,9 +676,19 @@ func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &page{url: pi.URL, title: pi.Title, frame: c.frame, loader: c.loader, cf: pi.CF}
+	p := &page{url: pi.URL, title: pi.Title, frame: c.frame, loader: c.loader, cf: pi.CF, live: []string{c.loader}}
+	var loaders map[string]string
+	if len(d.s.Documents) > 1 {
+		// Iframes in the page's process: their frames' documents, for
+		// reading them and keeping their refs.
+		tree, err := c.frames(ctx, c.tgt)
+		if err != nil {
+			return nil, err
+		}
+		loaders, p.live = tree.loaders(), tree.live()
+	}
 	view := [4]float64{pi.X, pi.Y, pi.W, pi.H}
-	if len(d.s.Documents[0].Nodes.BackendNodeID) > maxDOMNodes {
+	if len(d.doc().Nodes.BackendNodeID) > maxDOMNodes {
 		if needAX {
 			return nil, errTooLarge
 		}
@@ -622,7 +704,7 @@ func (c *call) read(ctx context.Context, needAX bool) (*page, error) {
 		return nil, err
 	}
 	p.axRead = true
-	p.items, p.groups, p.textCut, err = join(ctx, nodes, d, view)
+	p.items, p.groups, p.textCut, err = joinFrames(ctx, nodes, d, view, loaders, c.readFrameAX)
 	if err == nil {
 		c.resolveFrameOrigins(ctx, p.items)
 		err = ctx.Err()
@@ -721,6 +803,61 @@ func (c *call) resolveFrames(ctx context.Context, frames []frameRef) {
 	}
 }
 
+// Caps on the overlay tier, so a page whose CSS fixes everything in place
+// can't take the budget ahead of what is in view: a box's first few
+// controls, and so many in all. Past them, a control is in the tier it
+// would be in otherwise, listed once all the same.
+const (
+	maxOverlayPerBox = 8
+	maxOverlay       = 16
+)
+
+// overlayBoxes finds, in one pass over the DOM snapshot (a parent comes
+// before its children), the box on top of the page that each node is in:
+// an element with position:fixed, or an open popover (a closed one isn't
+// laid out). A node's entry is its box's index + 1; 0 or less for none.
+// A cookie bar or a chat prompt is such a box, often at the end of the
+// document, where a long page's budget would never reach it. A fixed
+// header or navigation isn't (it would come first on every page): nothing
+// inside <header>, <nav> or an element whose role is banner or navigation
+// is in a box, whatever its position. position:sticky isn't fixed.
+func overlayBoxes(d *dom) []int32 {
+	nodes := d.doc().Nodes
+	in := make([]int32, len(nodes.ParentIndex))
+	for i, p := range nodes.ParentIndex {
+		if p >= 0 && p < i {
+			in[i] = in[p]
+		}
+		if in[i] < 0 || i >= len(nodes.NodeType) || nodes.NodeType[i] != 1 {
+			continue
+		}
+		tag := localName(d.name(i))
+		role, _ := d.attr(i, "role")
+		switch {
+		case tag == "header" || tag == "nav" || barRole(firstToken(cutBytes(role, 64))):
+			in[i] = -1
+		case in[i] == 0 && (d.style(i, stylePosition) == "fixed" || d.attrIdx(i, "popover") >= 0):
+			if _, ok := d.shown(i); ok {
+				in[i] = int32(i) + 1
+			}
+		}
+	}
+	return in
+}
+
+// barRole reports whether an element with role r is a page's banner or
+// navigation, which the overlay tier leaves out.
+func barRole(r string) bool { return r == "banner" || r == "navigation" }
+
+// firstToken is a role attribute's first token, in lower case: the role
+// the browser uses when it knows it.
+func firstToken(s string) string {
+	if f := strings.Fields(s); len(f) > 0 {
+		return strings.ToLower(f[0])
+	}
+	return ""
+}
+
 func intersects(box, view [4]float64) bool {
 	return box[0] < view[0]+view[2] && box[0]+box[2] > view[0] && box[1] < view[1]+view[3] && box[1]+box[3] > view[1]
 }
@@ -739,38 +876,157 @@ func intersects(box, view [4]float64) bool {
 // and names from aria-label, aria-labelledby (even to a hidden node), alt,
 // title and placeholder. That kept text is contained, not filtered: it is
 // fenced and capped like the rest.
+//
+// join reads the top document alone: each iframe is one line, not read.
 func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item, map[int]*group, bool, error) {
+	return joinFrames(ctx, nodes, d, view, nil, nil)
+}
+
+// Bounds on the iframes one page read reads, besides maxDOMNodes for all
+// its documents together, as page_content bounds them by its node cap:
+// each costs a call for its AX tree, and nesting is followed so deep.
+const (
+	maxReadFrames = 16
+	maxFrameDepth = 4
+)
+
+// axFetch reads the AX tree of a frame's document (readFrameAX).
+type axFetch func(ctx context.Context, frameID string) ([]axNode, error)
+
+// joinFrames is join, with each shown iframe whose document is in the
+// page's process (in the DOM snapshot: same origin, srcdoc, about:blank,
+// most same-site frames) read in its place, nested ones too: its AX tree
+// is fetched by its frame ID (fetch), and walked by the same rules, its
+// items marked as in it (item.in) right after its iframe's line. A frame
+// is read only while its frame tree entry (loaders: frame ID to document)
+// is known, within maxReadFrames, maxFrameDepth and, for all the
+// documents read, maxDOMNodes (a frame whose AX tree can't be had counts
+// against maxReadFrames too); past them, or out of process, an iframe
+// stays one line. Every document shares the page's text budget, its tiers
+// and its overlay caps: boxes are translated into the top view (frameView).
+func joinFrames(ctx context.Context, nodes []axNode, d *dom, view [4]float64, loaders map[string]string, fetch axFetch) ([]item, map[int]*group, bool, error) {
+	j := &joiner{ctx: ctx, fetch: fetch, loaders: loaders, groups: map[int]*group{}, runs: map[runKey]*run{},
+		budget: textBudget{left: maxPageText}, perBox: map[boxKey]int{}, nodes: len(d.doc().Nodes.ParentIndex),
+		seen: map[int]bool{d.di: true}}
+	j.doc(nodes, d, nil, place{tier: tierRest, view: view, hasView: true}, 0)
+	if j.stop != nil {
+		return nil, nil, false, j.stop
+	}
+	out := j.out
+	for _, r := range j.all {
+		if r.gen > 0 && fitsLine(out[r.gen-1].name) {
+			continue // the generic's line says it all
+		}
+		out[r.at].text = r.String()
+	}
+	out = slices.DeleteFunc(out, func(it item) bool { return !it.control && !it.iframe && it.text == "" })
+	cut := j.budget.cut
+	for _, dr := range j.docs {
+		markCovered(out, dr.d, dr.fd)
+		cut = cut || dr.d.cut
+	}
+	out = dropLabelEchoes(out)
+	for _, dr := range j.docs {
+		linkParents(out, dr.d, dr.fd)
+	}
+	return out, j.groups, cut, nil
+}
+
+// joiner is one page read's walk over its documents.
+type joiner struct {
+	ctx     context.Context
+	fetch   axFetch
+	loaders map[string]string
+	out     []item
+	groups  map[int]*group
+	// Runs are keyed by their document, their block (or label), and the
+	// generic control they are in (its item's index + 1; 0 for none).
+	runs     map[runKey]*run
+	all      []*run
+	budget   textBudget
+	perBox   map[boxKey]int
+	overlays int
+	visited  int
+	stop     error
+	// frames and nodes count the iframes' documents read and the DOM
+	// nodes of every document read; seen marks them, by snapshot index.
+	frames, nodes int
+	seen          map[int]bool
+	docs          []docRead
+}
+
+type runKey struct {
+	in       *subDoc
+	gen, key int
+}
+
+// boxKey names a box on top of the page (overlayBoxes) in one document.
+type boxKey struct {
+	in  *subDoc
+	box int32
+}
+
+// docRead is a document the walk read, for the passes after it.
+type docRead struct {
+	d  *dom
+	fd *subDoc
+}
+
+// place is what a document's walk starts with: the top document's is the
+// page's; an iframe's document takes its iframe's (the open modal, the
+// main landmark, a banner or navigation, a navigation group or a box on
+// top of the page it is in), and its view (frameView).
+type place struct {
+	tier          int
+	inMain, inBar bool
+	grp           int
+	box           *boxKey
+	view          [4]float64
+	hasView       bool
+}
+
+// frameView is what of an iframe's document is in view, in its own
+// coordinates, as the DOM snapshot gives each document's boxes: view (the
+// parent document's, in its coordinates) cut to the iframe's box, then
+// moved by the box's place and the document's scroll. The border box
+// stands for the content box: a border or padding of a few pixels doesn't
+// change a tier. ok is false when none of the document is in view.
+func frameView(view, box [4]float64, scroll [2]float64) (v [4]float64, ok bool) {
+	x0, y0 := max(view[0], box[0]), max(view[1], box[1])
+	x1, y1 := min(view[0]+view[2], box[0]+box[2]), min(view[1]+view[3], box[1]+box[3])
+	if x1 <= x0 || y1 <= y0 {
+		return v, false
+	}
+	return [4]float64{x0 - box[0] + scroll[0], y0 - box[1] + scroll[1], x1 - x0, y1 - y0}, true
+}
+
+// doc walks one document's AX tree (nodes, with d its DOM snapshot), in
+// fd (nil: the top document), adding its items.
+func (j *joiner) doc(nodes []axNode, d *dom, fd *subDoc, at place, depth int) {
 	byID := make(map[string]*axNode, len(nodes))
 	for i := range nodes {
 		byID[nodes[i].NodeID] = &nodes[i]
 	}
-	gs, err := findGenerics(ctx, nodes, d)
+	gs, err := findGenerics(j.ctx, nodes, d)
 	if err != nil {
-		return nil, nil, false, err
+		j.stop = err
+		return
 	}
-	var out []item
-	// Runs are keyed by their block (or label), and by the generic
-	// control they are in (its item's index + 1; 0 for none).
-	type runKey struct{ gen, key int }
-	runs := map[runKey]*run{}
-	var all []*run
-	budget := textBudget{left: maxPageText}
-	groups := map[int]*group{}
+	j.docs = append(j.docs, docRead{d, fd})
 	prunedAt := map[int]int{} // a generic the AX tree leaves out: its item's index + 1
-	visited := 0
-	var stop error
-	var walk func(n *axNode, tier int, inMain, inControl bool, grp int, label int64, gen int)
-	walk = func(n *axNode, tier int, inMain, inControl bool, grp int, label int64, gen int) {
-		if visited++; visited%checkEvery == 0 && stop == nil {
-			stop = ctx.Err()
+	boxes := overlayBoxes(d)
+	var walk func(n *axNode, tier int, inMain, inControl, inBar bool, grp int, label int64, gen int)
+	walk = func(n *axNode, tier int, inMain, inControl, inBar bool, grp int, label int64, gen int) {
+		if j.visited++; j.visited%checkEvery == 0 && j.stop == nil {
+			j.stop = j.ctx.Err()
 		}
-		if stop != nil {
+		if j.stop != nil {
 			return
 		}
 		role := n.Role.String()
 		if !n.Ignored && (role == "navigation" || role == "menubar" || role == "menu") && grp == 0 {
-			grp = len(groups) + 1
-			groups[grp] = &group{role: role, name: cutBytes(n.Name.String(), maxName)}
+			grp = len(j.groups) + 1
+			j.groups[grp] = &group{role: role, name: cutBytes(n.Name.String(), maxName)}
 		}
 		ni, hasDOM := d.byBack[n.Backend]
 		if !n.Ignored && role == "LabelText" && hasDOM {
@@ -787,26 +1043,53 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 		if !n.Ignored && role == "main" {
 			inMain = true
 		}
+		if !n.Ignored && barRole(role) {
+			inBar = true
+		}
 		tierOf := func(box [4]float64) int {
 			switch {
 			case tier == tierModal:
 				return tierModal
-			case intersects(box, view):
+			case at.hasView && intersects(box, at.view):
 				return tierViewport
 			case inMain:
 				return tierMain
 			}
 			return tierRest
 		}
+		// boxOf is the box on top of the page node ni is in, if any: its
+		// own document's, else the one its iframe is in.
+		boxOf := func(ni int) *boxKey {
+			if ni >= 0 && ni < len(boxes) && boxes[ni] > 0 {
+				return &boxKey{fd, boxes[ni]}
+			}
+			return at.box
+		}
+		// lineTier is a control's or an iframe's tier: the overlay's while
+		// its box and the tier have room (maxOverlayPerBox, maxOverlay),
+		// unless it is in the open modal.
+		lineTier := func(ni int, box [4]float64) int {
+			t := tierOf(box)
+			b := boxOf(ni)
+			if t == tierModal || inBar || b == nil {
+				return t
+			}
+			if j.perBox[*b] < maxOverlayPerBox && j.overlays < maxOverlay {
+				j.perBox[*b]++
+				j.overlays++
+				return tierOverlay
+			}
+			return t
+		}
 		addGeneric := func(gi int, backend int64) int {
 			box, _ := d.shown(gi)
-			it := item{control: true, backend: backend, role: "generic", name: gs.names[gi], tier: tierOf(box)}
+			it := item{control: true, backend: backend, role: "generic", name: gs.names[gi], tier: lineTier(gi, box), in: fd}
 			if grp != 0 {
 				it.group = grp
-				groups[grp].controls++
+				j.groups[grp].controls++
 			}
-			out = append(out, it)
-			return len(out)
+			j.out = append(j.out, it)
+			return len(j.out)
 		}
 		if _, ok := gs.names[ni]; ok && hasDOM && gen == 0 && !inControl && role != "StaticText" {
 			gen = addGeneric(ni, n.Backend)
@@ -815,17 +1098,26 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 		case n.Ignored || !hasDOM:
 		case role == "Iframe" || role == "iframe":
 			if box, ok := d.shown(ni); ok {
-				out = append(out, item{iframe: true, backend: n.Backend, role: "iframe", name: docFrameOrigin(d, ni), tier: tierOf(box)})
+				j.out = append(j.out, item{iframe: true, backend: n.Backend, role: "iframe", name: docFrameOrigin(d, ni), tier: lineTier(ni, box), in: fd})
+				sub := place{tier: tierRest, inMain: inMain, inBar: inBar, grp: grp, box: boxOf(ni)}
+				if tier == tierModal {
+					sub.tier = tierModal
+				}
+				if at.hasView {
+					sub.view, sub.hasView = frameView(at.view, box, frameScroll(d, ni))
+				}
+				j.frame(d, ni, fd, len(j.out)-1, sub, depth)
 			}
-			return // its document isn't read
+			return // its document, if read, was walked by j.frame
 		case controlRoles[role] && !inControl:
 			if box, ok := d.shown(ni); ok {
-				it := control(n, role, d, ni, tierOf(box))
+				it := control(n, role, d, ni, lineTier(ni, box))
+				it.in = fd
 				if grp != 0 {
 					it.group = grp
-					groups[grp].controls++
+					j.groups[grp].controls++
 				}
-				out = append(out, it)
+				j.out = append(j.out, it)
 			}
 			// A hidden or zero-size control's content is hidden with it.
 			inControl = true
@@ -836,20 +1128,20 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 				if o := gs.prunedOwner(ni); o >= 0 {
 					if _, isGen := gs.names[o]; isGen {
 						if in = prunedAt[o]; in == 0 {
-							in = addGeneric(o, d.s.Documents[0].Nodes.BackendNodeID[o])
+							in = addGeneric(o, d.doc().Nodes.BackendNodeID[o])
 							prunedAt[o] = in
 						}
 					}
 				}
 			}
-			if !ok || budget.left <= 0 {
-				budget.cut = budget.cut || ok
+			if !ok || j.budget.left <= 0 {
+				j.budget.cut = j.budget.cut || ok
 				break
 			}
 			name := n.Name.String()
 			text := cutBytes(collapse(cutBytes(name, 4*maxNodeText)), maxNodeText)
 			if len(name) > 4*maxNodeText || len(text) == maxNodeText {
-				budget.cut = true
+				j.budget.cut = true
 			}
 			if text == "" {
 				break
@@ -858,42 +1150,78 @@ func join(ctx context.Context, nodes []axNode, d *dom, view [4]float64) ([]item,
 			if label != 0 {
 				key, ref = -int(label), label
 			} else {
-				ref = d.s.Documents[0].Nodes.BackendNodeID[key]
+				ref = d.doc().Nodes.BackendNodeID[key]
 			}
-			r := runs[runKey{in, key}]
-			if r == nil || out[r.at].tier != tierOf(box) {
-				r = &run{at: len(out), gen: in}
-				runs[runKey{in, key}] = r
-				all = append(all, r)
-				out = append(out, item{backend: ref, tier: tierOf(box), label: label != 0})
+			rk := runKey{fd, in, key}
+			r := j.runs[rk]
+			if r == nil || j.out[r.at].tier != tierOf(box) {
+				r = &run{at: len(j.out), gen: in}
+				j.runs[rk] = r
+				j.all = append(j.all, r)
+				j.out = append(j.out, item{backend: ref, tier: tierOf(box), label: label != 0, in: fd})
 			}
-			budget.add(r, text)
+			j.budget.add(r, text)
 		}
 		for _, id := range n.ChildIDs {
 			if c := byID[id]; c != nil {
-				walk(c, tier, inMain, inControl, grp, label, gen)
+				walk(c, tier, inMain, inControl, inBar, grp, label, gen)
 			}
 		}
 	}
 	for i := range nodes {
 		if nodes[i].ParentID == "" {
-			walk(&nodes[i], tierRest, false, false, 0, 0, 0)
+			walk(&nodes[i], at.tier, at.inMain, false, at.inBar, at.grp, 0, 0)
 		}
 	}
-	if stop != nil {
-		return nil, nil, false, stop
+}
+
+// frameScroll is the scroll offset of the document iframe node ni shows,
+// if the DOM snapshot holds it.
+func frameScroll(d *dom, ni int) [2]float64 {
+	if di, ok := d.sub[ni]; ok && di > 0 && di < len(d.s.Documents) {
+		doc := &d.s.Documents[di]
+		return [2]float64{doc.ScrollOffsetX, doc.ScrollOffsetY}
 	}
-	for _, r := range all {
-		if r.gen > 0 && fitsLine(out[r.gen-1].name) {
-			continue // the generic's line says it all
-		}
-		out[r.at].text = r.String()
+	return [2]float64{}
+}
+
+// frame reads the document iframe node ni of d (in parent) shows, if it
+// is in the page's process and within the bounds, and walks it: its items
+// follow the iframe's line, j.out[line], which is marked as read (sub).
+// A frame that went (detached, navigated) or whose tree is too large stays
+// unread; a page that stopped answering stops the read.
+func (j *joiner) frame(d *dom, ni int, parent *subDoc, line int, at place, depth int) {
+	di, ok := d.sub[ni]
+	if !ok || j.fetch == nil || di <= 0 || di >= len(d.s.Documents) || j.seen[di] || errorDoc(d.s, di) ||
+		depth >= maxFrameDepth || j.frames >= maxReadFrames {
+		return
 	}
-	out = slices.DeleteFunc(out, func(it item) bool { return !it.control && !it.iframe && it.text == "" })
-	markCovered(out, d)
-	out = dropLabelEchoes(out)
-	linkParents(out, d)
-	return out, groups, budget.cut || d.cut, nil
+	doc := &d.s.Documents[di]
+	n := len(doc.Nodes.ParentIndex)
+	id := d.str(doc.FrameID)
+	loader := j.loaders[id]
+	if n == 0 || j.nodes+n > maxDOMNodes || id == "" || loader == "" {
+		return
+	}
+	j.frames++ // a fetch that fails counts too: maxReadFrames bounds the calls
+	nodes, err := j.fetch(j.ctx, id)
+	var ce *cdp.Error
+	switch {
+	case errors.Is(err, errTooLarge), errors.As(err, &ce):
+		return
+	case err != nil:
+		j.stop = err
+		return
+	}
+	j.nodes += n
+	j.seen[di] = true
+	owner := d.doc().Nodes.BackendNodeID[ni]
+	fd := &subDoc{id: id, loader: loader, owner: owner, owners: strconv.FormatInt(owner, 10), parent: parent}
+	if parent != nil {
+		fd.owners = parent.owners + "/" + fd.owners
+	}
+	j.out[line].sub = fd
+	j.doc(nodes, indexDoc(d.s, di), fd, at, depth+1)
 }
 
 // underFrame is the state of a control an iframe covers.
@@ -923,8 +1251,11 @@ const (
 // a false mark, which act's hit test then clicks through. What this
 // can't see (a control out of view that a fixed banner will cover once
 // scrolled to) act still finds when it hit-tests.
-func markCovered(items []item, d *dom) {
-	l := d.s.Documents[0].Layout
+//
+// It marks the items of one document, fd (nil: the top document), with
+// that document's iframes: a frame's boxes and paint order are its own.
+func markCovered(items []item, d *dom, fd *subDoc) {
+	l := d.doc().Layout
 	if len(l.PaintOrders) == 0 {
 		return
 	}
@@ -942,7 +1273,7 @@ func markCovered(items []item, d *dom) {
 	}
 	var frames []cover
 	for _, it := range items {
-		if !it.iframe {
+		if !it.iframe || it.in != fd {
 			continue
 		}
 		ni := d.byBack[it.backend]
@@ -967,7 +1298,7 @@ func markCovered(items []item, d *dom) {
 	}
 	for i := range items {
 		it := &items[i]
-		if !it.control {
+		if !it.control || it.in != fd {
 			continue
 		}
 		ni := d.byBack[it.backend]
@@ -1030,19 +1361,23 @@ func (tb *textBudget) add(r *run, text string) {
 	tb.left -= len(text)
 }
 
-// dropLabelEchoes drops label text that a shown control already has as
-// its name ("Email" by textbox "Email"). A label whose control isn't
-// shown (a display:none checkbox under a styled one) stays: the agent
-// finds it and clicks it instead.
+// dropLabelEchoes drops label text that a shown control of its document
+// already has as its name ("Email" by textbox "Email"). A label whose
+// control isn't shown (a display:none checkbox under a styled one) stays:
+// the agent finds it and clicks it instead.
 func dropLabelEchoes(items []item) []item {
-	names := map[string]bool{}
+	type docName struct {
+		in   *subDoc
+		name string
+	}
+	names := map[docName]bool{}
 	for _, it := range items {
 		if it.control && it.role != "generic" { // a generic has no label
-			names[strings.ToLower(strings.Join(strings.Fields(it.name), " "))] = true
+			names[docName{it.in, strings.ToLower(strings.Join(strings.Fields(it.name), " "))}] = true
 		}
 	}
 	return slices.DeleteFunc(items, func(it item) bool {
-		return it.label && names[strings.ToLower(it.text)]
+		return it.label && names[docName{it.in, strings.ToLower(it.text)}]
 	})
 }
 
@@ -1093,6 +1428,55 @@ func control(n *axNode, role string, d *dom, ni int, tier int) item {
 	return it
 }
 
+// errorDoc reports whether document di is the browser's error page (an
+// iframe that failed to load), whose text isn't the page's.
+func errorDoc(s *domSnapshot, di int) bool {
+	d := dom{s: s}
+	return strings.HasPrefix(d.str(s.Documents[di].DocumentURL), "chrome-error:")
+}
+
+// shownFrames is the snapshot's top document, then, depth first, the
+// document of each shown iframe in the page's process (not an error
+// page), indexed, while they have at most maxNodes nodes together. The
+// snapshot holds them all; a hidden iframe's document isn't the page's.
+func shownFrames(ctx context.Context, s *domSnapshot, maxNodes int) ([]*dom, error) {
+	var out []*dom
+	seen := map[int]bool{}
+	nodes := 0
+	var visit func(di int) error
+	visit = func(di int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := len(s.Documents[di].Nodes.ParentIndex)
+		if seen[di] || n == 0 || nodes+n > maxNodes || di > 0 && errorDoc(s, di) {
+			return nil
+		}
+		seen[di], nodes = true, nodes+n
+		d := indexDoc(s, di)
+		out = append(out, d)
+		kids := make([]int, 0, len(d.sub))
+		for ni := range d.sub {
+			kids = append(kids, ni)
+		}
+		slices.Sort(kids) // document order
+		for _, ni := range kids {
+			if sub := d.sub[ni]; sub > 0 && sub < len(s.Documents) {
+				if _, ok := d.shown(ni); ok {
+					if err := visit(sub); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if len(s.Documents) == 0 {
+		return nil, nil
+	}
+	return out, visit(0)
+}
+
 // docFrameOrigin is an in-process iframe's document origin from the DOM
 // snapshot, or "" when its document isn't in d.sub (out of process or
 // unknown).
@@ -1108,7 +1492,7 @@ func docFrameOrigin(d *dom, ni int) string {
 // zero-size, grouped by block. Without the AX tree there are no controls
 // or ARIA names, and aria-hidden text isn't known.
 func textOnly(ctx context.Context, d *dom, view [4]float64) ([]item, bool, error) {
-	doc := d.s.Documents[0]
+	doc := d.doc()
 	var out []item
 	runs := map[int]*run{}
 	var all []*run
@@ -1152,7 +1536,7 @@ func textOnly(ctx context.Context, d *dom, view [4]float64) ([]item, bool, error
 		out[r.at].text = r.String()
 	}
 	out = slices.DeleteFunc(out, func(it item) bool { return it.text == "" })
-	linkParents(out, d)
+	linkParents(out, d, nil)
 	return out, budget.cut || d.cut, nil
 }
 

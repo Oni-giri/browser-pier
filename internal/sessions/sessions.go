@@ -85,6 +85,11 @@ type Session struct {
 	// (RegisterSecret), and never cleared. Stored on its own (markHadFills),
 	// never by updateSession, so an older copy can't clear it.
 	HadFills bool
+	// PasswordManagerDisabled is set when the browser was started with
+	// Chromium's password manager turned off by policy, as a profile with
+	// a vault login is. Fixed for the session: a login linked while it
+	// runs needs a new start before a fill may use it.
+	PasswordManagerDisabled bool
 	// takeoverGen is the highest takeover generation handed out, saved
 	// before it is (saveTakeoverGen); helpEpoch counts the times the
 	// session went to Needs help (HelpEpoch). Both outlive a restart.
@@ -118,14 +123,15 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-const sessionColumns = `id, profile, state, mode, container_id, last_log, error, created_at, updated_at, block_ads, screen_width, screen_height`
+const sessionColumns = `id, profile, state, mode, container_id, last_log, error, created_at, updated_at, block_ads, screen_width, screen_height, password_manager_disabled`
 
 // selectColumns are sessionColumns and what is stored on its own.
 const selectColumns = sessionColumns + `, had_fills, takeover_gen, help_epoch`
 
 func insertSession(ctx context.Context, db *sql.DB, s Session) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO sessions (`+sessionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		s.ID, s.Profile, s.State, s.Mode, s.ContainerID, s.LastLog, s.Error, s.CreatedAt.UnixMilli(), s.UpdatedAt.UnixMilli(), s.BlockAds, s.Width, s.Height)
+	_, err := db.ExecContext(ctx, `INSERT INTO sessions (`+sessionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.ID, s.Profile, s.State, s.Mode, s.ContainerID, s.LastLog, s.Error, s.CreatedAt.UnixMilli(), s.UpdatedAt.UnixMilli(), s.BlockAds, s.Width, s.Height,
+		s.PasswordManagerDisabled)
 	return err
 }
 
@@ -185,7 +191,8 @@ func liveSessions(ctx context.Context, db *sql.DB) ([]Session, error) {
 func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	var s Session
 	var created, updated int64
-	err := row.Scan(&s.ID, &s.Profile, &s.State, &s.Mode, &s.ContainerID, &s.LastLog, &s.Error, &created, &updated, &s.BlockAds, &s.Width, &s.Height, &s.HadFills, &s.takeoverGen, &s.helpEpoch)
+	err := row.Scan(&s.ID, &s.Profile, &s.State, &s.Mode, &s.ContainerID, &s.LastLog, &s.Error, &created, &updated, &s.BlockAds, &s.Width, &s.Height,
+		&s.PasswordManagerDisabled, &s.HadFills, &s.takeoverGen, &s.helpEpoch)
 	s.CreatedAt, s.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
 	return s, err
 }

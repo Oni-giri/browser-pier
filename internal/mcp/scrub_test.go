@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,7 @@ var toolArgs = map[string]map[string]any{
 	"snapshot":         {"session_id": "s1"},
 	"visual_snapshot":  {"session_id": "s1", "query": "x"},
 	"find":             {"session_id": "s1", "text": "x"},
+	"extract":          {"session_id": "s1", "schema": map[string]any{"title": "h1"}},
 	"navigate":         {"session_id": "s1", "url": "https://example.com/"},
 	"act":              {"session_id": "s1", "steps": []map[string]any{{"action": "click", "ref": "a1"}}},
 	"wait_for":         {"session_id": "s1", "text": "x", "timeout_ms": 100},
@@ -52,6 +54,7 @@ var toolArgs = map[string]map[string]any{
 	"request_handoff":  {"session_id": "s1", "reason": "captcha", "detail": "Solve it"},
 	"wait_for_handoff": {"handoff_id": "h1", "seconds": 1},
 	"cancel_handoff":   {"handoff_id": "h1"},
+	"fill_credential":  {"session_id": "s1", "field": "password"},
 	"call_status":      {"session_id": "s1", "call_id": "c1"},
 	"session_status":   {"session_id": "s1"},
 	"read_docs":        {"query": "handoff"},
@@ -77,11 +80,14 @@ type leakyAPI struct {
 	calls int
 	ok    bool   // answer 200 with the secret in every field, not an error
 	text  string // if set, the answer's text instead of the secret
+	body  string // the last request's body
 }
 
-func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
 	l.mu.Lock()
 	l.calls++
+	l.body = string(body)
 	ok := l.ok
 	l.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -101,12 +107,13 @@ func (l *leakyAPI) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"text": text, "error": s, "name": s, "id": s, "profile": s, "mode": "api", "state": s, "status": s,
 		"cdp_url": s, "live_view_url": s, "url": s, "path": s, "note": s, "message": s, "origin": s, "reason": s,
-		"in_use_by": []string{s}, "profiles": []map[string]any{{"name": s, "status": s, "default_mode": s, "session_id": s}},
+		"in_use_by": []string{s}, "profiles": []map[string]any{{"name": s, "status": s, "default_mode": s, "session_id": s, "login": []map[string]any{{"label": s, "password": true}}}},
+		"handoff": map[string]any{"id": s, "status": s, "url": s, "origin": s, "message": s}, "prompt": s,
 		"files": []map[string]any{{"name": s, "size": 3}}, "kind": s,
 		"watches": []map[string]any{{"id": s, "kind": s, "text": s}},
 		"events":  []map[string]any{{"cursor": 2, "watch_id": s, "kind": s, "event": s, "what": s, "screenshot_missing": s}}, "cursor": 2,
 		"download_prefix": s, "stop_reason": s,
-		"segments": []map[string]any{{"file": s, "bytes": 12, "url": s}},
+		"segments": []map[string]any{{"file": s, "bytes": 12, "url": s, "video_file": s, "video_bytes": 34, "video_url": s}},
 		"gaps":     []map[string]any{{"reason": s}},
 	})
 }

@@ -53,7 +53,7 @@ type generics struct {
 // isn't laid out.
 func (d *dom) style(i, k int) string {
 	li, ok := d.layout[i]
-	st := d.s.Documents[0].Layout.Styles
+	st := d.doc().Layout.Styles
 	if !ok || li >= len(st) || k >= len(st[li]) {
 		return ""
 	}
@@ -84,7 +84,7 @@ func (d *dom) tabbable(i int) bool {
 // out (whose computed style the DOM snapshot has), -1 if none: an
 // element's parent may have no box (display: contents).
 func (g *generics) laidOutParent(i int) int {
-	doc := g.d.s.Documents[0].Nodes
+	doc := g.d.doc().Nodes
 	var path []int
 	res := -1
 	for p := g.d.parent(i); p >= 0; p = g.d.parent(p) {
@@ -119,7 +119,7 @@ func (g *generics) pointerStarts(i int) bool {
 // none), may be a generic control: it has no role, is shown, holds no
 // shown control, and the pointer starts on it or it is in the tab order.
 func (g *generics) candidate(i int, n *axNode) bool {
-	if g.d.s.Documents[0].Nodes.NodeType[i] != 1 || g.ctl[i] {
+	if g.d.doc().Nodes.NodeType[i] != 1 || g.ctl[i] {
 		return false
 	}
 	if n != nil && !n.Ignored {
@@ -138,7 +138,7 @@ func (g *generics) candidate(i int, n *axNode) bool {
 // the AX tree has), the outermost if several; -1 if none. Memoised, so a
 // deep tree costs one walk in all.
 func (g *generics) prunedOwner(t int) int {
-	doc := g.d.s.Documents[0].Nodes
+	doc := g.d.doc().Nodes
 	var path []int
 	res := -1
 	for p := g.d.parent(t); p >= 0; p = g.d.parent(p) {
@@ -191,7 +191,7 @@ func (nt *nameText) addNode(d *dom, n *axNode, ni int) {
 	if nt.b.Len() >= maxName {
 		return
 	}
-	doc := d.s.Documents[0].Nodes
+	doc := d.doc().Nodes
 	var raw, text string
 	if doc.NodeType[ni] == 3 {
 		// Collapsed once per distinct string, however many nodes share it.
@@ -208,7 +208,7 @@ func (nt *nameText) addNode(d *dom, n *axNode, ni int) {
 // findGenerics finds a page's generic controls, walking the AX tree as
 // join does.
 func findGenerics(ctx context.Context, nodes []axNode, d *dom) (*generics, error) {
-	size := len(d.s.Documents[0].Nodes.ParentIndex)
+	size := len(d.doc().Nodes.ParentIndex)
 	g := &generics{d: d, names: map[int]string{}, inAX: make([]bool, size), ctl: make([]bool, size),
 		owner: make([]int32, size), up: make([]int32, size)}
 	for i := range nodes {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/cdp/cdptest"
+	"github.com/Oni-giri/browser-pier/internal/pagetext"
 )
 
 // articlePage is a page with a nav, an article, hidden text and a field.
@@ -743,4 +744,104 @@ func TestMarkdownIframeOrigins(t *testing.T) {
 		f.closedAfter()
 		checkContentSent(t, f.fb)
 	})
+}
+
+// framedPage is an article with a same-process iframe whose document has
+// a heading, a hidden paragraph and an iframe of its own, a hidden
+// same-process iframe, and an out-of-process one.
+func framedPage() *fnode {
+	inner := el("#document", "", "", box(0, 0, 200, 100),
+		el("p", "", "", box(0, 0, 200, 20), txt("INNER-FRAME-TEXT", box(0, 0, 200, 20))))
+	child := el("#document", "", "", box(0, 0, 400, 300),
+		el("h2", "", "", box(0, 0, 400, 30), txt("Comments", box(0, 0, 100, 30))),
+		el("p", "", "", box(0, 40, 400, 20), txt("FRAME-TEXT visible in the frame", box(0, 40, 300, 20))),
+		el("p", "", "", nil, txt("FRAME-HIDDEN", nil)).with(func(n *fnode) { n.display = "none" }),
+		el("iframe", "", "", box(0, 100, 200, 100)).with(func(n *fnode) { n.docURL, n.frameDoc = "https://news.example/inner", inner }),
+	)
+	hidden := el("#document", "", "", box(0, 0, 10, 10), el("p", "", "", box(0, 0, 10, 10), txt("HIDDEN-FRAME-TEXT", box(0, 0, 10, 10))))
+	errPage := el("#document", "", "", box(0, 0, 10, 10), el("h1", "", "", box(0, 0, 10, 10), txt("This site can't be reached", box(0, 0, 10, 10))))
+	return el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
+		el("main", "", "", box(0, 0, 1280, 800),
+			el("h1", "", "", box(0, 0, 600, 40), txt("Article", box(0, 0, 100, 40))),
+			el("iframe", "", "", box(0, 50, 400, 300)).with(func(n *fnode) { n.docURL, n.frameDoc = "https://news.example/comments", child }),
+			el("iframe", "", "", nil).with(func(n *fnode) { n.docURL, n.frameDoc, n.display = "https://news.example/hidden", hidden, "none" }),
+			el("iframe", "", "", box(0, 400, 50, 50)).with(func(n *fnode) { n.docURL, n.frameDoc = "chrome-error://chromewebdata/", errPage }),
+			el("iframe", "", "", box(0, 500, 300, 100)).with(func(n *fnode) { n.remoteURL = "https://ads.example/x" }),
+			el("p", "", "", box(0, 700, 600, 20), txt("After the frames.", box(0, 700, 200, 20))),
+		))
+}
+
+// TestMarkdownReadsSameProcessFrames: a shown iframe in the page's
+// process is rendered in its place, by the same rules (hidden text left
+// out), nested ones too; a hidden one, an error page and one out of
+// process aren't.
+func TestMarkdownReadsSameProcessFrames(t *testing.T) {
+	f := newFixture(t)
+	f.fb.addTab("https://news.example/", framedPage(), true)
+	out, err := f.text(TextIn{Format: "markdown"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := envelope(t, out).content
+	order := []string{"# Article", "## Comments", "FRAME-TEXT visible in the frame", "INNER-FRAME-TEXT", "[iframe: chrome-error://chromewebdata]", "[iframe: https://ads.example]", "After the frames."}
+	at := 0
+	for _, w := range order {
+		i := strings.Index(md[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in\n%s", w, md)
+		}
+		at += i
+	}
+	for _, gone := range []string{"FRAME-HIDDEN", "HIDDEN-FRAME-TEXT", "reached", "news.example/comments"} {
+		if strings.Contains(md, gone) {
+			t.Errorf("%s is in\n%s", gone, md)
+		}
+	}
+	if strings.Contains(md, "[iframe: https://news.example") {
+		t.Errorf("a frame that was read is still a marker:\n%s", md)
+	}
+	checkContentSent(t, f.fb)
+}
+
+// TestFramesShareTheNodeBudget: a frame's document past what is left of
+// maxContentNodes stays a marker, and the answer says the page has more.
+func TestFramesShareTheNodeBudget(t *testing.T) {
+	d, _ := readFake(t, framedPage())
+	cb := &contentBudget{text: 1 << 20, boiler: 1 << 20, nodes: 5, seen: map[int]bool{0: true}}
+	root, _, err := docTree(context.Background(), d, [4]float64{}, cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _, err := pagetext.Markdown(context.Background(), root, nil, maxRendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(md, "Comments") || !strings.Contains(md, "[iframe: https://news.example]") || !cb.truncated {
+		t.Errorf("truncated %v:\n%s", cb.truncated, md)
+	}
+}
+
+// TestFrameUnderSkippedElement: an iframe under an element whose content
+// is never page text (an svg's foreignObject) isn't read, and its
+// document spends none of the node budget.
+func TestFrameUnderSkippedElement(t *testing.T) {
+	doc := el("#document", "", "", box(0, 0, 400, 300), el("p", "", "", box(0, 0, 400, 20), txt("SVG-FRAME-TEXT", box(0, 0, 200, 20))))
+	page := el("#document", "RootWebArea", "", box(0, 0, 1280, 800),
+		el("p", "", "", box(0, 0, 600, 20), txt("Before.", box(0, 0, 100, 20))),
+		el("svg", "", "", box(0, 50, 400, 300),
+			el("foreignObject", "", "", box(0, 50, 400, 300),
+				el("iframe", "", "", box(0, 50, 400, 300)).with(func(n *fnode) { n.docURL, n.frameDoc = "https://news.example/svg", doc }))))
+	d, _ := readFake(t, page)
+	cb := &contentBudget{text: 1 << 20, boiler: 1 << 20, nodes: 1000, seen: map[int]bool{0: true}}
+	root, _, err := docTree(context.Background(), d, [4]float64{}, cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _, err := pagetext.Markdown(context.Background(), root, nil, maxRendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(md, "SVG-FRAME-TEXT") || !strings.Contains(md, "Before.") || cb.nodes != 1000 {
+		t.Errorf("%d nodes left:\n%s", cb.nodes, md)
+	}
 }

@@ -84,8 +84,25 @@ const (
 // never fire; 16 adds a locked-down per-container PulseAudio null sink and
 // enables Chromium's AudioServiceSandbox so every browser has sound output
 // under Chromium's audio seccomp sandbox; 17 adds the entrypoint's GET /audio
-// endpoint for streaming the null sink's monitor as Opus in Ogg.
-const Spec = "17"
+// endpoint for streaming the null sink's monitor as Opus in Ogg; 18 adds the
+// entrypoint's GET /video endpoint for streaming H.264 video with mono Opus
+// audio in fragmented MP4 (whole screen or cropped region); 19 adds the
+// entrypoint's GET /audio/level, which sound and silent watches read: an
+// older one answers 404, so those watches would never fire; 20 turns off,
+// by managed policy, Chromium's network time query at start and its captive
+// portal check on a certificate error: a browser from an older image would
+// keep asking Google for both on its own; 21 runs Chromium in a user and
+// network namespace of its own with no route out, so a compromised
+// browser process can't reach the container's network, and widens the
+// sandbox check to that nested shape: a browser from an older image would
+// keep Chromium on the container's network; 22 adds the entrypoint's
+// POST /input/secret, which types a vault fill's value read from xdotool's
+// stdin (Visual mode): an older one answers 404, so no fill could type;
+// 23 has POST /input/secret bind the value's characters the keyboard map
+// lacks to spare keys before xdotool types them, as /input/type does: an
+// older one leaves xdotool to bind each for its press alone, and a busy
+// machine dropped some.
+const Spec = "23"
 
 const (
 	// StopTimeout is how long a browser container gets to stop before Docker
@@ -113,7 +130,27 @@ type BrowserSpec struct {
 	MountCheck string
 	// Env adds BROWSERPIER_* settings for the entrypoint (location and so on).
 	Env []string
+	// VaultPolicy is the host path of the policy turning off Chromium's
+	// password manager (VaultPolicyPath under the data dir), mounted
+	// read-only at VaultPolicyTarget, for a profile with a vault login;
+	// "" for none.
+	VaultPolicy string
 }
+
+// The managed policy a browser gets when its profile has a login in the
+// vault: Chromium's password manager off, so it neither offers the
+// passwords saved in the profile nor saves the ones BrowserPier fills.
+const (
+	// VaultPolicyPath is the policy's file, under the data dir: in a
+	// folder of BrowserPier's own, never mounted whole into a browser.
+	VaultPolicyPath = "policies/browserpier-vault.json"
+	// VaultPolicyTarget is where it is mounted, read-only, beside the
+	// image's own policies.
+	VaultPolicyTarget = "/etc/chromium/policies/managed/browserpier-vault.json"
+)
+
+// VaultPolicyJSON is the policy file's content.
+var VaultPolicyJSON = []byte(`{"PasswordManagerEnabled": false}` + "\n")
 
 // Container is a browser container as Docker lists it.
 type Container struct {
@@ -369,6 +406,9 @@ func browserConfig(image, seccompOpt, apparmorOpt string, spec BrowserSpec) (*co
 		CapAdd:      []string{"SYS_CHROOT"},
 		ShmSize:     shmSize,
 		Init:        &initProc,
+	}
+	if spec.VaultPolicy != "" {
+		host.Mounts = append(host.Mounts, mount.Mount{Type: mount.TypeBind, Source: spec.VaultPolicy, Target: VaultPolicyTarget, ReadOnly: true})
 	}
 	if apparmorOpt != "" {
 		host.SecurityOpt = append(host.SecurityOpt, apparmorOpt)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,8 +164,8 @@ func (b *sessionBus) stop() {
 // cookie writes reach the profile), then ends the portal's requests and
 // only then stops the bus Chromium was connected to: stopped first, the
 // bus would make Chromium abort before it had flushed anything.
-func stopBrowser(p *process, cdp string, timeout time.Duration, portal *portal, bus *sessionBus) error {
-	err := closeChromium(p, cdp, timeout)
+func stopBrowser(p *process, client *http.Client, cdp string, timeout time.Duration, portal *portal, bus *sessionBus) error {
+	err := closeChromium(p, client, cdp, timeout)
 	portal.close()
 	bus.stop()
 	return err

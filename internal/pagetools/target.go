@@ -273,8 +273,11 @@ type candidate struct {
 // the visible elements of that role.
 type targetRead struct {
 	frame, loader string
-	matches       []candidate
-	near          []candidate
+	// live lists the documents the tab's frames showed after the read,
+	// whose refs stay (refs.dropStale).
+	live    []string
+	matches []candidate
+	near    []candidate
 }
 
 // inField says whether a node is inside an input or a textarea, a few
@@ -321,7 +324,7 @@ func (c *call) readTarget(ctx context.Context, t target) (*targetRead, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(d.s.Documents[0].Nodes.BackendNodeID) > maxDOMNodes {
+	if len(d.doc().Nodes.BackendNodeID) > maxDOMNodes {
 		return nil, errTargetTooLarge
 	}
 	nodes, err := c.readAX(ctx)
@@ -349,19 +352,20 @@ func (c *call) readTarget(ctx context.Context, t target) (*targetRead, error) {
 		return nil, err
 	}
 	// The read must be of one document: refs are made for it.
-	f, err := c.topFrame(ctx, c.tgt)
+	tree, err := c.frames(ctx, c.tgt)
 	if err != nil {
 		return nil, err
 	}
-	if f.ID != r.frame || f.LoaderID != r.loader {
+	if tree.Frame.ID != r.frame || tree.Frame.LoaderID != r.loader {
 		return nil, errTargetMoved
 	}
+	r.live = tree.live()
 	return r, nil
 }
 
 // axWalk calls visit on each node of the AX tree in document order, from
-// its roots, not going into iframes (their documents aren't read) nor
-// under a node visit says to skip. It stops when ctx ends.
+// its roots, not going into iframes (a target reads the top document
+// alone) nor under a node visit says to skip. It stops when ctx ends.
 func axWalk(ctx context.Context, nodes []axNode, visit func(n *axNode) (descend bool), after func(n *axNode)) error {
 	byID := make(map[string]*axNode, len(nodes))
 	for i := range nodes {
@@ -408,7 +412,7 @@ func visibleElement(n *axNode, d *dom) (int, bool) {
 		return 0, false
 	}
 	ni, ok := d.byBack[n.Backend]
-	if !ok || d.s.Documents[0].Nodes.NodeType[ni] != 1 {
+	if !ok || d.doc().Nodes.NodeType[ni] != 1 {
 		return 0, false
 	}
 	if _, shown := d.shown(ni); !shown {
@@ -442,7 +446,7 @@ func matchRole(ctx context.Context, t target, nodes []axNode, d *dom, r *targetR
 // target for those would match the whole page.
 func matchGeneric(t target, d *dom, gs *generics, r *targetRead) {
 	for _, ni := range gs.order {
-		cd := candidate{backend: d.s.Documents[0].Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
+		cd := candidate{backend: d.doc().Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
 		r.near = append(r.near, cd)
 		if !t.hasName || strings.Contains(fold(collapse(cd.name)), t.name) {
 			r.matches = append(r.matches, cd)
@@ -542,7 +546,7 @@ func matchText(ctx context.Context, t target, nodes []axNode, d *dom, gs *generi
 		}
 	}
 	genericCand := func(ni int) candidate {
-		return candidate{backend: d.s.Documents[0].Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
+		return candidate{backend: d.doc().Nodes.BackendNodeID[ni], role: "generic", name: gs.names[ni], generic: true}
 	}
 	err := axWalk(ctx, nodes, func(n *axNode) bool {
 		role := n.Role.String()
@@ -573,7 +577,7 @@ func matchText(ctx context.Context, t target, nodes []axNode, d *dom, gs *generi
 				}
 			}
 			s := n.Name.String()
-			if doc := d.s.Documents[0].Nodes; doc.NodeType[ni] == 3 {
+			if doc := d.doc().Nodes; doc.NodeType[ni] == 3 {
 				s = d.str(doc.NodeValue[ni])
 			}
 			pt.add(cutBytes(s, maxNodeText), d.block(ni))
@@ -705,7 +709,7 @@ func (c *call) ambiguous(t target, r *targetRead) error {
 // names and text are the page's), then says how many more there are.
 // A field's value is never shown: only its role and name.
 func (c *call) candidates(r *targetRead, cs []candidate) string {
-	c.st.refs.dropStale(c.tgt.ID, r.loader)
+	c.st.refs.dropStale(c.tgt.ID, r.live...)
 	lines := make([]string, 0, min(len(cs), maxCandidates))
 	for _, cd := range cs[:min(len(cs), maxCandidates)] {
 		role := cd.role
@@ -748,6 +752,6 @@ func (c *call) resolveTarget(ctx context.Context, raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c.st.refs.dropStale(c.tgt.ID, r.loader)
+	c.st.refs.dropStale(c.tgt.ID, r.live...)
 	return c.st.refs.ref(refKey{target: c.tgt.ID, frame: r.frame, loader: r.loader, backend: backend}), nil
 }

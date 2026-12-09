@@ -1,11 +1,13 @@
 package pagetools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,15 +42,25 @@ type fnode struct {
 	paint   int
 	// cursor is the node's own cursor ("" inherits its parent's, as the
 	// computed style does; auto at the top).
-	cursor  string
-	value   *string // the DOM snapshot's inputValue
-	kids    []*fnode
-	backend int64
-	parent  *fnode
+	cursor string
+	// position is the computed position ("" for static).
+	position string
+	value    *string // the DOM snapshot's inputValue
+	kids     []*fnode
+	backend  int64
+	parent   *fnode
 
 	// An iframe's document: docURL if it is in the page's process,
 	// remoteURL if out of it (a target of its own, as from another site).
+	// frameDoc is an in-process iframe's whole document (docURL its URL),
+	// frameLoader its document's loader ID (set by number if empty); a
+	// frame document's owner is its iframe. inset is an iframe's border
+	// and padding: where its frame's viewport starts in its box.
 	docURL, remoteURL string
+	frameDoc          *fnode
+	frameLoader       string
+	owner             *fnode
+	inset             float64
 }
 
 func box(x, y, w, h float64) *[4]float64 { return &[4]float64{x, y, w, h} }
@@ -115,6 +127,8 @@ type fakeBrowser struct {
 	fails    map[string]string
 	// eval answers isolated-world scripts the fake doesn't know.
 	eval func(tab *ftab, expr string) (any, error)
+	// extract answers extract's page function, given its arguments.
+	extract func(tab *ftab, args []any) (any, error)
 	// challenge is what jsPageInfo reports of a Cloudflare challenge
 	// widget on a page, by URL (PROJ-120); none: null.
 	challenge map[string]map[string]any
@@ -143,6 +157,34 @@ type fakeBrowser struct {
 	// renderer does; mainRuns counts code that ran in a page's own world.
 	reuseIDs bool
 	mainRuns int
+	// blocked is what the forwarder's /proxy/stats says it refused for
+	// the ad and tracker list; nil: it answers 404. statsReads counts
+	// the reads.
+	blocked    *int64
+	statsReads int
+}
+
+// serveControl answers the control socket's paths other than CDP's:
+// the forwarder's stats, and the lift that ends a person's control, which
+// the orchestrator waits for (sessionstest answers it only for a mux with
+// no catch-all, which this is).
+func (fb *fakeBrowser) serveControl(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/input/release":
+		sessionstest.AnswerLift(w, r)
+		return
+	case r.Method != http.MethodGet || r.URL.Path != "/proxy/stats":
+		http.NotFound(w, r)
+		return
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	fb.statsReads++
+	if fb.blocked == nil {
+		http.NotFound(w, r)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]int64{"bytes_sent": 0, "blocked": *fb.blocked, "block_list": 3})
 }
 
 func newFakeBrowser(t *testing.T) *fakeBrowser {
@@ -167,21 +209,83 @@ func (fb *fakeBrowser) addTab(url string, doc *fnode, front bool) *ftab {
 	return tb
 }
 
-// number gives a tree's nodes backend IDs (once) and parents.
+// number gives a tree's nodes backend IDs (once: new nodes get IDs past
+// every one already given) and parents, and its in-process frames their
+// documents' owners and loaders.
 func number(doc *fnode) {
 	next := int64(1)
+	var top func(n *fnode)
+	top = func(n *fnode) {
+		next = max(next, n.backend+1)
+		for _, k := range n.kids {
+			top(k)
+		}
+		if n.frameDoc != nil {
+			top(n.frameDoc)
+		}
+	}
+	top(doc)
 	var walk func(n, p *fnode)
 	walk = func(n, p *fnode) {
 		n.parent = p
 		if n.backend == 0 {
 			n.backend = next
+			next++
 		}
-		next = max(next, n.backend) + 1
 		for _, k := range n.kids {
 			walk(k, n)
 		}
+		if n.frameDoc != nil {
+			walk(n.frameDoc, nil) // a document of its own
+			n.frameDoc.owner = n
+			if n.frameLoader == "" {
+				n.frameLoader = fmt.Sprintf("FL-%d", n.backend)
+			}
+		}
 	}
 	walk(doc, nil)
+}
+
+// fakeFrames is Page.getFrameTree's child frames of document doc: its
+// in-process iframes' documents, nested ones under theirs.
+func fakeFrames(doc *fnode) []any {
+	var out []any
+	var walk func(n *fnode)
+	walk = func(n *fnode) {
+		if n.frameDoc != nil {
+			out = append(out, map[string]any{"frame": map[string]any{"id": frameID(n), "loaderId": n.frameLoader, "url": n.docURL},
+				"childFrames": fakeFrames(n.frameDoc)})
+			return
+		}
+		for _, k := range n.kids {
+			walk(k)
+		}
+	}
+	walk(doc)
+	return out
+}
+
+// frameOwner is the in-process iframe whose frame ID is id, nil if none.
+func frameOwner(doc *fnode, id string) *fnode {
+	var found *fnode
+	var walk func(n *fnode)
+	walk = func(n *fnode) {
+		if found != nil {
+			return
+		}
+		if n.frameDoc != nil && frameID(n) == id {
+			found = n
+			return
+		}
+		for _, k := range n.kids {
+			walk(k)
+		}
+		if n.frameDoc != nil {
+			walk(n.frameDoc)
+		}
+	}
+	walk(doc)
+	return found
 }
 
 func (fb *fakeBrowser) tab(id string) *ftab {
@@ -243,6 +347,9 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 				for _, k := range n.kids {
 					walk(k)
 				}
+				if n.frameDoc != nil {
+					walk(n.frameDoc)
+				}
 			}
 			if t.doc != nil {
 				walk(t.doc)
@@ -299,13 +406,27 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 		if tb.unreachable != "" {
 			frame["unreachableUrl"] = tb.unreachable
 		}
-		return map[string]any{"frameTree": map[string]any{"frame": frame}}, nil
+		tree := map[string]any{"frame": frame}
+		if kids := fakeFrames(tb.doc); len(kids) > 0 {
+			tree["childFrames"] = kids
+		}
+		return map[string]any{"frameTree": tree}, nil
 	case "Page.createIsolatedWorld":
+		// A world in an iframe's document is named by its frame and
+		// loader too: "<tab>/<loader>/<frame>@<frame loader>".
+		world := tb.id + "/" + tb.loader
+		if id, _ := p["frameId"].(string); id != "F-"+tb.id {
+			o := frameOwner(tb.doc, id)
+			if o == nil {
+				return nil, cdptest.Error{Message: "No frame for given id found"}
+			}
+			world += "/" + id + "@" + o.frameLoader
+		}
 		fb.nextCtx++
 		for strings.HasSuffix(fb.worlds[fb.nextCtx], "/main") && strings.HasPrefix(fb.worlds[fb.nextCtx], tb.id+"/"+tb.loader) {
 			fb.nextCtx++ // taken by a main world of this document
 		}
-		fb.worlds[fb.nextCtx] = tb.id + "/" + tb.loader
+		fb.worlds[fb.nextCtx] = world
 		return map[string]any{"executionContextId": fb.nextCtx}, nil
 	case "Runtime.evaluate":
 		// Only the bootstrap reaches the browser: globalThis, as a handle.
@@ -321,6 +442,13 @@ func (fb *fakeBrowser) handle(m cdptest.Message) (any, error) {
 	case "DOMSnapshot.captureSnapshot":
 		return fb.snapshot(tb, p), nil
 	case "Accessibility.getFullAXTree":
+		if id, ok := p["frameId"].(string); ok && id != "F-"+tb.id {
+			o := frameOwner(tb.doc, id)
+			if o == nil {
+				return nil, cdptest.Error{Message: "Frame with the given frameId is not found."}
+			}
+			return map[string]any{"nodes": axTree(o.frameDoc)}, nil
+		}
 		return map[string]any{"nodes": axTree(tb.doc)}, nil
 	case "Page.navigate":
 		url, _ := p["url"].(string)
@@ -411,19 +539,51 @@ func (fb *fakeBrowser) go_(tb *ftab, url string) {
 func (fb *fakeBrowser) onGlobal(tb *ftab, p map[string]any) (any, error) {
 	id := p["objectId"].(string)
 	parts := strings.SplitN(id, "/", 3)
-	if len(parts) != 3 || !strings.HasPrefix(parts[2], tb.id+"/"+tb.loader) {
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], tb.id+"/"+tb.loader) || !fb.worldLive(tb, parts[2]) {
 		return nil, cdptest.Error{Message: "Could not find object with given id"}
 	}
 	if strings.HasSuffix(parts[2], "/main") {
 		fb.mainRuns++
 	}
 	fn := p["functionDeclaration"].(string)
+	if strings.Contains(fn, "/*bp:extract*/") && fb.extract != nil {
+		var args []any
+		raw, _ := p["arguments"].([]any)
+		for _, a := range raw {
+			args = append(args, a.(map[string]any)["value"])
+		}
+		v, err := fb.extract(tb, args)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": map[string]any{"type": "object", "value": v}}, nil
+	}
 	expr := strings.TrimSuffix(strings.TrimPrefix(fn, "function() { return (\n"), "\n); }")
+	if expr == "globalThis" {
+		// A handle on the world's global, as EvalObject gets it.
+		return map[string]any{"result": map[string]any{"type": "object", "objectId": id}}, nil
+	}
 	v, err := fb.evaluate(tb, expr)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"result": map[string]any{"type": "object", "value": v}}, nil
+}
+
+// worldLive says whether world (as Page.createIsolatedWorld named it)
+// is in a document tb still shows: an iframe's world dies when its frame
+// navigates or goes.
+func (fb *fakeBrowser) worldLive(tb *ftab, world string) bool {
+	rest, ok := strings.CutPrefix(world, tb.id+"/"+tb.loader)
+	if !ok {
+		return false
+	}
+	id, loader, framed := strings.Cut(strings.TrimPrefix(rest, "/"), "@")
+	if !framed {
+		return true
+	}
+	o := frameOwner(tb.doc, id)
+	return o != nil && o.frameLoader == strings.TrimSuffix(loader, "/main")
 }
 
 func (fb *fakeBrowser) evaluate(tb *ftab, expr string) (any, error) {
@@ -469,7 +629,8 @@ func pageText(n *fnode) string {
 	return s
 }
 
-// snapshot is DOMSnapshot.captureSnapshot of tb's document.
+// snapshot is DOMSnapshot.captureSnapshot of tb's document, then the
+// documents of its in-process iframes.
 func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 	names, _ := p["computedStyles"].([]any)
 	var strs []string
@@ -482,97 +643,117 @@ func (fb *fakeBrowser) snapshot(tb *ftab, p map[string]any) any {
 		strs = append(strs, v)
 		return idx[v]
 	}
-	var parent, typ, name, value []int
-	var back []int64
-	var attrs [][]int
-	inputIdx, inputVal := []int{}, []int{}
-	subIdx, subVal := []int{}, []int{}
-	var subDocs []any
-	var lnode []int
-	var styles [][]int
-	var bounds [][4]float64
-	var paints []int
-	var walk func(n *fnode, p int, cursor string)
-	walk = func(n *fnode, p int, cursor string) {
-		if n.cursor != "" {
-			cursor = n.cursor
-		}
-		i := len(parent)
-		parent = append(parent, p)
-		switch n.tag {
-		case "#document":
-			typ = append(typ, 9)
-			name = append(name, s("#document"))
-			value = append(value, -1)
-		case "#text":
-			typ = append(typ, 3)
-			name = append(name, s("#text"))
-			value = append(value, s(n.text))
-		default:
-			typ = append(typ, 1)
-			name = append(name, s(strings.ToUpper(n.tag)))
-			value = append(value, -1)
-		}
-		back = append(back, n.backend)
-		var a []int
-		for _, v := range n.attrs {
-			a = append(a, s(v))
-		}
-		attrs = append(attrs, a)
-		if n.value != nil {
-			inputIdx = append(inputIdx, i)
-			inputVal = append(inputVal, s(*n.value))
-		}
-		if n.docURL != "" {
-			// An in-process iframe's document lives in documents[1..].
-			subIdx = append(subIdx, i)
-			subVal = append(subVal, 1+len(subDocs))
-			subDocs = append(subDocs, map[string]any{"documentURL": s(n.docURL)})
-		}
-		if n.box != nil {
-			lnode = append(lnode, i)
-			// The styles asked for, in order, up to the first the fake
-			// doesn't know.
-			var st []int
-		styles:
-			for _, name := range names {
-				v := map[string]string{"display": n.display, "visibility": n.visib, "pointer-events": n.pointer, "z-index": n.zIndex, "cursor": cursor}
-				val, ok := v[name.(string)]
-				switch {
-				case !ok:
-					break styles
-				case val == "":
-					val = "auto"
-				}
-				st = append(st, s(val))
+	var docs []any
+	// build adds a document (root, with its URL and title) and, as it
+	// meets them, its iframes' documents; it returns its index.
+	var build func(root *fnode, url, title, fid string, scroll [2]float64, top bool) int
+	build = func(root *fnode, url, title, fid string, scroll [2]float64, top bool) int {
+		at := len(docs)
+		docs = append(docs, nil)
+		var parent, typ, name, value []int
+		var back []int64
+		var attrs [][]int
+		inputIdx, inputVal := []int{}, []int{}
+		subIdx, subVal := []int{}, []int{}
+		var lnode []int
+		var styles [][]int
+		var bounds [][4]float64
+		var paints []int
+		var walk func(n *fnode, p int, cursor string)
+		walk = func(n *fnode, p int, cursor string) {
+			if n.cursor != "" {
+				cursor = n.cursor
 			}
-			styles = append(styles, st)
-			bounds = append(bounds, *n.box)
-			paints = append(paints, n.paint)
+			i := len(parent)
+			parent = append(parent, p)
+			switch n.tag {
+			case "#document":
+				typ = append(typ, 9)
+				name = append(name, s("#document"))
+				value = append(value, -1)
+			case "#text":
+				typ = append(typ, 3)
+				name = append(name, s("#text"))
+				value = append(value, s(n.text))
+			case "#shadow-root":
+				// Laid out by its host (give it no box): innerText, and so
+				// pageText, doesn't see what is in it.
+				typ = append(typ, 11)
+				name = append(name, s("#document-fragment"))
+				value = append(value, -1)
+			default:
+				typ = append(typ, 1)
+				name = append(name, s(strings.ToUpper(n.tag)))
+				value = append(value, -1)
+			}
+			back = append(back, n.backend)
+			var a []int
+			for _, v := range n.attrs {
+				a = append(a, s(v))
+			}
+			attrs = append(attrs, a)
+			if n.value != nil {
+				inputIdx = append(inputIdx, i)
+				inputVal = append(inputVal, s(*n.value))
+			}
+			switch {
+			case n.frameDoc != nil:
+				// An in-process iframe's whole document.
+				subIdx = append(subIdx, i)
+				subVal = append(subVal, build(n.frameDoc, n.docURL, "", frameID(n), [2]float64{}, false))
+			case n.docURL != "":
+				// Only its URL.
+				subIdx = append(subIdx, i)
+				subVal = append(subVal, len(docs))
+				docs = append(docs, map[string]any{"documentURL": s(n.docURL)})
+			}
+			if n.box != nil {
+				lnode = append(lnode, i)
+				// The styles asked for, in order, up to the first the fake
+				// doesn't know.
+				var st []int
+			styles:
+				for _, name := range names {
+					v := map[string]string{"display": n.display, "visibility": n.visib, "pointer-events": n.pointer, "z-index": n.zIndex, "cursor": cursor, "position": cmp.Or(n.position, "static")}
+					val, ok := v[name.(string)]
+					switch {
+					case !ok:
+						break styles
+					case val == "":
+						val = "auto"
+					}
+					st = append(st, s(val))
+				}
+				styles = append(styles, st)
+				bounds = append(bounds, *n.box)
+				paints = append(paints, n.paint)
+			}
+			for _, k := range n.kids {
+				walk(k, i, cursor)
+			}
 		}
-		for _, k := range n.kids {
-			walk(k, i, cursor)
+		walk(root, -1, "auto")
+		layout := map[string]any{"nodeIndex": lnode, "styles": styles, "bounds": bounds}
+		if inc, _ := p["includePaintOrder"].(bool); inc {
+			layout["paintOrders"] = paints
 		}
-	}
-	walk(tb.doc, -1, "auto")
-	layout := map[string]any{"nodeIndex": lnode, "styles": styles, "bounds": bounds}
-	if inc, _ := p["includePaintOrder"].(bool); inc {
-		layout["paintOrders"] = paints
-	}
-	if fb.bigDOM > 0 {
-		for len(back) < fb.bigDOM {
-			back = append(back, 0)
+		if top && fb.bigDOM > 0 {
+			for len(back) < fb.bigDOM {
+				back = append(back, 0)
+			}
 		}
+		docs[at] = map[string]any{
+			"documentURL": s(url), "title": s(title), "frameId": s(fid),
+			"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
+				"backendNodeId": back, "attributes": attrs,
+				"inputValue":           map[string]any{"index": inputIdx, "value": inputVal},
+				"contentDocumentIndex": map[string]any{"index": subIdx, "value": subVal}},
+			"layout":        layout,
+			"scrollOffsetX": scroll[0], "scrollOffsetY": scroll[1],
+		}
+		return at
 	}
-	docs := append([]any{map[string]any{
-		"documentURL": s(tb.url), "title": s(tb.title), "frameId": s("F-" + tb.id),
-		"nodes": map[string]any{"parentIndex": parent, "nodeType": typ, "nodeName": name, "nodeValue": value,
-			"backendNodeId": back, "attributes": attrs,
-			"inputValue":           map[string]any{"index": inputIdx, "value": inputVal},
-			"contentDocumentIndex": map[string]any{"index": subIdx, "value": subVal}},
-		"layout":        layout,
-		"scrollOffsetX": tb.scroll[0], "scrollOffsetY": tb.scroll[1],
-	}}, subDocs...)
+	build(tb.doc, tb.url, tb.title, "F-"+tb.id, tb.scroll, true)
 	return map[string]any{
 		"documents": docs,
 		"strings":   strs,
@@ -642,7 +823,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(func() { _ = d.Close() })
 	fb := newFakeBrowser(t)
 	rt := sessionstest.New(dir)
-	rt.Control = fb.Handler(nil)
+	rt.Control = fb.Handler(http.HandlerFunc(fb.serveControl))
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	m, err := sessions.NewManager(d, rt, sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
 	if err != nil {

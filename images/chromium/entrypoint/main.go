@@ -32,6 +32,21 @@ import (
 )
 
 func main() {
+	// The network namespace's helper, and what the checks run in
+	// Chromium's place (netns.go, netnscheck.go, sandboxcheck.go), take
+	// arguments of their own.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case netnsExecArg:
+			os.Exit(runNetnsExec(os.Args[2:]))
+		case sandboxNestedArg:
+			os.Exit(runSandboxNested())
+		case netnsProbeArg:
+			os.Exit(runNetnsProbe(os.Args[2:]))
+		case netnsDecoyArg:
+			os.Exit(runNetnsDecoy())
+		}
+	}
 	if check := checkMode(os.Args); check != nil {
 		os.Exit(check())
 	}
@@ -56,6 +71,8 @@ func checkMode(args []string) func() int {
 		return func() int { return runProxyCheck(os.Stdout) }
 	case spareKeysArg:
 		return func() int { return runSpareKeys(os.Stdout) }
+	case netnsCheckArg:
+		return func() int { return runNetnsCheck(os.Stdout) }
 	}
 	return nil
 }
@@ -105,12 +122,8 @@ func run(log *slog.Logger) error {
 	}
 	fwd.block = newBlocker(set)
 	fwd.block.log = log
-	fln, err := net.Listen("tcp", forwarderAddr)
-	if err != nil {
-		return fmt.Errorf("start the proxy forwarder: %w", err)
-	}
-	defer func() { _ = fln.Close() }()
-	go fwd.serve(fln)
+	// The forwarder's listener comes with Chromium (startChromium): in
+	// Chromium's own network namespace, or on the container's loopback.
 	where, err := decideGeo(cfg, upstream != nil, startLookup(ctx, fwd, cfg.GeoURL))
 	if err != nil {
 		return err
@@ -145,12 +158,6 @@ func run(log *slog.Logger) error {
 		close(desktopStopping)
 		desktop.stop(syscall.SIGTERM, 5*time.Second)
 	}()
-	// Chromium starts once the network has stopped changing, so its first
-	// page loads aren't cut off as the network "changes".
-	if err := settleNetwork(ctx, log, xvfb, 5*time.Second, ipv6Settled); err != nil {
-		return err
-	}
-
 	// The session bus and the file chooser portal come up before
 	// Chromium, which looks for the portal once, as it starts. Without
 	// them the browser doesn't start: Chromium would show its GTK dialog,
@@ -171,32 +178,35 @@ func run(log *slog.Logger) error {
 	}
 	defer audio.stop()
 
-	chromium := exec.Command(chromiumBinary, chromiumArgs(cfg, smallShm())...)
-	chromium.Env = chromiumEnv(os.Environ(), where.env(), bus, audio, cfg.Visual)
-	fatal, err := watchFatal(chromium, func(msg string) { log.Warn(msg) })
+	newChromium := func() *exec.Cmd {
+		c := exec.Command(chromiumBinary, chromiumArgs(cfg, smallShm())...)
+		c.Env = chromiumEnv(os.Environ(), where.env(), bus, audio, cfg.Visual)
+		return c
+	}
+	started, err := startChromium(ctx, log,
+		func() (*chromium, error) { return startInNetns(ctx, log, newChromium(), fwd) },
+		func() (*chromium, error) { return startOnContainerNetwork(log, newChromium(), fwd) },
+		// On the container's network, Chromium starts once the network
+		// has stopped changing, so its first page loads aren't cut off as
+		// the network "changes". In its own namespace the network is up
+		// before it starts and never changes.
+		func() error { return settleNetwork(ctx, log, xvfb, 5*time.Second, ipv6Settled) })
 	if err != nil {
 		return fmt.Errorf("start Chromium: %w", err)
 	}
-	browser, err := spawn(chromium)
-	pid := 0
-	if err == nil {
-		pid = chromium.Process.Pid
-	}
-	fatal.started(pid)
-	if err != nil {
-		return fmt.Errorf("start Chromium: %w", err)
-	}
-	portal.setBrowser(browser.pid)
-	_, browserStart, _ := procTree{root: "/proc"}.stat(browser.pid)
+	defer started.close()
+	browser, pid, fatal, cdpClient := started.proc, started.pid, started.fatal, started.cdp
+	portal.setBrowser(pid)
+	_, browserStart, _ := procTree{root: "/proc"}.stat(pid)
 	audioStopping := make(chan struct{})
-	audioWatchDone := watchAudio(ctx, log, audio, audioBrowser{pid: browser.pid, start: browserStart}, audioStopping)
+	audioWatchDone := watchAudio(ctx, log, audio, audioBrowser{pid: pid, start: browserStart}, audioStopping)
 	stopAudioWatch := sync.OnceFunc(func() {
 		close(audioStopping)
 		<-audioWatchDone
 	})
 	defer stopAudioWatch()
 
-	cdp := &http.Client{Timeout: time.Second}
+	cdp := &http.Client{Transport: cdpClient.Transport, Timeout: time.Second}
 	if err := waitFor(ctx, browser, 30*time.Second, func() bool {
 		resp, err := cdp.Get("http://" + cdpAddr + "/json/version")
 		if err != nil {
@@ -212,28 +222,31 @@ func run(log *slog.Logger) error {
 		default:
 		}
 		stopAudioWatch()
-		reason := giveUp(fatal, ended, exited, func() { _ = stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus) })
+		reason := giveUp(fatal, ended, exited, func() { _ = stopBrowser(browser, cdpClient, cdpAddr, cfg.StopTimeout, portal, bus) })
 		return fmt.Errorf("chromium: %w%s", err, reason)
 	}
 
 	ln, err := listenControl(cfg.ControlSocket)
 	if err != nil {
 		stopAudioWatch()
-		_ = stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus)
+		_ = stopBrowser(browser, cdpClient, cdpAddr, cfg.StopTimeout, portal, bus)
 		return err
 	}
 	defer func() { _ = os.Remove(cfg.ControlSocket) }()
 	vis := newVisual(cfg.Width, cfg.Height)
 	if cfg.Visual {
 		vis.tree = newTreeReader(bus.address(), cfg.Width, cfg.Height)
+		vis.secrets = true
 	}
 	srv := &http.Server{
-		Handler: newControlHandler(cdpAddr,
+		Handler: newControlHandler(cdpAddr, cdpClient,
 			&streamer{command: func() *exec.Cmd { return exec.Command("gst-launch-1.0", streamArgs()...) }},
 			&streamer{command: func() *exec.Cmd { return exec.Command("gst-launch-1.0", recordArgs(cfg.Width, cfg.Height)...) },
 				contentType: "video/mp4", wait: 2 * time.Second},
 			newAudioStreamer(audio),
-			vis, fwd, where, portal, "the file chooser portal isn't running in this browser"),
+			newVideoStreamer(cfg.Width, cfg.Height, audio),
+			&leveler{command: func() *exec.Cmd { return levelCommand(audio) }},
+			vis, fwd, where, started.network, portal, "the file chooser portal isn't running in this browser"),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() { _ = srv.Serve(ln) }()
@@ -254,7 +267,7 @@ func run(log *slog.Logger) error {
 	log.Info("stopping: closing Chromium", "timeout", cfg.StopTimeout)
 	stopAudioWatch()
 	_ = srv.Close()
-	if err := stopBrowser(browser, cdpAddr, cfg.StopTimeout, portal, bus); err != nil {
+	if err := stopBrowser(browser, cdpClient, cdpAddr, cfg.StopTimeout, portal, bus); err != nil {
 		return err
 	}
 	log.Info("Chromium closed", "status", describe(browser.status))
@@ -410,18 +423,18 @@ func listenControl(path string) (net.Listener, error) {
 }
 
 // closeChromium trims excess tabs to maxRestoredTabs, then closes Chromium
-// through Browser.close over CDP at cdp and waits up to timeout, then kills
-// it. Trimming is best-effort under its own short deadline so it can never
-// stop Browser.close from flushing cookies. If CDP doesn't answer it falls
+// through Browser.close over CDP at cdp, through client, and waits up to
+// timeout, then kills it. Trimming is best-effort under its own short
+// deadline so it can never stop Browser.close from flushing cookies. If CDP doesn't answer it falls
 // back to SIGTERM, which can lose recent cookie writes, so that is an error
 // too: nil means the profile is safely on disk.
-func closeChromium(p *process, cdp string, timeout time.Duration) error {
+func closeChromium(p *process, client *http.Client, cdp string, timeout time.Duration) error {
 	trimCtx, trimCancel := context.WithTimeout(context.Background(), min(trimTabsTimeout, timeout))
-	_ = trimTabs(trimCtx, cdp, maxRestoredTabs)
+	_ = trimTabs(trimCtx, client, cdp, maxRestoredTabs)
 	trimCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err := closeBrowser(ctx, cdp)
+	err := closeBrowser(ctx, client, cdp)
 	cancel()
 	if err != nil {
 		exited := p.stop(syscall.SIGTERM, timeout)
@@ -439,6 +452,9 @@ type process struct {
 	pid    int
 	done   chan struct{}
 	status syscall.WaitStatus // valid once done is closed
+	// inner, if not 0, is the pid of the command this process, the
+	// network namespace's helper, runs (netns.go): killed along with it.
+	inner int
 }
 
 func spawn(cmd *exec.Cmd) (*process, error) {
@@ -481,6 +497,12 @@ func (p *process) wait(timeout time.Duration) bool {
 	case <-p.done:
 		return true
 	case <-time.After(timeout):
+	}
+	if p.inner != 0 {
+		// Before the helper, whose death kills it too, while its pid
+		// can't have been reused: the helper hasn't exited, so it hasn't
+		// reaped it.
+		_ = syscall.Kill(p.inner, syscall.SIGKILL)
 	}
 	_ = p.cmd.Process.Kill()
 	<-p.done

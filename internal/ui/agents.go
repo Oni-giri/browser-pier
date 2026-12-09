@@ -25,7 +25,9 @@ type tokenForm struct {
 	All      bool
 	Profiles []string
 	Chosen   map[string]bool
-	Error    string
+	// VaultFills: the token may request logins from the vault.
+	VaultFills bool
+	Error      string
 	// Secret is the new token, shown once.
 	Secret string
 }
@@ -85,7 +87,7 @@ func (u *UI) createToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := tokenForm{Name: strings.TrimSpace(r.PostFormValue("name")), All: r.PostFormValue("scope") != "some",
-		Profiles: d.Profiles, Chosen: map[string]bool{}}
+		Profiles: d.Profiles, Chosen: map[string]bool{}, VaultFills: r.PostFormValue("vault_fills") == "on"}
 	var chosen []string
 	for _, p := range r.PostForm["profile"] {
 		if slices.Contains(d.Profiles, p) && !f.Chosen[p] {
@@ -105,12 +107,12 @@ func (u *UI) createToken(w http.ResponseWriter, r *http.Request) {
 		if f.All {
 			chosen = nil
 		}
-		_, secret, err := u.web.Tokens().Create(r.Context(), f.Name, f.All, chosen)
+		_, secret, err := u.web.Tokens().CreateToken(r.Context(), auth.NewToken{Name: f.Name, All: f.All, Profiles: chosen, VaultFills: f.VaultFills})
 		if err != nil {
 			u.log.Error("creating a token", "err", err)
 			f.Error = "Couldn't create the token."
 		} else {
-			u.log.Info("agent token created from the UI", "name", f.Name, "all_profiles", f.All)
+			u.log.Info("agent token created from the UI", "name", f.Name, "all_profiles", f.All, "vault_fills", f.VaultFills)
 			f.Secret = secret
 		}
 	}
@@ -134,10 +136,50 @@ func (u *UI) revokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Its open CDP connections close, and its page calls and input
-	// actions under way break off, at once.
+	// actions under way break off, at once; so do its credential
+	// approvals no one has answered.
 	u.m.DisconnectToken(id)
+	u.cancelCredentials(r, id)
 	u.log.Info("agent token revoked from the UI", "name", tok.Name)
 	done(w, r, "/agents", tok.Name+" revoked", false)
+}
+
+// editToken changes what a token may do: for now, whether it may request
+// logins from the vault. Turning that off cancels its credential
+// approvals no one has answered.
+func (u *UI) editToken(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	id := r.PathValue("id")
+	tok, err := u.web.Tokens().Get(r.Context(), id)
+	if err != nil {
+		done(w, r, "/agents", "That token is gone", true)
+		return
+	}
+	on := r.PostFormValue("vault_fills") == "on"
+	if err := u.web.Tokens().SetVaultFills(r.Context(), id, on); err != nil {
+		u.log.Error("changing a token", "err", err)
+		done(w, r, "/agents", "Couldn't change "+tok.Name, true)
+		return
+	}
+	if !on {
+		u.cancelCredentials(r, id)
+	}
+	u.log.Info("agent token changed from the UI", "name", tok.Name, "vault_fills", on)
+	msg := tok.Name + " may no longer request logins"
+	if on {
+		msg = tok.Name + " may request logins from the vault"
+	}
+	done(w, r, "/agents", msg, false)
+}
+
+// cancelCredentials cancels the token's unanswered credential approvals.
+func (u *UI) cancelCredentials(r *http.Request, tokenID string) {
+	if u.handoffs == nil {
+		return
+	}
+	if err := u.handoffs.CancelCredentials(r.Context(), tokenID); err != nil {
+		u.log.Warn("cancelling a token's credential approvals", "err", err)
+	}
 }
 
 // lastUsed says when a token was last used.

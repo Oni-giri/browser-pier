@@ -41,7 +41,7 @@ var (
 		regexp.MustCompile(`(?i)\bpasscode\b`),
 		regexp.MustCompile(`(?i)\bCDP mode\b`),
 		regexp.MustCompile(`(?i)\bhuman mode\b`),
-		regexp.MustCompile(`(?i)\bmaster password\b`),
+		// "master password" is valid for Bitwarden/Vaultwarden vault docs (BROWSERPIER_VAULT_MASTER_PASSWORD).
 		regexp.MustCompile(`(?i)\bhuman-in-the-loop\b`),
 	}
 )

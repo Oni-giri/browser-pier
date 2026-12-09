@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.9.0
+
+**Before you update:**
+- The browser definition changed (`docker.Spec` 23: audio level endpoint for sound watches, managed policies silencing unsolicited network time and captive portal queries, Chromium isolated in its own network namespace, and Visual-mode pre-bound stdin secret typing), so browsers started by 0.8.x are closed gracefully on the first start of 0.9.0, logins kept, and start again under the new definition the next time they're used. Restart any browser still running on the old image so it picks up the new sandbox and policies.
+- **No going back to 0.8.x:** 0.9.0 adds database migrations for per-profile pace, Vaultwarden login links, the per-token vault-fills switch, standing approvals, and 30-day fill history; 0.8.x won't open the database afterwards. Back up `./data` first.
+
+**New**
+- **Vaultwarden credential and 2FA fills with per-use approval:** connect BrowserPier to a self-hosted Vaultwarden instance (Settings → Vault, using a dedicated account with a shared view-only collection), link one login item per profile (Edit → Login, automatically disabling Chromium's own password manager via a read-only policy mount), and allow chosen agent tokens to request fills via the per-token **May request logins from the vault** switch (off by default, configurable in Agents or via `browserpier token create -vault-fills` / `token set ID -vault-fills=true|false`).
+  - Agents call `POST /api/sessions/{id}/credential` or MCP `fill_credential` (`username`, `password`, or `totp`). BrowserPier verifies the page's origin, focused field classification, and form action without ever reading field values or exposing secrets to agents, logs, URLs, command lines, or raw CDP (raw CDP text frames and `/json/list` are scrubbed once a secret is filled, closing with `1009` over 64 MiB).
+  - Each use opens a server-worded credential approval (never link-only: requires at least the handoff PIN, or full sign-in if no PIN is set; opening the link never gives control) with **No**, **Allow once**, **Always**, and **I'll do it myself**.
+  - **Standing approvals (`Always`) and 30-day fill history:** scoped by token, profile, item, origin, path, field, and session mode; disabled on Full sign-in profiles and re-prompting items; TOTP **Always** requires a second confirmation; auto-revoked on token revoke, switch toggle-off, profile delete, item unlink/replace, or 90 days unused; manageable alongside the 30-day persistent fill history on each profile page.
+  - Visual-mode fills pre-bind non-ASCII characters in X11's keyboard map before piping each stretch to `xdotool type --file -` on stdin, with origin-change fill lockout until a person handles a handoff.
+- **Chromium network-namespace isolation:** Chromium now runs by default inside its own unprivileged user and network namespace with a dead-end `veth` interface and zero direct route out, receiving its proxy and CDP sockets over `SCM_RIGHTS` FD passing from the entrypoint (falling back with a visible warning on hosts that cannot create nested namespaces; includes `netns-check`).
+- **Watches Phase 2:** new `sound`, `silent`, `chooser_opened`, `download_finished`, and `element` watch conditions, `snapshot` event payloads (`snapshot: true`), and `watch.fired` webhook doorbell notifications.
+- **Structured data extraction (`extract`):** `POST /api/sessions/{id}/extract` and MCP `extract` read structured fields, lists, and attributes from the active tab in one call, fenced like all other page output.
+- **Encrypted cookie & localStorage export:** admin-only **Export cookies (JSON)** in a stopped profile's `⋯` menu writes an age-encrypted Playwright `storageState` archive (cookies plus offline LevelDB `localStorage`), matching the existing cookie import flow.
+- **Same-process iframes in page tools:** `snapshot`, `find`, `diff`, `wait_for`, `act`, and `page_content` now read and act inside same-process iframes (per-frame refs, per-frame isolated worlds, cross-frame hit testing, ancestor iframe visibility checks in `wait_for`, zero new CDP methods), while keeping cross-origin / out-of-process iframes as a single `(not read)` line.
+
+**Changed for people running BrowserPier**
+- **Refused local-network connections in Activity:** the profile page's Activity panel now lists recent private/LAN addresses refused by the browser's egress forwarder (pointing directly to **Edit settings → Let pages reach the local network**) plus a summary of always-blocked loopback/link-local/metadata hits, on demand and never exposed to agents.
+- **Per-profile default pace:** set a profile's default input pace (`human` or `instant`) in New/Edit profile.
+- **Recording player aligned with the activity log:** recordings now align with the profile's kept activity log runs.
+- **Quieter browser egress:** managed Chromium policies disable Chromium's unsolicited start-up network time query (`clients2.google.com/time/1/current`) and certificate-error captive portal probe (`connectivitycheck.gstatic.com/generate_204`).
+
+**Changed for agents**
+- **Fixed and popover controls prioritized in `snapshot`:** overlays, cookie banners, and open popovers appear first under `-- on top of the page --` before the rest of the viewport.
+- **Shadow DOM in `wait_for`:** `wait_for {text}` now searches inside open shadow roots.
+- **Ad-blocking improvements:** bare `@@||name^` exception lines are honoured when compiling blocklists, and `snapshot` appends a post-fence `N connections blocked` note when ad blocking is active and connections were refused.
+- **`login` field visibility:** `GET /api/profiles` and MCP `list_profiles` include linked login labels and available field booleans only for tokens with **May request logins from the vault** enabled (omitted completely otherwise).
+
+**Fixed & Maintenance**
+- Stabilized non-ASCII Visual-mode typing for vault secrets via `keymap.go` spare-key pre-binding and anchored `TestTOTPFillsAFreshCode` to the current TOTP window.
+- Enforced unique headings across the built-in docs site and fixed capture activity-log recording coverage.
+
+## 0.8.0
+
+**Before you update:**
+- The browser definition changed (private PulseAudio null sink, `AudioServiceSandbox`, and `/audio` + `/video` capture streams on the control socket; `docker.Spec` 18), so browsers started by 0.7.x are closed gracefully on the first start of 0.8.0, logins kept, and start again under the new definition the next time they're used.
+- **Sites see a new audio output, once:** every browser now runs with a private PulseAudio null sink (`enumerateDevices()` reports one `audiooutput`, `AudioContext.sampleRate` is `48000` Hz, no microphone input is exposed, and nothing is spoofed), so each profile's audio fingerprint shifts once with this update and stays stable across restarts.
+- **No going back to 0.7.x:** 0.8.0 adds a database migration for the per-profile sound/video capture switch, and 0.7.x won't open it afterwards. Back up `./data` first.
+
+**Changed for people running BrowserPier**
+- **Sound output in every browser:** each browser container runs its own locked-down PulseAudio null sink on a private `0700` Unix socket (no host audio device, no D-Bus, X11, or network listener, `--disallow-module-loading`) with Chromium's audio utility process running under `--enable-features=AudioServiceSandbox` and automatic recovery if the sound daemon restarts, leaving logins intact.
+- **Per-profile capture switch and separate storage limit:** a new admin-only switch, **Agents may capture sound** (off by default, never enabled by agents or profile imports), lets agents capture sound or video + sound on that profile; turning it off stops any running capture at once. Settings adds **Space for captures** (1 GB default, 1 GB free-disk floor, 24-hour retention), completely separate from admin session recordings.
+- **Capture status and admin controls:** the profile page shows a non-orange **Capturing** or **Capture paused** pill with a **Stop** button, the live view shows a capture status line, the stop-browser confirmation dialog warns when an agent is capturing, and the profile page lists captures with paired `.mp4` and `.ogg` downloads and delete actions.
+
+**New**
+- **Agent sound capture:** `POST/GET/DELETE /api/sessions/{id}/capture`, `GET /api/sessions/{id}/captures`, `GET /api/sessions/{id}/captures/{cid}/{file}`, and `DELETE /api/sessions/{id}/captures/{cid}` over REST, plus `start_capture`, `capture_status`, and `stop_capture` over MCP. Captures mono Opus-in-Ogg segments (up to 10 minutes each, ~32 kbit/s / ~15.5 MB/hr) with ~1 s planned overlap between consecutive segments so speech-to-text loses no words, downloadable while the capture is running and after the session ends (`application/octet-stream`, `nosniff`, `Content-Security-Policy: sandbox`).
+- **Agent video + sound capture (whole screen or region):** pass `video: true` and an optional `region` (`{x, y, w, h}` in screen pixels over REST, or `{x, y, width, height}` in the last screenshot's pixels over MCP, scaled like `zoom`) to capture H.264 + Opus fragmented MP4 (5 fps, 3/4 screen size for whole screen or 1:1 full resolution for an explicit region, clamped and rounded down to even dimensions `>= 2`) alongside the sound-only `.ogg` segment.
+- **Takeover gating, session lifecycle, and isolation:** captures pause before Take control, handoff opening, `HoldSession`, or `PauseRecording` returns, drop any trailing bytes, and start a fresh segment only after hand-back fences input and empties both clipboards. Active captures keep the browser from stopping as idle up to `max_minutes` (45 default, 120 max), expose `capturing_by` on sessions (and `"capturing (<token>)"` in out-of-room reports), isolate files per token, and stop immediately on token revocation.
+
+**Fixed & Maintenance**
+- Synced the dark live-view reference screen and screenshots with the live-view bar and clipboard popover.
+- Updated `github.com/modelcontextprotocol/go-sdk` to `1.9.0`, bumped the Docker and docs-site Node toolchain to Node 26, and updated `actions/setup-go` to `7.1.0`.
+
 ## 0.7.0
 
 **Before you update:**

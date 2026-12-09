@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -169,6 +170,9 @@ type Manager struct {
 	keptEnds     map[keptKey]*keptEnd
 	watchBytes   int
 	watchByHand  bool
+	// doorbell rings the admin's webhook as a watch set with webhook
+	// fires (SetWatchDoorbell); nil for none.
+	doorbell WatchDoorbell
 
 	// rec records screens and recStore keeps the recordings
 	// (SetRecorder); nil for none.
@@ -268,8 +272,16 @@ type live struct {
 	// firedRun is how many firings the last entry of the log counts, if
 	// it is one ("Watch fired (×12)").
 	firedRun int
-	// holds counts HoldSession holds: page calls wait while there is one.
-	holds int
+	// holds counts HoldSession and FillHold holds: page calls wait while
+	// there is one. fillHolds counts the FillHold ones, which also keep
+	// agents' input and CDP connections, and a person's Take control,
+	// off (fill.go).
+	holds     int
+	fillHolds int
+	// fillsLocked: a credential fill saw the page move to another site
+	// while it typed; no fill until a person has had the browser through
+	// a handoff (LockFills).
+	fillsLocked bool
 	// generation changes each time a person takes the browser.
 	generation uint64
 	// human is set while a person has control from the live view, and
@@ -286,6 +298,11 @@ type live struct {
 	// Running. EndHandoff only ends control taken for its own epoch, so
 	// an agent handoff never drops a person's direct takeover.
 	humanHelpEpoch uint64
+	// hadHelpEpoch is the last helpEpoch under which a person took
+	// control, kept once they hand back: a person who had the browser
+	// for a handoff has seen where it is, even if they handed it back
+	// before the handoff ended (EndHandoff, LockFills).
+	hadHelpEpoch uint64
 	// releasing is set while ReleaseControl empties the clipboard, before
 	// human is cleared; humanInputs counts the person's inputs under way
 	// (HumanInput), which it waits for first.
@@ -670,8 +687,15 @@ func (m *Manager) begin(ctx context.Context, profile string, opts StartOptions) 
 		WHERE profile = ? AND state IN ('starting', 'running', 'needs_help', 'stopping')`, now.UnixMilli(), profile); err != nil {
 		return nil, p, err
 	}
+	// A profile with a vault login starts with Chromium's password manager
+	// off, and the session says so.
+	linked, err := m.profiles.HasLogin(ctx, profile)
+	if err != nil {
+		return nil, p, err
+	}
 	s := Session{ID: newID(), Profile: profile, Mode: mode, State: Starting, CreatedAt: now, UpdatedAt: now, BlockAds: p.BlockAds && !opts.AllowAds,
-		Width: p.Width, Height: p.Height} // the profile launch starts it with
+		Width: p.Width, Height: p.Height, // the profile launch starts it with
+		PasswordManagerDisabled: linked}
 	if err := insertSession(ctx, m.db, s); err != nil {
 		return nil, p, err
 	}
@@ -811,6 +835,13 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 			"BROWSERPIER_MODE=" + string(m.snapshot(l).Mode),
 		},
 	}
+	if m.snapshot(l).PasswordManagerDisabled {
+		if err := m.writeVaultPolicy(); err != nil {
+			m.abort(l, "", fmt.Sprintf("writing the password manager policy: %v", err))
+			return
+		}
+		spec.VaultPolicy = filepath.Join(m.layout.HostDataDir, docker.VaultPolicyPath)
+	}
 	var cid string
 	for retried := false; ; retried = true {
 		var err error
@@ -846,6 +877,39 @@ func (m *Manager) launch(l *live, p profiles.Profile) {
 	}
 	m.watch(l, cid)
 	m.awaitReady(l, cid)
+}
+
+// writeVaultPolicy writes the policy that turns off Chromium's password
+// manager (docker.VaultPolicyJSON) unless it is there already. Its folder
+// is BrowserPier's own and never mounted whole into a browser; the file
+// is mounted read-only, so no browser can change it. It is replaced, not
+// rewritten, so a browser running with it keeps the file it has.
+func (m *Manager) writeVaultPolicy() error {
+	path := filepath.Join(m.layout.DataDir, docker.VaultPolicyPath)
+	if b, err := os.ReadFile(path); err == nil && bytes.Equal(b, docker.VaultPolicyJSON) { //nolint:gosec // a fixed path under the data dir
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // browsers must read it, as any user they run as
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".policy-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(docker.VaultPolicyJSON); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // prepare creates the profile's folders and writes this start's marker.
@@ -940,6 +1004,7 @@ func (m *Manager) awaitReady(l *live, cid string) {
 	for {
 		if healthy(m.ctx, sock) {
 			m.recordLocation(sock, m.snapshot(l).Profile)
+			m.logNetwork(sock, m.snapshot(l).Profile)
 			select {
 			case <-l.done:
 				return
@@ -1300,6 +1365,29 @@ func (m *Manager) recordLocation(sock, profile string) {
 	}
 }
 
+// logNetwork logs why the browser's Chromium has no network namespace of
+// its own, if it hasn't (see the entrypoint's startChromium). An image
+// from before answers 404, and says nothing.
+func (m *Manager) logNetwork(sock, profile string) {
+	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://control/network", nil)
+	resp, err := controlClient(sock).Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var n struct {
+		Warning string `json:"warning"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&n) != nil {
+		return
+	}
+	if n.Warning != "" {
+		m.log.Warn("browser network", "profile", profile, "warning", n.Warning)
+	}
+}
+
 // cleanup reads a stopped container's last log line and removes it.
 func (m *Manager) cleanup(cid string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1480,6 +1568,9 @@ func (m *Manager) Attach(ctx context.Context, id, tokenID, agent string) (contex
 	if l.human {
 		return nil, nil, ErrHumanDriving
 	}
+	if l.fillHolds > 0 {
+		return nil, nil, ErrFillHeld
+	}
 	cctx, cancel := context.WithCancel(ctx)
 	c := &conn{tokenID: tokenID, agent: agent, cancel: cancel}
 	if l.conns == nil {
@@ -1498,6 +1589,7 @@ func (m *Manager) Attach(ctx context.Context, id, tokenID, agent string) (contex
 			if m.live[l.sess.Profile] == l {
 				m.agentActedLocked(l)
 			}
+			m.inputsDone.Broadcast() // FillHold waits for connections to go
 			m.mu.Unlock()
 		})
 	}, nil
@@ -1873,6 +1965,12 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 		return nil, ErrHandoffEnded
 	}
 	l.lastActivity = m.now() // idle time starts at hand-back
+	if l.hadHelpEpoch == epoch {
+		// A person had the browser for this handoff, still or before
+		// they handed it back: they have seen where it is, so fills may
+		// go on (LockFills).
+		l.fillsLocked = false
+	}
 	if l.human && l.humanHelpEpoch == epoch {
 		done = m.beginReleaseLocked(l, id)
 	}

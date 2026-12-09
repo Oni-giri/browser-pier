@@ -38,6 +38,7 @@ type API struct {
 	web      *auth.Web
 	files    *files.Store
 	handoffs *handoff.Service
+	vault    handoff.Vault   // which fields profiles' logins have, if set
 	settings *settings.Store // the admin's defaults for new profiles, if set
 	log      *slog.Logger
 	public   string // BROWSERPIER_PUBLIC_URL, if set
@@ -61,7 +62,7 @@ func New(m *sessions.Manager, web *auth.Web, fs *files.Store, log *slog.Logger, 
 	tree.SetLogger(log)
 	a := &API{m: m, web: web, files: fs, log: log, public: strings.TrimRight(publicURL, "/"), tools: tools, tree: tree}
 	m.OnEnd(a.choosers.forget)
-	m.SetWatchSources(watch.New(m))
+	m.SetWatchSources(watch.New(m).With(tools, tree, fs))
 	if web != nil {
 		m.SetTokenCheck(a.checkToken)
 	}
@@ -151,8 +152,10 @@ func (a *API) Register(mux Router) {
 	}
 	// Many CDP clients can't set headers, so the CDP proxy also takes a
 	// ticket as ?ticket=; never the token, which a proxy in front could log.
-	// It isn't scrubbed: raw CDP is full control of the browser, which can
-	// read any field's value (SPEC §11).
+	// It scrubs what the browser sends back itself, message by message
+	// (relayCDP), rather than as an agent route: raw CDP is full control of
+	// the browser, so an agent set on it could still read a filled value
+	// some other way (a screenshot, say; SPEC §11).
 	proxied := func(h http.HandlerFunc) http.Handler { return a.web.RequireTokenOrCDPTicket(h) }
 	mux.Handle("GET /cdp/{profile}", proxied(a.cdp))
 	mux.Handle("GET /cdp/{profile}/{path...}", proxied(a.cdp))
@@ -172,6 +175,7 @@ type profileJSON struct {
 	Locale        string `json:"locale,omitempty"`    // set by hand
 	LocalNetwork  bool   `json:"local_network"`       // pages may reach private addresses
 	BlockAds      bool   `json:"block_ads"`           // the browser blocks ad and tracker domains
+	Pace          string `json:"pace"`                // input's pace when a call doesn't say: human or instant
 	// Site is the main site as set, whose favicon is the profile's icon in
 	// the web UI. The one BrowserPier infers from the history isn't shown:
 	// it is read from pages.
@@ -183,6 +187,9 @@ type profileJSON struct {
 	Status    string        `json:"status"` // the live session's state, or stopped
 	SessionID string        `json:"session_id,omitempty"`
 	InUseBy   []string      `json:"in_use_by,omitempty"`
+	// Login is the profile's login from the vault, for a token that may
+	// request logins only ([] when none is linked); absent for others.
+	Login *[]loginJSON `json:"login,omitempty"`
 }
 
 type locationJSON struct {
@@ -209,6 +216,7 @@ func (a *API) profileOut(p profiles.Profile) profileJSON {
 		Locale:          p.Locale,
 		LocalNetwork:    p.LocalNetwork,
 		BlockAds:        p.BlockAds,
+		Pace:            string(p.Pace),
 		Site:            p.Site,
 		IconGlyph:       p.IconGlyph,
 		IconColor:       p.IconColor,
@@ -231,12 +239,19 @@ func (a *API) listProfiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := []profileJSON{}
+	// One bound for all the vault's answers.
+	vctx, cancel := context.WithTimeout(r.Context(), loginsWait)
+	defer cancel()
 	for _, p := range all {
 		if p.ImportState == profiles.ImportNew {
 			continue
 		}
 		if tok.Allows(p.Name) {
-			out = append(out, a.profileOut(p))
+			j := a.profileOut(p)
+			if tok.VaultFills {
+				j.Login = a.logins(vctx, p.Name)
+			}
+			out = append(out, j)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": out})
@@ -251,6 +266,7 @@ type createProfileJSON struct {
 	Proxy           *string     `json:"proxy"`
 	LocalNetwork    *bool       `json:"local_network"`
 	BlockAds        *bool       `json:"block_ads"`
+	Pace            *string     `json:"pace"`
 	Site            *string     `json:"site"`
 	IconGlyph       *string     `json:"icon_glyph"`
 	IconColor       *string     `json:"icon_color"`
@@ -322,6 +338,10 @@ func (a *API) createProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		p.BlockAds = true
 	}
+	if in.Pace != nil {
+		// How input looks, not a security setting: an agent may choose.
+		p.Pace = profiles.Pace(*in.Pace)
+	}
 	if in.Site != nil {
 		p.Site = profiles.NormalizeSite(*in.Site)
 	}
@@ -345,7 +365,11 @@ func (a *API) createProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.log.Info("profile created", "profile", created.Name, "token", tok.Name)
-	writeJSON(w, http.StatusCreated, a.profileOut(created))
+	out := a.profileOut(created)
+	if tok.VaultFills {
+		out.Login = &[]loginJSON{} // a new profile has none
+	}
+	writeJSON(w, http.StatusCreated, out)
 }
 
 type sessionJSON struct {
@@ -756,6 +780,34 @@ func checkInput(path string, body []byte) error {
 	return fmt.Errorf("pace %q: want human or instant", pace)
 }
 
+// withDefaultPace gives an input body that doesn't set a pace the
+// profile's default, when that is instant (human is the browser's own
+// default). A call's own pace always wins. The pace is looked for as the
+// browser decodes it, in any case; a body that isn't a JSON object, or
+// a profile that can't be read, goes on as it was.
+func (a *API) withDefaultPace(ctx context.Context, profile string, body []byte) []byte {
+	p, err := a.m.Profiles().Get(ctx, profile)
+	if err != nil || p.Pace != profiles.PaceInstant {
+		return body
+	}
+	var given struct{ Pace string }
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &given) != nil || given.Pace != "" || json.Unmarshal(body, &fields) != nil || fields == nil {
+		return body
+	}
+	for k := range fields {
+		if strings.EqualFold(k, "pace") {
+			delete(fields, k) // an empty one
+		}
+	}
+	fields["pace"] = json.RawMessage(`"instant"`)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // takeDownloadWait takes download_wait_ms out of a click's JSON body,
 // leaving the rest as it was. A body that isn't a JSON object goes on
 // unchanged, for the browser to refuse.
@@ -808,6 +860,7 @@ func (a *API) actNoted(w http.ResponseWriter, r *http.Request, s sessions.Sessio
 	if first != nil {
 		first(ctx)
 	}
+	body = a.withDefaultPace(ctx, s.Profile, body)
 	resp, err := a.control(ctx, s.Profile, http.MethodPost, path, body)
 	if err != nil {
 		if ctx.Err() != nil && r.Context().Err() == nil {
@@ -853,7 +906,7 @@ func (a *API) inputRefused(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, sessions.ErrRevoked):
 		writeError(w, http.StatusUnauthorized, err.Error())
-	case errors.Is(err, sessions.ErrPersonHadIt), errors.Is(err, sessions.ErrStopping), errors.Is(err, sessions.ErrNotRunning):
+	case errors.Is(err, sessions.ErrPersonHadIt), errors.Is(err, sessions.ErrStopping), errors.Is(err, sessions.ErrNotRunning), errors.Is(err, sessions.ErrFillHeld):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, sessions.ErrInputBusy):
 		writeError(w, http.StatusConflict, "another input is still running in this browser; wait for it to finish, then send this one")

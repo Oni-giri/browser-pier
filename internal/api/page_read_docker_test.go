@@ -5,7 +5,9 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"os/exec"
 	"regexp"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/browsertest"
+	"github.com/Oni-giri/browser-pier/internal/fence/fencetest"
 	"github.com/Oni-giri/browser-pier/internal/screenshot"
 )
 
@@ -539,4 +542,202 @@ func lineWith(s, what string) string {
 		}
 	}
 	return ""
+}
+
+// servePages serves pages (path → HTML) where the browser container
+// reaches this machine, for tests whose pages the shared site lacks.
+func servePages(t *testing.T, pages map[string]string) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	for path, body := range pages {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, body)
+		})
+	}
+	ln, err := net.Listen("tcp", ":0") //nolint:gosec // the browser container reaches it over the bridge
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return fmt.Sprintf("http://%s:%d", browsertest.SiteHost(t), ln.Addr().(*net.TCPAddr).Port)
+}
+
+// TestWaitForTextInAClosedShadowRoot: wait_for sees text a script puts
+// in a closed shadow root, which no script of BrowserPier's can see into,
+// and not hidden text in one.
+func TestWaitForTextInAClosedShadowRoot(t *testing.T) {
+	a := newRealAPI(t)
+	base := servePages(t, map[string]string{
+		"/shadow-later": `<!doctype html><title>Shadow later</title><p>Light text</p><div id="h"></div><script>
+const r = document.getElementById('h').attachShadow({mode: 'closed'});
+r.innerHTML = '<p style="display:none">SHADOW-HIDDEN</p>';
+setTimeout(() => { r.innerHTML += '<p>Shadow <b>arrived</b> now</p>'; }, 800);
+</script>`,
+	})
+	s := a.startAPIBrowser(t, "sw")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/shadow-later"})
+	out := a.mustTool(s.ID, "wait", map[string]any{"text": "shadow ARRIVED now", "timeout_ms": 5000})
+	if !strings.HasPrefix(out, "waited ") {
+		t.Fatalf("shadow text: %q", out)
+	}
+	if out := a.mustTool(s.ID, "wait", map[string]any{"text": "shadow-hidden", "timeout_ms": 1000}); !strings.HasPrefix(out, "timed out") {
+		t.Errorf("hidden shadow text: %q", out)
+	}
+}
+
+// extractPage is a page of results for extract: nested lists, a missing
+// field, hidden and secret fields, a form whose field shadows its
+// checkVisibility, a value past 1,000 characters, hidden elements, a
+// script and a style, a shadow root and an iframe it doesn't enter, and
+// links it must refuse.
+var extractPage = `<!doctype html><title>Results</title>
+<h1>Kettles</h1>
+<form><input type="hidden" name="csrf" value="CSRF-TOKEN-42" title="CSRF-TITLE"><input type="password" value="PASSWORD-SECRET" title="PW-TITLE"></form>
+<form class="clobber"><input name="checkVisibility"><span>FORM-TEXT</span></form>
+<p class="long">` + strings.Repeat("word ", 400) + `</p>
+<ul>
+<li class="r"><h3>Steel kettle</h3><a href="/steel">more</a><span class="price">€25</span><ul class="tags"><li>steel</li><li>1.7 l</li></ul></li>
+<li class="r"><h3>Glass kettle</h3><a href="javascript:alert(1)">more</a><ul class="tags"><li>glass</li></ul></li>
+<li class="r" style="display:none"><h3>HIDDEN-ITEM</h3></li>
+<li class="r"><h3>Plastic kettle</h3><a href="http://user:pw@shop.example/p">more</a><ul class="tags"></ul></li>
+</ul>
+<p class="none" style="display:none">DISPLAY-NONE</p><p class="vis" style="visibility:hidden">VISIBILITY-HIDDEN</p>
+<script class="js">var SCRIPT_TEXT = 1;</script><style class="css">.STYLE-TEXT {}</style>
+<div id="host"></div><iframe srcdoc="<p class='inframe'>IN-FRAME</p>"></iframe>
+<time datetime="2026-12-08T10:00:00Z">today</time>
+<script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<p class="inshadow">IN-SHADOW</p>';</script>`
+
+// TestExtract is extract on a real browser: nested lists by the schema,
+// null for what is missing or hidden, no form field values, addresses
+// made absolute or refused, shadow roots and iframes not entered, a long
+// value cut, the item cap counting nested lists' items, and bad schemas
+// refused.
+func TestExtract(t *testing.T) {
+	a := newRealAPI(t)
+	var many strings.Builder
+	many.WriteString(`<!doctype html><title>Many</title><ul>`)
+	for i := range 10000 {
+		fmt.Fprintf(&many, "<li>item %d</li>", i)
+	}
+	many.WriteString(`</ul>`)
+	base := servePages(t, map[string]string{"/results": extractPage, "/many": many.String()})
+	s := a.startAPIBrowser(t, "x")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/results"})
+	schema := map[string]any{
+		"heading": "h1",
+		"items":   []any{"li.r", map[string]any{"name": "h3", "url": "a@href", "price": ".price", "tags": []any{".tags li"}}},
+		"csrf":    "input[name=csrf]@title", "password": "input[type=password]@title", "field": "input",
+		"none": ".none", "vis": ".vis", "script": ".js", "style": ".css",
+		"shadow": ".inshadow", "frame": ".inframe", "when": "time@datetime",
+		"form": "form.clobber", "long": "p.long",
+	}
+	out := a.mustTool(s.ID, "extract", map[string]any{"schema": schema})
+	e, err := fencetest.Page(out)
+	if err != nil {
+		t.Fatalf("%v:\n%s", err, out)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(e.Content), &got); err != nil || e.Format != "json" {
+		t.Fatalf("%v: %s", err, out)
+	}
+	long, _ := got["long"].(string)
+	delete(got, "long")
+	if n := len([]rune(long)); n > 1000 || n < 990 || !strings.HasPrefix(long, "word word") || !strings.HasSuffix(long, "…") {
+		t.Errorf("the long value: %d characters, %q", n, long[max(0, len(long)-40):])
+	}
+	if !strings.HasSuffix(out, "Values longer than 1,000 characters were cut.") {
+		t.Errorf("no note for the cut: %s", out[max(0, len(out)-200):])
+	}
+	want := map[string]any{
+		"heading": "Kettles",
+		"items": []any{
+			map[string]any{"name": "Steel kettle", "url": base + "/steel", "price": "€25", "tags": []any{"steel", "1.7 l"}},
+			map[string]any{"name": "Glass kettle", "url": nil, "price": nil, "tags": []any{"glass"}},
+			map[string]any{"name": "Plastic kettle", "url": nil, "price": nil, "tags": []any{}},
+		},
+		"csrf": nil, "password": nil, "field": nil, "none": nil, "vis": nil, "script": nil, "style": nil,
+		"shadow": nil, "frame": nil, "when": "2026-12-08T10:00:00Z", "form": "FORM-TEXT",
+	}
+	gotJSON, _ := json.Marshal(got)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("got  %s\nwant %s", gotJSON, wantJSON)
+	}
+	for _, leak := range []string{"CSRF", "PASSWORD-SECRET", "PW-TITLE", "HIDDEN-ITEM", "DISPLAY-NONE", "VISIBILITY-HIDDEN", "SCRIPT_TEXT", "STYLE-TEXT", "javascript:", "user:pw"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%s leaked:\n%s", leak, out)
+		}
+	}
+	// The schema's order is the answer's.
+	if i, j := strings.Index(e.Content, `"heading"`), strings.Index(e.Content, `"items"`); i < 0 || j < i {
+		t.Errorf("order: %s", e.Content)
+	}
+	for _, act := range a.m.Activity(s.ID) {
+		if strings.Contains(act.What, "kettle") || strings.Contains(act.What, "Kettles") {
+			t.Errorf("the activity log has page text: %q", act.What)
+		}
+	}
+	// Three results and their three tags: every list item, as the cap
+	// counts them.
+	if acts := a.m.Activity(s.ID); len(acts) == 0 || acts[0].What != "Extracted 6 items" {
+		t.Errorf("activity: %+v", acts)
+	}
+
+	// Bad schemas: 400, the invalid selector found by the page.
+	for _, bad := range []map[string]any{
+		{"x": "li:nope("}, {"x": "input@value"}, {"x": "a@onclick"}, {"x": "div@data-id"}, {"x": "//li"}, {"x": ""},
+	} {
+		if code, msg := a.tool(s.ID, "extract", map[string]any{"schema": bad}); code != http.StatusBadRequest {
+			t.Errorf("%v: %d %s", bad, code, msg)
+		}
+	}
+
+	// 10,000 matches: 500 items, and the rest said after the fence.
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/many"})
+	out = a.mustTool(s.ID, "extract", map[string]any{"schema": map[string]any{"items": []any{"li"}}})
+	if e, err = fencetest.Page(out); err != nil {
+		t.Fatal(err)
+	}
+	var list struct{ Items []string }
+	if err := json.Unmarshal([]byte(e.Content), &list); err != nil || len(list.Items) != 500 || list.Items[499] != "item 499" {
+		t.Errorf("%v: %d items", err, len(list.Items))
+	}
+	if !strings.HasSuffix(out, "Lists stop at 500 items in all: 9,500 more matches weren't read.") {
+		t.Errorf("no note: %s", out[max(0, len(out)-200):])
+	}
+}
+
+// TestSnapshotFixedConsentBarOnALongPage: on a page whose links alone
+// fill a default snapshot, a fixed consent bar at the end of the DOM still
+// shows its buttons, on top of the page, and act clicks one by its ref.
+func TestSnapshotFixedConsentBarOnALongPage(t *testing.T) {
+	a := newRealAPI(t)
+	var page strings.Builder
+	page.WriteString(`<!doctype html><title>Long page</title><main><h1>Archive</h1><ul>`)
+	for i := range 600 {
+		fmt.Fprintf(&page, `<li><a href="/post/%d">Post number %d of the archive</a></li>`, i, i)
+	}
+	page.WriteString(`</ul></main>
+<div id="consent" style="position:fixed;left:0;right:0;bottom:0;padding:12px;background:#fff;border-top:1px solid #ccc">
+<p>We use cookies.</p><button onclick="document.title='Accepted';document.getElementById('consent').remove()">Accept all</button><button>Reject all</button>
+</div>`)
+	base := servePages(t, map[string]string{"/long": page.String()})
+	s := a.startAPIBrowser(t, "cb")
+	a.mustTool(s.ID, "navigate", map[string]string{"url": base + "/long"})
+	snap := a.mustTool(s.ID, "snapshot", nil)
+	top, view := strings.Index(snap, "-- on top of the page --"), strings.Index(snap, "-- in view --")
+	accept, reject := strings.Index(snap, `button "Accept all"`), strings.Index(snap, `button "Reject all"`)
+	if top < 0 || view < top || accept < top || accept > view || reject < top || reject > view {
+		t.Fatalf("the consent bar's buttons aren't on top of the page:\n%s", snap)
+	}
+	if strings.Contains(snap, "Post number 599 of") {
+		t.Fatalf("the links don't fill the budget, so the bar would show anyway:\n%s", snap)
+	}
+	out := a.mustTool(s.ID, "act", map[string]any{"steps": []map[string]any{{"action": "click", "ref": refFor(t, snap, `button "Accept all"`)}}, "changes": false})
+	if after := a.mustTool(s.ID, "snapshot", nil); !strings.Contains(after, "<title>Accepted</title>") || strings.Contains(after, "Accept all") {
+		t.Errorf("the click didn't land: %s\n%s", out, after)
+	}
 }

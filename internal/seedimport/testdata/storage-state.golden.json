@@ -1,0 +1,83 @@
+{
+  "cookies": [
+    {
+      "name": "sid",
+      "value": "CANARY_COOKIE_VALUE_1",
+      "domain": ".example.com",
+      "path": "/",
+      "expires": 1811851200,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "pref",
+      "value": "dark",
+      "domain": "app.example.com",
+      "path": "/settings",
+      "expires": 1811851200,
+      "httpOnly": false,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "__Host-chip",
+      "value": "c1",
+      "domain": "embed.example.com",
+      "path": "/",
+      "expires": 1811851200,
+      "httpOnly": false,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://news.example",
+      "_crHasCrossSiteAncestor": true
+    },
+    {
+      "name": "first",
+      "value": "f1",
+      "domain": "embed.example.com",
+      "path": "/",
+      "expires": 1811851200,
+      "httpOnly": false,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://example.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "tmp",
+      "value": "CANARY_SESSION_VALUE",
+      "domain": "example.com",
+      "path": "/",
+      "expires": -1,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Strict"
+    }
+  ],
+  "origins": [
+    {
+      "origin": "https://app.example.com",
+      "localStorage": [
+        {
+          "name": "clé ✓",
+          "value": "naïve 😀"
+        },
+        {
+          "name": "token",
+          "value": "CANARY_LS_VALUE"
+        }
+      ]
+    },
+    {
+      "origin": "https://storage-only.net",
+      "localStorage": [
+        {
+          "name": "k",
+          "value": "v"
+        }
+      ]
+    }
+  ]
+}
+

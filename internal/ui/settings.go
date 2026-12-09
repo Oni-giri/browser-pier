@@ -33,13 +33,15 @@ type settingsData struct {
 	RecordingsUsed int64
 	// CapturesUsed is what agent sound captures hold now, in bytes.
 	CapturesUsed int64
-	// Which form the error is for: pin, password, defaults or notify.
+	// Which form the error is for: pin, password, defaults, notify or vault.
 	ErrorFor string
 	// Notify is the webhook as shown; nil when there is none to set.
 	Notify *notify.View
 	// NewSecret is the webhook's secret, shown once: just made by a first
 	// save or by Regenerate.
 	NewSecret string
+	// Vault is Settings → Vault; nil when there is none to set.
+	Vault *vaultView
 }
 
 // NotifyEvents are the webhook's events, with whether each is on.
@@ -140,6 +142,9 @@ func (u *UI) settingsData(r *http.Request) (settingsData, error) {
 	if u.o.Notify != nil {
 		v := u.o.Notify.View()
 		d.Notify = &v
+	}
+	if d.Vault, err = u.vaultView(r.Context()); err != nil {
+		return settingsData{}, err
 	}
 	return d, nil
 }
@@ -324,6 +329,7 @@ func (u *UI) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	try.Succeed()
+	u.dropOtherCookieExports(r)
 	u.log.Info("admin password changed from the UI")
 	done(w, r, "/settings", "Password changed. Other devices are signed out", false)
 }
@@ -339,6 +345,7 @@ func (u *UI) signOutOthers(w http.ResponseWriter, r *http.Request) {
 		done(w, r, "/settings", "Couldn't sign out the other devices", true)
 		return
 	}
+	u.dropOtherCookieExports(r)
 	u.log.Info("other devices signed out from the UI")
 	done(w, r, "/settings", "Other devices signed out", false)
 }

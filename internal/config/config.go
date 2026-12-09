@@ -16,6 +16,7 @@ import (
 
 	"github.com/Oni-giri/browser-pier/internal/blocklist"
 	"github.com/Oni-giri/browser-pier/internal/docker"
+	"github.com/Oni-giri/browser-pier/internal/vault"
 )
 
 const (
@@ -101,6 +102,12 @@ type Config struct {
 	// X-Forwarded-Proto are believed (BROWSERPIER_TRUSTED_PROXIES: CIDRs,
 	// comma-separated, or "private"). Empty trusts none.
 	TrustedProxies []*net.IPNet
+	// Vault is the vault BrowserPier fills logins from
+	// (BROWSERPIER_VAULT_URL, _EMAIL, _CLIENT_ID, _CLIENT_SECRET and
+	// _MASTER_PASSWORD). Each one set wins over Settings → Vault, which
+	// then can't change it. Never log the client secret or the master
+	// password.
+	Vault vault.Config
 }
 
 // privateNets is what BROWSERPIER_TRUSTED_PROXIES=private means: loopback
@@ -297,6 +304,17 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	if !docker.ValidUsernsMode(c.UsernsMode) {
 		return Config{}, fmt.Errorf("BROWSERPIER_USERNS_MODE: want it unset, keep-id or keep-id:uid=N,gid=N,size=N (rootless Podman), got %q", c.UsernsMode)
 	}
+	c.Vault = vault.Config{
+		URL:            strings.TrimSpace(get("BROWSERPIER_VAULT_URL", "")),
+		Email:          strings.TrimSpace(get("BROWSERPIER_VAULT_EMAIL", "")),
+		ClientID:       strings.TrimSpace(get("BROWSERPIER_VAULT_CLIENT_ID", "")),
+		ClientSecret:   get("BROWSERPIER_VAULT_CLIENT_SECRET", ""),
+		MasterPassword: get("BROWSERPIER_VAULT_MASTER_PASSWORD", ""),
+	}
+	if err := c.Vault.Check(); err != nil {
+		// Its words name the setting, never its value.
+		return Config{}, fmt.Errorf("BROWSERPIER_VAULT_*: %w", err)
+	}
 	if c.HostDataDir != "" && !filepath.IsAbs(c.HostDataDir) {
 		return Config{}, fmt.Errorf("BROWSERPIER_HOST_DATA_DIR: want an absolute path, got %q", c.HostDataDir)
 	}
@@ -319,13 +337,14 @@ func (c Config) LogValue() slog.Value {
 		slog.String("admin_password", redactSet(c.AdminPassword)),
 		slog.String("turn_secret", redactSet(c.TURNSecret)),
 		slog.String("turn_password", redactSet(c.TURNPassword)),
+		slog.Any("vault", c.Vault),
 	)
 }
 
 // String redacts secret fields in fmt formatting.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{Listen:%q DataDir:%q PublicURL:%q AdminPassword:%q TURNSecret:%q TURNPassword:%q}",
-		c.Listen, c.DataDir, c.PublicURL, redactSet(c.AdminPassword), redactSet(c.TURNSecret), redactSet(c.TURNPassword))
+	return fmt.Sprintf("Config{Listen:%q DataDir:%q PublicURL:%q AdminPassword:%q TURNSecret:%q TURNPassword:%q Vault:%s}",
+		c.Listen, c.DataDir, c.PublicURL, redactSet(c.AdminPassword), redactSet(c.TURNSecret), redactSet(c.TURNPassword), c.Vault)
 }
 
 // GoString redacts secret fields in %#v formatting.

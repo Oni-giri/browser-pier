@@ -44,6 +44,7 @@
     {{if .Live}}<button type="button" disabled title="Stop the browser first">Start clean</button>{{else}}<form method="post" action="/profiles/{{.Name}}/start" data-busy="Starting…"><input type="hidden" name="back" value="{{if .Page}}/profiles/{{.Name}}{{else}}/profiles{{end}}"><input type="hidden" name="fresh" value="1"><button type="submit" title="Start with no reopened tabs; cookies and logins are kept">Start clean</button></form>{{end}}
     {{if or (not .Page) .Live}}<a href="/profiles/{{.Name}}/edit">Edit settings</a>{{end}}
     {{if .Live}}<button type="button" disabled title="Stop the browser first">Export profile…</button>{{else}}<button type="button" data-dialog="export-dialog" data-name="{{.Name}}">Export profile…</button>{{end}}
+    {{if .Live}}<button type="button" disabled title="Stop the browser first">Export cookies (JSON)…</button>{{else}}<form method="post" action="/profiles/{{.Name}}/export-cookies" hx-post="/profiles/{{.Name}}/export-cookies" hx-target="#modal" data-busy="Reading…"><input type="hidden" name="back" value="{{if .Page}}/profiles/{{.Name}}{{else}}/profiles{{end}}"><button type="submit" title="Reads its cookies offline, then you choose the domains">Export cookies (JSON)…</button></form>{{end}}
     {{if .StickyProxy}}{{if .Live}}<button type="button" disabled title="Stop the browser first">New exit IP…</button>{{else}}<button type="button" data-dialog="exit-dialog" data-name="{{.Name}}">New exit IP…</button>{{end}}{{end}}
     <hr>
     <button type="button" class="danger" data-dialog="delete-dialog" data-name="{{.Name}}">Delete profile…</button>
@@ -137,7 +138,7 @@
 
 {{/* One activity log entry (PROJ-158). Everything in it is text: a tab
      title is page text, escaped like the rest. */}}
-{{define "log-entry"}}<li class="{{.Kind}}{{if .Attention}} attention{{end}}">{{if .Agent}}<b class="log-agent">{{.Agent}}</b>: {{end}}{{.What}}{{with .Title}}: <q class="log-title">{{.}}</q>{{end}}{{with .Link}}<a class="at" href="{{.}}" title="Play the recording from here">{{end}}<time datetime="{{.At.Format "2006-01-02T15:04:05Z07:00"}}">{{clock .At}}</time>{{if .Link}}</a>{{end}}</li>{{end}}
+{{define "log-entry"}}<li class="{{.Kind}}{{if .Attention}} attention{{end}}">{{if .Agent}}<b class="log-agent">{{.Agent}}</b>: {{end}}{{.What}}{{with .Title}}: <q class="log-title">{{.}}</q>{{end}}{{with .Origin}} <code class="log-origin">{{.}}</code>{{end}}{{with .Link}}<a class="at" href="{{.}}" title="Play the recording from here">{{end}}<time datetime="{{.At.Format "2006-01-02T15:04:05.000Z07:00"}}">{{clock .At}}</time>{{if .Link}}</a>{{end}}</li>{{end}}
 
 {{define "proxy-result"}}
 {{- if .OK}}<p class="proxy-ok">Works. It exits at <span class="mono">{{.IP}}</span>, in {{.Country}}.</p>

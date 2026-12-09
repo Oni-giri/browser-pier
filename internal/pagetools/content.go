@@ -285,7 +285,7 @@ func (c *call) readTree(ctx context.Context, resolveFrames bool) (*pagetext.Node
 		} else if ctx.Err() != nil {
 			return nil, false, nil, "", "", err
 		}
-		doc := &d.s.Documents[0]
+		doc := d.doc()
 		pageURL := d.str(doc.DocumentURL)
 		base, err := url.Parse(d.str(doc.BaseURL))
 		if err != nil || !base.IsAbs() {
@@ -336,7 +336,50 @@ func (c *call) readContentDOM(ctx context.Context) (*dom, error) {
 // contentAttrs are the attributes pagetext reads.
 var contentAttrs = map[string]bool{"href": true, "src": true, "alt": true, "class": true, "id": true, "role": true, "start": true, "colspan": true, "rowspan": true}
 
+// contentBudget is what one page_content read may still spend, the top
+// document and the iframes in its process together: text (pagetext's
+// TextBudget, boilerplate's MaxText) and DOM nodes (maxContentNodes).
+type contentBudget struct {
+	text, boiler, nodes int
+	truncated           bool
+	// seen marks the documents rendered, so none is rendered twice.
+	seen map[int]bool
+}
+
 // contentTree builds the pagetext tree of the snapshot's top document,
+// with each shown iframe whose document is in the page's process
+// rendered in its place, by the same rules and against one budget
+// (frameDoc). It reports whether something was left out, and the
+// out-of-process iframes, whose origins are resolved after.
+func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, bool, []contentFrame, error) {
+	cb := &contentBudget{text: pagetext.TextBudget, boiler: pagetext.MaxText,
+		nodes: maxContentNodes - len(d.doc().Nodes.ParentIndex), seen: map[int]bool{d.di: true}}
+	root, unresolved, err := docTree(ctx, d, view, cb)
+	return root, cb.truncated, unresolved, err
+}
+
+// frameDoc is the document of iframe node i when it is in the page's
+// process, not rendered yet, and fits what is left of the node budget;
+// nil otherwise (one past the budget counts as left out).
+func frameDoc(d *dom, i int, cb *contentBudget) *dom {
+	di, ok := d.sub[i]
+	if !ok || di <= 0 || di >= len(d.s.Documents) || cb.seen[di] || errorDoc(d.s, di) {
+		return nil
+	}
+	n := len(d.s.Documents[di].Nodes.ParentIndex)
+	if n == 0 {
+		return nil
+	}
+	if n > cb.nodes {
+		cb.truncated = true
+		return nil
+	}
+	cb.nodes -= n
+	cb.seen[di] = true
+	return indexDoc(d.s, di)
+}
+
+// docTree builds the pagetext tree of one document of the snapshot,
 // in the order the page shows it (the snapshot walks the flat tree:
 // shadow roots and slots are already in place). Text that isn't laid out
 // or is hidden (display:none, visibility:hidden, zero-size) is left out,
@@ -350,8 +393,8 @@ var contentAttrs = map[string]bool{"href": true, "src": true, "alt": true, "clas
 // to its cap and texts are read against one budget for the page
 // (pagetext.TextBudget): the work is linear in the nodes, however many
 // share one long string. It stops with ctx's error when ctx ends.
-func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, bool, []contentFrame, error) {
-	doc := d.s.Documents[0]
+func docTree(ctx context.Context, d *dom, view [4]float64, cb *contentBudget) (*pagetext.Node, []contentFrame, error) {
+	doc := d.doc()
 	types := doc.Nodes.NodeType
 	// Which texts are shown, then, bottom-up (a parent comes before its
 	// children in the snapshot), which elements have shown content. Only
@@ -364,11 +407,10 @@ func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, 
 	boiler := make([]bool, len(types))  // under navigation, a form…: its own budget
 	inModal := make([]bool, len(types)) // inside an open modal dialog
 	inMain := make([]bool, len(types))  // inside a main landmark
-	budget, boilerBudget, truncated := pagetext.TextBudget, pagetext.MaxText, false
 	for i, typ := range types {
 		if i%4096 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, false, nil, err
+				return nil, nil, err
 			}
 		}
 		p := d.parent(i)
@@ -405,14 +447,14 @@ func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, 
 			if _, ok := d.shown(i); !ok {
 				continue // not laid out, hidden or zero-size: read nothing of it
 			}
-			b := &budget
+			b := &cb.text
 			if inBoiler {
-				b = &boilerBudget
+				b = &cb.boiler
 			}
 			if *b <= 0 {
 				// Boilerplate past its budget isn't a cut: the main text
 				// never shows it, and Markdown's output is full first.
-				truncated = truncated || !inBoiler && !pagetext.Blank(cutBytes(d.str(doc.Nodes.NodeValue[i]), 64))
+				cb.truncated = cb.truncated || !inBoiler && !pagetext.Blank(cutBytes(d.str(doc.Nodes.NodeValue[i]), 64))
 				continue
 			}
 			t := cutBytes(d.str(doc.Nodes.NodeValue[i]), min(pagetext.MaxText, *b))
@@ -443,7 +485,7 @@ func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, 
 	for i, typ := range types {
 		if i%4096 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, false, nil, err
+				return nil, nil, err
 			}
 		}
 		if under[i] && typ != 1 {
@@ -481,7 +523,20 @@ func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, 
 				box, ok := d.shown(i)
 				if !ok {
 					n = nil
-				} else if tag == "iframe" {
+					break
+				}
+				if tag != "iframe" {
+					break
+				}
+				if kid := frameDoc(d, i, cb); kid != nil {
+					// In the page's process: its document, in its place.
+					sub, more, err := docTree(ctx, kid, [4]float64{}, cb)
+					if err != nil {
+						return nil, nil, err
+					}
+					unresolved = append(unresolved, more...)
+					n = &pagetext.Node{Tag: "div", Display: "block", Kids: sub.Kids}
+				} else {
 					origin := docFrameOrigin(d, i)
 					if origin == "" {
 						origin = "unknown origin"
@@ -512,7 +567,7 @@ func contentTree(ctx context.Context, d *dom, view [4]float64) (*pagetext.Node, 
 			unresolved = append(unresolved, contentFrame{node: n, frame: frameRef{backend: unresolvedBackend, tier: unresolvedTier}})
 		}
 	}
-	return root, truncated, unresolved, nil
+	return root, unresolved, nil
 }
 
 func contentFrameTier(modal, main bool, box, view [4]float64) int {
@@ -552,7 +607,7 @@ func preWhiteSpace(d *dom, i int) bool {
 	if !ok {
 		return false
 	}
-	st := d.s.Documents[0].Layout.Styles
+	st := d.doc().Layout.Styles
 	if li >= len(st) || len(st[li]) < 3 {
 		return false
 	}

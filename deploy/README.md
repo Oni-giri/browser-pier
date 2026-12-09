@@ -58,7 +58,7 @@ The code keeps a stranger who reaches a fresh server first from claiming it.
 
 Next:
 - **Settings:** set a **handoff PIN**. Handoff links ask for it by default, and agents can't open one while it's unset.
-- **Agents:** create a token per agent. Tokens can also be managed from the command line: `docker compose exec browserpier browserpier token create NAME`.
+- **Agents:** create a token per agent. Tokens can also be managed from the command line: `docker compose exec browserpier browserpier token create NAME [-profiles a,b] [-vault-fills]`, `token list`, `token revoke ID`. `-vault-fills` lets the agent ask you to fill passwords and 2FA codes from the vault (Settings → Vault), each use approved by you; it is off by default, and `token set ID -vault-fills=true|false` changes it later. Turning it off cancels the token's open approvals within seconds.
 - **On a public server:** turn on [two-step sign-in](#two-step-sign-in).
 
 ## Two-step sign-in
@@ -244,13 +244,18 @@ Leave `BROWSERPIER_LISTEN` and `BROWSERPIER_WEBRTC_PORT` alone with this compose
 | `BROWSERPIER_VERSION` | the release the files came from | The image tag (compose only): a release such as `0.1.0` stays put, `latest` follows each release, `edge` follows the main branch. |
 | `BROWSERPIER_COOKIE_SECURE` | auto | `always` or `never` to override. |
 | `BROWSERPIER_GEOIP_URL` | `https://ifconfig.co/json` | How browsers find their exit location, to match time zone and language. It follows a redirect only on its own host (http → https on the same port or on 443 allowed, never back), three at most. `off` disables it, and with it the Test button next to proxy fields, which looks the exit up the same way, from a short-lived browser-image container. |
-| `BROWSERPIER_BLOCKLIST_URLS` | Peter Lowe's ad servers and EasyPrivacy | The ad and tracker domain lists that profiles with Block ads and trackers on block, separated by commas or spaces; `none` for none. Hosts-format lists and Adblock Plus `||name^` rules are read; other rules are skipped. Downloaded into `<data dir>/blocklists/` and checked again every 4 days. |
+| `BROWSERPIER_BLOCKLIST_URLS` | Peter Lowe's ad servers and EasyPrivacy | The ad and tracker domain lists that profiles with Block ads and trackers on block, separated by commas or spaces; `none` for none. Hosts-format lists, Adblock Plus `||name^` rules and `@@||name^` exceptions (which take that name and the listed names under it out of the set) are read; other rules are skipped. Downloaded into `<data dir>/blocklists/` and checked again every 4 days. |
 | `BROWSERPIER_LISTEN` | `:7437` | The app's address inside the container. |
 | `BROWSERPIER_BROWSER_IMAGE` | this release's | The browser image. Only BrowserPier's own. |
 | `BROWSERPIER_DATA_DIR` | `/data` | The database and one folder per profile, inside the container. Keep the `./data:/data` mount. |
 | `BROWSERPIER_HOST_DATA_DIR` | detected | The data folder's path on the host, if detection fails. |
 | `BROWSERPIER_USERNS_MODE` | unset | `keep-id` under rootless Podman (or `keep-id:uid=…,gid=…`; keep-id's options are `uid`, `gid` and `size`, each at most once, as numbers). Nothing else is accepted: BrowserPier refuses to start with any other value, `host` included. |
 | `BROWSERPIER_BROWSER_APPARMOR` | unset | The browser containers' AppArmor profile. Unset, BrowserPier picks one: see [AppArmor](#apparmor). Set, that profile is used as it is, unchecked: `browserpier`, `unconfined`, or one of your own. A named profile that isn't loaded makes every browser fail to start, with an error saying so. |
+| `BROWSERPIER_VAULT_URL` | unset | The vault's address: see [Vault](#vault). Set, it wins over Settings → Vault, which shows it locked. |
+| `BROWSERPIER_VAULT_EMAIL` | unset | BrowserPier's vault account's email. |
+| `BROWSERPIER_VAULT_CLIENT_ID` | unset | That account's personal API key `client_id` (`user.` then its ID). |
+| `BROWSERPIER_VAULT_CLIENT_SECRET` | unset | That API key's `client_secret`. Never logged or shown. |
+| `BROWSERPIER_VAULT_MASTER_PASSWORD` | unset | That account's master password, which unlocks its keys. Never logged or shown. |
 | `BROWSERPIER_STOP_BROWSERS_ON_EXIT` | `false` | `true` stops every browser when BrowserPier stops. Otherwise they keep running through an update. |
 
 BrowserPier sets the browser containers' own settings itself, from each profile and session; they aren't for `.env`. One of them says what a browser runs for its session's mode: `BROWSERPIER_MODE` (`api` or `visual`). A Visual-mode browser turns on Chromium's accessibility, published on the private session bus inside its container (the one its file chooser portal is on), for `visual_snapshot` and clicks by ref (PROJ-150); an API-mode one doesn't. It is fixed when the session starts. The full list is in `images/chromium/README.md`.
@@ -272,9 +277,10 @@ BrowserPier can tell one webhook when a person is needed, so a handoff asked by 
 | `handoff.expired` | nobody handed back within 15 minutes | yes |
 | `handoff.cancelled` | five wrong PINs cancelled it (`cause: "wrong_pins"`) | yes |
 | `browser.failed` | a browser failed to start, crashed, didn't close cleanly or was lost (`category`: `start_failed`, `crashed`, `unclean_close`, `lost`) | no |
+| `watch.fired` | an agent's watch set with `webhook: true` fired: a doorbell, so a headless agent knows to read its events | no |
 | `test` | **Send test** in Settings | |
 
-Nothing is sent when a person hands back (done or can't), when a handoff ends by its `until_url`, when the agent withdraws it, or when its browser stops. At most 6 `handoff.requested` per profile are sent in 15 minutes; past that they are dropped and logged.
+Nothing is sent when a person hands back (done or can't), when a handoff ends by its `until_url`, when the agent withdraws it, or when its browser stops. At most 6 `handoff.requested` per profile are sent in 15 minutes; past that they are dropped and logged. `watch.fired` has its own limit of 6 per profile in 15 minutes, is sent once while the event that rang is unread, and is dropped once 32 events wait, so it never crowds out the others.
 
 ### The body
 
@@ -303,6 +309,7 @@ A JSON POST of a few hundred bytes, made only of BrowserPier's own words and typ
 - `origin` is the page's scheme and host. The page chose it, so it is never part of the sentence, where a chat would make it a link.
 - Never in it: the agent's `detail` (it reads untrusted pages and could be talked into writing "go to … and enter your password"; read it on the handoff page instead), the person's note, the agent's withdrawal note, `until_url`, page text, titles, paths or queries, or a browser's error or log.
 - `handoff.expired` and `handoff.cancelled` carry the same fields with the profile's page as `url`, and `cause` for cancelled. `browser.failed` carries `profile`, `category` and the profile's page as `url`.
+- `watch.fired` carries `profile`, `watch_id` and `cursor` (the event's, for the agent's `GET …/events?after=`), and no `url`: never the watch's condition, a page's text or address, or the event itself. Its sentence reads `BrowserPier · google: an agent's watch fired (watch w_…, event 1796142600001). Open BrowserPier to see it.`
 
 **The link.** For a handoff whose policy is **Link + PIN** or **Full sign-in**, `url` is the handoff's single-use link: opening it asks for the PIN or the admin password and unlocks nothing until then, so a chat app fetching it for a preview does no harm. For **One tap**, the first open would take the link, and a preview could do it, so `url` is the profile's page instead, which needs you signed in and shows the request with Done and Can't do this. Raise the profile's policy to get the link itself in the chat.
 
@@ -361,6 +368,22 @@ Their incoming webhooks don't check signatures; they show `text` (Slack) or `con
 
 Then **Send test**. Keep the channel private: anyone in it gets the links, and a **Link + PIN** link is only as safe as your PIN.
 
+## Vault
+
+BrowserPier can keep a login from your Vaultwarden (or Bitwarden) vault linked to a profile, so that, from a later version, it fills it into the profile's sites without the agent ever seeing the user name, password or code. This version links logins and checks the setup; it fills nothing yet.
+
+1. **An account of its own.** Make a vault account for BrowserPier, say `browserpier@example.com`, with a long master password of its own. Never use your own account: BrowserPier sees everything the account sees.
+2. **A collection, shared read-only.** In an organization, make a collection for the logins BrowserPier may use, add the account to the organization (and confirm it, from the organization's members), and give it **Can view, except passwords**, or **Can view**, on that collection. Never Can edit or Manage: the connection test warns if the account can change items. Only items in a confirmed organization's collections count; the account's own vault, the trash and other item types are ignored.
+3. **Its API key.** Signed in as that account: Account settings → Security → Keys → **View API key**. Copy `client_id` (`user.…`) and `client_secret`.
+4. **Settings → Vault.** Enter the vault's URL, the account's email, `client_id`, `client_secret` and the master password, Save, then **Test connection**: it says how many logins BrowserPier can use, and warns about writable collections or a clock off the vault's. Or set the `BROWSERPIER_VAULT_*` variables; each one set wins and shows locked in Settings.
+5. **Link a login.** In a profile's **Edit settings**, under **Login**, choose the login and give it a label (`login 1` by default). Agents will see the label, never the item's name. Restart the browser if it's running.
+
+- **URL:** `https://`, or plain `http://` only when every address its host resolves to is on this machine, its network or Tailscale (loopback, `10/8`, `172.16/12`, `192.168/16`, `fc00::/7`, `100.64/10`). No user name or password in it. BrowserPier checks each address it connects to and never follows a redirect.
+- **Its device:** BrowserPier signs in as one device, `BrowserPier`, with an ID made once and kept in the database, so restarts send no new-device email. It appears in the account's devices.
+- **Clock:** TOTP codes go by this server's clock. Keep it right (NTP); the test warns when it is more than 30 seconds off the vault's.
+- **What is stored:** the settings, the client secret and the master password are stored in the database as they are (BrowserPier must use them), like a proxy's password, and never logged or shown back. They aren't in profile exports, which carry only each link's item ID and label; they are in a backup of `./data`. The account's unlocked keys stay in memory while BrowserPier runs; an item's values are fetched for each use and never kept.
+- **Saved passwords:** a profile with a login starts its browser with Chromium's password manager off (a read-only policy in `./data/policies`), so the passwords saved in that profile's browser aren't offered any more. They come back if you unlink the login.
+
 ## Updating and backups
 
 Set `BROWSERPIER_VERSION` in `.env` to the new release (see the [releases](https://github.com/Oni-giri/browser-pier/releases) and `CHANGELOG.md`), or to `latest` to follow every release, then:
@@ -388,7 +411,8 @@ To move one profile, use **Export** on its ⋯ menu instead. That gives an encry
 - **`optional dependency "apparmor" didn't complete successfully`:** the `apparmor` service couldn't load the profile, and BrowserPier started without it; `docker compose logs apparmor` says why.
 - **`--profile apparmor` fails with an error about `/etc/apparmor.d`** (rootless Docker or Podman, a host without AppArmor): leave the profile off there; see [AppArmor](#apparmor).
 - **"the data dir … isn't on a volume or bind mount":** keep the `./data:/data` mount.
-- **A page on your LAN or this server won't load:** pages can't reach private addresses, so a page can't get to your router, the server's other services or a VPS's metadata. To let one profile reach them, tick "Let pages reach the local network" in its settings.
+- **"browser network" … "Chromium couldn't get a network namespace of its own"** in the log at a session's start: the host can't give Chromium the network namespace it normally runs in (its kernel has no veth support, or the container engine refuses user namespaces inside a container), so this browser runs Chromium on its container's network. Pages still go out only through the browser's forwarder, with the same rules, and nothing else changes for them; but a compromised browser process could reach the container's network directly. The warning ends with the reason. On a stock Docker or Podman host it shouldn't appear: check that `modprobe veth` works on the host.
+- **A page on your LAN or this server won't load:** pages can't reach private addresses, so a page can't get to your router, the server's other services or a VPS's metadata. To let one profile reach them, tick "Let pages reach the local network" in its settings. While the browser runs, its page's Activity panel lists the local addresses it was refused; the setting applies at the browser's next start.
 - **Live view never connects:** port 7438 isn't open (UDP, and TCP for the fallback), or `BROWSERPIER_WEBRTC_IPS` isn't the address the viewer reaches. If it works elsewhere but not from one network, that network blocks it: set up [TURN](#turn-live-views-from-restrictive-networks).
 - **TURN refuses a viewer with 486 (Allocation Quota Reached):** that viewer (a signed-in browser, or a handoff link) holds coturn's 40 relays. Each page load takes one per TURN URL and network interface, and a UDP relay a page didn't release counts until it times out, up to 10 minutes. Close extra live-view tabs and wait, or raise `user-quota` (and `total-quota`) in the compose file's turn service.
 - **The turn service exits at once:** `BROWSERPIER_TURN_SECRET` is unset or shorter than 16 characters (`docker compose logs turn`).

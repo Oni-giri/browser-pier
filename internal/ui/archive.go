@@ -67,12 +67,21 @@ func (u *UI) exportProfile(w http.ResponseWriter, r *http.Request) {
 		done(w, r, "/profiles", "Couldn't read "+name+"'s folder to export it.", true)
 		return
 	}
+	logins, err := u.m.Profiles().Logins(r.Context(), name)
+	if err != nil {
+		u.log.Error("exporting a profile", "profile", name, "err", err)
+		done(w, r, "/profiles", "Couldn't read "+name+"'s vault login to export it.", true)
+		return
+	}
 	m := archive.Manifest{Version: u.o.Version, ExportedAt: time.Now().UTC(), Profile: archive.Profile{
 		Name: p.Name, DefaultMode: string(p.DefaultMode), AutoStopMinutes: int(p.AutoStop / time.Minute),
 		Width: p.Width, Height: p.Height, Proxy: p.Proxy, StickyToken: p.StickyToken, HandoffPolicy: string(p.HandoffPolicy),
 		TimeZone: p.TimeZone, Locale: p.Locale, LocalNetwork: p.LocalNetwork, BlockAds: p.BlockAds,
-		Site: p.Site, SiteInferred: p.SiteInferred, IconGlyph: p.IconGlyph, IconColor: p.IconColor,
+		Site: p.Site, SiteInferred: p.SiteInferred, IconGlyph: p.IconGlyph, IconColor: p.IconColor, Pace: string(p.Pace),
 	}}
+	for _, l := range logins {
+		m.Profile.Logins = append(m.Profile.Logins, archive.Login{ItemID: l.ItemID, Label: l.Label})
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+"-"+time.Now().Format("2006-01-02")+`.browserpier.age"`)
 	w.Header().Set("Cache-Control", "no-store")
@@ -190,6 +199,7 @@ func (u *UI) importArchive(r io.Reader, name, pass string) (string, string) {
 	// later, say) falls back to the default rather than failing the import.
 	p.Site, p.SiteInferred = m.Profile.Site, m.Profile.SiteInferred
 	p.IconGlyph, p.IconColor = m.Profile.IconGlyph, m.Profile.IconColor
+	p.Pace = profiles.Pace(m.Profile.Pace)
 	p.DropInvalidIcon()
 	if err := p.Validate(); err != nil {
 		_ = os.RemoveAll(tmp)
@@ -218,6 +228,31 @@ func (u *UI) importArchive(r io.Reader, name, pass string) (string, string) {
 		}
 		return "", "Couldn't import: " + err.Error()
 	}
+	u.importLogins(name, m.Profile.Logins)
 	u.log.Info("profile imported from the UI", "profile", name, "exported_at", m.ExportedAt)
 	return name, ""
+}
+
+// importLogins links the archive's vault logins (by item ID and label;
+// MaxLogins of them) to the imported profile. One that isn't valid is
+// left out: the profile and its browser data matter more, and the admin
+// can link a login again.
+func (u *UI) importLogins(name string, logins []archive.Login) {
+	kept := 0
+	for _, a := range logins {
+		label, err := profiles.CleanLoginLabel(a.Label)
+		l := profiles.Login{ItemID: a.ItemID, Label: label}
+		if err == nil {
+			err = l.Check()
+		}
+		if err != nil || kept == profiles.MaxLogins {
+			u.log.Warn("an imported profile's vault login was left out", "profile", name, "valid", err == nil)
+			continue
+		}
+		if err := u.m.Profiles().SetLogin(context.Background(), name, l); err != nil {
+			u.log.Error("linking an imported profile's vault login", "profile", name, "err", err)
+			continue
+		}
+		kept++
+	}
 }

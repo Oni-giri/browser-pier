@@ -170,11 +170,14 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 				return "", err
 			}
 		}
-		c.st.refs.dropStale(c.tgt.ID, c.loader)
+		c.dropStaleRefs(ctx)
 		if c.unreachable != "" && c.loader != before {
 			// The tab moved to the browser's error page. (Still on the
 			// error page it was on, its address is no news of this one.)
 			c.note(what + ", but the page couldn't be loaded")
+			if target == "" {
+				return "", movedToError(in.Action, c.unreachable)
+			}
 			return "", failedAt(target, c.unreachable, "")
 		}
 		c.note(what)
@@ -485,6 +488,18 @@ func failedAt(target, failed, errorText string) *Error {
 		lines = append(lines, "the browser couldn't load the page")
 	}
 	return &Error{Status: 502, Msg: msg + fence.Wrap("browser error", strings.Join(lines, "\n"))}
+}
+
+// movedToError says back, forward or reload landed on the browser's
+// error page. The tab did move, so it says so: an agent that went back
+// again to retry would go back twice. The address is fenced.
+func movedToError(action, failed string) *Error {
+	msg := map[string]string{"back": "went back", "forward": "went forward"}[action] +
+		", but that page couldn't be loaded; the tab is now there, on the browser's error page, so going " + action + " again would go " + action + " twice: "
+	if action == "reload" {
+		msg = "reloaded, but the page couldn't be loaded; the tab is now on the browser's error page (reload again to retry): "
+	}
+	return &Error{Status: 502, Msg: msg + fence.Wrap("browser error", "Failed at: "+capText(failed, maxHeader))}
 }
 
 func (c *call) historyIndex(ctx context.Context) (int, error) {

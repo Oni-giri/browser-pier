@@ -11,7 +11,8 @@ func TestPageToolRoutes(t *testing.T) {
 	visual := f.start(f.all, "google", "visual")
 	other := f.start(f.all, "github", "api")
 	bodies := map[string]string{"snapshot": `{}`, "find": `{"text": "x"}`, "navigate": `{"url": "https://example.com"}`,
-		"act": `{"steps": [{"action": "press", "keys": "Enter"}]}`, "wait": `{"text": "x"}`, "tabs": `{"action": "list"}`}
+		"act": `{"steps": [{"action": "press", "keys": "Enter"}]}`, "wait": `{"text": "x"}`, "tabs": `{"action": "list"}`,
+		"extract": `{"schema": {"title": "h1"}}`}
 	for tool, body := range bodies {
 		path := "/api/sessions/" + visual.ID + "/" + tool
 		if code := f.call("", http.MethodPost, path, body, nil); code != http.StatusUnauthorized {
@@ -32,8 +33,14 @@ func TestPageToolRoutes(t *testing.T) {
 			t.Errorf("%s with an unknown field: %d %v", tool, code, e)
 		}
 	}
-	// An empty body is the defaults.
+	// extract checks its schema before anything connects.
 	var e map[string]string
+	for _, body := range []string{`{}`, `{"schema": {"v": "input@value"}}`, `{"schema": {"x": "//a"}}`, `{"schema": {"x": ""}}`} {
+		if code := f.call(f.all, http.MethodPost, "/api/sessions/"+visual.ID+"/extract", body, &e); code != http.StatusBadRequest || !strings.HasPrefix(e["error"], "schema: ") {
+			t.Errorf("extract %s: %d %v", body, code, e)
+		}
+	}
+	// An empty body is the defaults.
 	if code := f.call(f.all, http.MethodPost, "/api/sessions/"+visual.ID+"/snapshot", "", &e); code != http.StatusConflict {
 		t.Errorf("snapshot with no body: %d %v", code, e)
 	}

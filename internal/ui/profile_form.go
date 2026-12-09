@@ -26,6 +26,9 @@ type profileForm struct {
 	Running bool
 	// IconURL is the profile's favicon when editing one that has it.
 	IconURL string
+	// Login is the profile's vault login, when editing one and a vault
+	// can be set up.
+	Login *loginStatus
 }
 
 func (f profileForm) Summary() string {
@@ -43,6 +46,9 @@ func (f profileForm) Summary() string {
 	}
 	if f.Profile.AllowSoundCapture {
 		s += " · sound capture"
+	}
+	if f.Profile.Pace == profiles.PaceInstant {
+		s += " · instant input"
 	}
 	return s
 }
@@ -122,7 +128,8 @@ func (u *UI) editProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, running := u.m.Live(p.Name)
-	f := profileForm{Profile: p, Proxy: maskProxy(p.Proxy), Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name)}
+	f := profileForm{Profile: p, Proxy: maskProxy(p.Proxy), Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name),
+		Login: u.loginStatus(r.Context(), p.Name, true)}
 	u.render(w, r, http.StatusOK, "profile-form", "Edit "+p.Name, "profiles", f)
 }
 
@@ -134,7 +141,7 @@ func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	_, running := u.m.Live(p.Name)
-	f := profileForm{Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name)}
+	f := profileForm{Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name), Login: u.loginStatus(r.Context(), p.Name, false)}
 	oldSite := p.Site
 	f.Error = readProfileForm(r, &p, p.Proxy)
 	p.TimeZone = strings.TrimSpace(r.PostFormValue("time_zone"))
@@ -195,6 +202,9 @@ func readProfileForm(r *http.Request, p *profiles.Profile, keepProxy string) str
 	}
 	if v := r.PostFormValue("mode"); v != "" {
 		p.DefaultMode = profiles.Mode(v)
+	}
+	if v := r.PostFormValue("pace"); v != "" {
+		p.Pace = profiles.Pace(v)
 	}
 	if v := r.PostFormValue("auto_stop"); v != "" {
 		n, err := strconv.Atoi(v)

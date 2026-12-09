@@ -42,8 +42,8 @@ type regionJSON struct {
 // back. Durations are whole seconds; a field left out, or 0, takes its
 // default, but cooldown_s, for which 0 is none.
 type watchRequest struct {
-	// Kind is timer, changed, still, url_change, title_change, tabs, text
-	// or session.
+	// Kind is timer, changed, still, url_change, title_change, tabs, text,
+	// session, sound, silent, chooser_opened, download_finished or element.
 	Kind string `json:"kind"`
 	// EveryS is a timer's period.
 	EveryS int `json:"every_s,omitempty"`
@@ -55,7 +55,8 @@ type watchRequest struct {
 	Region *regionJSON `json:"region,omitempty"`
 	// Percent: changed fires when more than this much of it changed.
 	Percent int `json:"percent,omitempty"`
-	// ForS: still fires once it has stayed the same this long.
+	// ForS: still fires once it has stayed the same this long, and
+	// silent once no sound has played for this long.
 	ForS int `json:"for_s,omitempty"`
 	// Text, ignoring case: text fires when it appears, and again each time
 	// after the page has been seen without it, a reload included. In
@@ -66,7 +67,12 @@ type watchRequest struct {
 	// moving to another page or bringing another tab to the front starts
 	// that over.
 	Text string `json:"text,omitempty"`
-	Gone bool   `json:"gone,omitempty"`
+	// Target is what element looks for: role=button[name="Save"] in
+	// either mode, and text=… or … >> nth=N in API mode too, as act takes
+	// them. Visual mode refuses role=generic. With Gone it fires when no
+	// visible element matches.
+	Target string `json:"target,omitempty"`
+	Gone   bool   `json:"gone,omitempty"`
 	// Once ends the watch after its first event.
 	Once bool `json:"once,omitempty"`
 	// CooldownS is how long after an event the next may come.
@@ -75,6 +81,12 @@ type watchRequest struct {
 	// Width wide if set.
 	Screenshot bool `json:"screenshot,omitempty"`
 	Width      int  `json:"width,omitempty"`
+	// Snapshot attaches the page's elements as text with refs, as
+	// snapshot or visual_snapshot read them, as the watch fires.
+	Snapshot bool `json:"snapshot,omitempty"`
+	// Webhook rings the admin's webhook (watch.fired) as it fires, if the
+	// admin turned that on: once while the event that rang is unread.
+	Webhook bool `json:"webhook,omitempty"`
 	// KeepAlive keeps the browser from stopping as idle while the token
 	// polls for events, at most 2 h since it was last used.
 	KeepAlive bool `json:"keep_alive,omitempty"`
@@ -97,14 +109,17 @@ type watchJSON struct {
 	// document last looked at, outside its frames: until it has, the
 	// watch can't fire.
 	TextSeen *bool `json:"text_seen,omitempty"`
+	// WebhookActive, with webhook, says whether the admin turned the
+	// webhook on for watches; not whether one is set.
+	WebhookActive *bool `json:"webhook_active,omitempty"`
 }
 
 func watchOut(w sessions.WatchInfo) watchJSON {
 	secs := func(d time.Duration) int { return int(d / time.Second) }
 	out := watchJSON{ID: w.ID, CreatedAt: w.Created.UTC(), ExpiresAt: w.Expires.UTC(), Fired: w.Fired, Hibernating: w.Hibernating,
 		watchRequest: watchRequest{Kind: string(w.Kind), EveryS: secs(w.Every), IntervalS: secs(w.Interval), Percent: w.Percent,
-			ForS: secs(w.For), Text: w.Text, Gone: w.Gone, Once: w.Once, Screenshot: w.Screenshot, Width: w.Width,
-			KeepAlive: w.KeepAlive, LifetimeS: secs(w.Life)}}
+			ForS: secs(w.For), Text: w.Text, Target: w.Target, Gone: w.Gone, Once: w.Once, Screenshot: w.Screenshot, Width: w.Width,
+			Snapshot: w.Snapshot, Webhook: w.Webhook, KeepAlive: w.KeepAlive, LifetimeS: secs(w.Life)}}
 	if r := w.Region; r != nil {
 		out.Region = &regionJSON{r.X, r.Y, r.W, r.H}
 	}
@@ -112,9 +127,13 @@ func watchOut(w sessions.WatchInfo) watchJSON {
 		c := secs(*w.Cooldown)
 		out.CooldownS = &c
 	}
-	if w.Gone {
+	if w.Gone && w.Kind == sessions.WatchText {
 		seen := w.TextSeen
 		out.TextSeen = &seen
+	}
+	if w.Webhook {
+		active := w.WebhookActive
+		out.WebhookActive = &active
 	}
 	if !w.LastFired.IsZero() {
 		t := w.LastFired.UTC()
@@ -133,8 +152,8 @@ func watchSeconds(field string, n int) (time.Duration, error) {
 }
 
 func (in watchRequest) spec() (sessions.WatchSpec, error) {
-	out := sessions.WatchSpec{Kind: sessions.WatchKind(in.Kind), Percent: in.Percent, Text: in.Text, Gone: in.Gone,
-		Once: in.Once, Screenshot: in.Screenshot, Width: in.Width, KeepAlive: in.KeepAlive}
+	out := sessions.WatchSpec{Kind: sessions.WatchKind(in.Kind), Percent: in.Percent, Text: in.Text, Target: in.Target, Gone: in.Gone,
+		Once: in.Once, Screenshot: in.Screenshot, Width: in.Width, Snapshot: in.Snapshot, Webhook: in.Webhook, KeepAlive: in.KeepAlive}
 	for _, f := range []struct {
 		name string
 		n    int
@@ -304,6 +323,18 @@ type eventJSON struct {
 	// ScreenshotRegion is the watch's region it shows, in screen pixels;
 	// left out, the whole screen.
 	ScreenshotRegion *regionJSON `json:"screenshot_region,omitempty"`
+	// Files names the downloads a download_finished watch fired for, at
+	// most 5 then "and N more": page text, cleaned, as list_files has
+	// them.
+	Files []string `json:"files,omitempty"`
+	// Snapshot is the page's elements, fenced as snapshot's answer is,
+	// with refs that act or click take until the page navigates or a
+	// person has the browser. Otherwise, for one asked for, why there is
+	// none, or that it was skipped: the read slots were for agents'
+	// calls, or the watch had read one moments before.
+	Snapshot            string `json:"snapshot,omitempty"`
+	SnapshotMissing     string `json:"snapshot_missing,omitempty"`
+	SnapshotSkippedBusy bool   `json:"snapshot_skipped_busy,omitempty"`
 	// UnreadDropped is how many of the token's events the session's end
 	// dropped unread.
 	UnreadDropped int `json:"unread_dropped,omitempty"`
@@ -361,7 +392,8 @@ func (a *API) watchEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Events = append(out.Events, eventJSON{ScreenshotRegion: region, Cursor: e.Cursor, At: e.At.UTC(), WatchID: e.WatchID, Kind: string(e.Kind),
 			Event: string(e.Event), What: e.What, Initial: e.Initial, Waiting: e.Waiting, HasScreenshot: e.HasScreenshot, ScreenshotBytes: e.ScreenshotBytes,
-			ScreenshotEvicted: e.ScreenshotEvicted, ScreenshotMissing: e.ScreenshotMissing, UnreadDropped: e.Unread})
+			ScreenshotEvicted: e.ScreenshotEvicted, ScreenshotMissing: e.ScreenshotMissing, UnreadDropped: e.Unread,
+			Files: e.Files, Snapshot: e.Snapshot, SnapshotMissing: e.SnapshotMissing, SnapshotSkippedBusy: e.SnapshotSkippedBusy})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

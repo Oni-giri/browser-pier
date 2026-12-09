@@ -7,6 +7,8 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	"github.com/Oni-giri/browser-pier/internal/vault"
 )
 
 func env(m map[string]string) func(string) (string, bool) {
@@ -209,17 +211,27 @@ func TestConfigRedactsSecrets(t *testing.T) {
 		AdminPassword: "super-secret-admin-pw",
 		TURNSecret:    "super-secret-turn-key",
 		TURNPassword:  "super-secret-turn-pw",
+		Vault: vault.Config{
+			URL:            "https://vault.example.com",
+			Email:          "pier@example.com",
+			ClientID:       "user.22222222-2222-4222-8222-222222222222",
+			ClientSecret:   "super-secret-vault-client",
+			MasterPassword: "super-secret-vault-master",
+		},
 	}
-	secrets := []string{c.AdminPassword, c.TURNSecret, c.TURNPassword}
+	secrets := []string{c.AdminPassword, c.TURNSecret, c.TURNPassword, c.Vault.ClientSecret, c.Vault.MasterPassword}
 	var textBuf, jsonBuf bytes.Buffer
-	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("cfg", "config", c)
-	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("cfg", "config", c)
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("cfg", "config", c, "vault", c.Vault)
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("cfg", "config", c, "vault", c.Vault)
 	outputs := []string{
 		textBuf.String(),
 		jsonBuf.String(),
 		c.String(),
 		fmt.Sprintf("%v", c),
 		fmt.Sprintf("%#v", c),
+		c.Vault.String(),
+		fmt.Sprintf("%v", c.Vault),
+		fmt.Sprintf("%#v", c.Vault),
 	}
 	for _, out := range outputs {
 		for _, sec := range secrets {
@@ -229,6 +241,41 @@ func TestConfigRedactsSecrets(t *testing.T) {
 		}
 		if !strings.Contains(out, "[redacted]") {
 			t.Errorf("expected [redacted] marker in output: %s", out)
+		}
+	}
+}
+
+func TestVault(t *testing.T) {
+	c, err := load(env(map[string]string{
+		"BROWSERPIER_VAULT_URL":             " https://vault.example.com ",
+		"BROWSERPIER_VAULT_EMAIL":           " pier@example.com ",
+		"BROWSERPIER_VAULT_CLIENT_ID":       "user.22222222-2222-4222-8222-222222222222",
+		"BROWSERPIER_VAULT_CLIENT_SECRET":   "s3cret",
+		"BROWSERPIER_VAULT_MASTER_PASSWORD": "master pw",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Vault.URL != "https://vault.example.com" || c.Vault.Email != "pier@example.com" || c.Vault.ClientSecret != "s3cret" || c.Vault.MasterPassword != "master pw" {
+		t.Fatalf("vault %+v", c.Vault)
+	}
+	if c, _ := load(env(nil)); c.Vault != (vault.Config{}) {
+		t.Fatalf("unset: %+v", c.Vault)
+	}
+	for k, v := range map[string]string{
+		"BROWSERPIER_VAULT_URL":             "https://user:canary-pw@vault.example.com",
+		"BROWSERPIER_VAULT_CLIENT_ID":       "organization.canary-pw",
+		"BROWSERPIER_VAULT_EMAIL":           "canary-pw",
+		"BROWSERPIER_VAULT_CLIENT_SECRET":   strings.Repeat("canary-pw", 40),
+		"BROWSERPIER_VAULT_MASTER_PASSWORD": strings.Repeat("canary-pw", 200),
+	} {
+		_, err := load(env(map[string]string{k: v}))
+		if err == nil {
+			t.Errorf("%s accepted", k)
+			continue
+		}
+		if strings.Contains(err.Error(), "canary-pw") {
+			t.Errorf("%s: the error echoes the value: %v", k, err)
 		}
 	}
 }

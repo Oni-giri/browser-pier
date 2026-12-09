@@ -76,7 +76,8 @@
     <div><b>{{.Agent}}</b><div class="caption">asked {{ago .CreatedAt}} · {{.Reason.Label}}</div></div>
   </div>
   <p class="ask">{{.Detail}}</p>
-  <p class="caption" style="margin:0 0 14px">{{with .Origin}}on {{.}} · {{end}}link expires {{hhmm .ExpiresAt}}</p>
+  <p class="caption" style="margin:0 0 14px">{{with .Origin}}on <code>{{.}}</code> · {{end}}link expires {{hhmm .ExpiresAt}}</p>
+  {{if eq .Reason "credential"}}<p class="notice" style="margin:0 0 14px">BrowserPier fills it from the vault only once you allow it on the link sent to you: Allow once, No, or I'll do it myself. The agent never sees it. If you fill it yourself here, hand back below.</p>{{end}}
   <form method="post" action="/profiles/{{.Profile}}/handback" data-busy="Handing back…">
     <label class="field" style="margin-bottom:10px"><span class="sr-only">Note for the agent</span><input class="input" name="note" maxlength="1000" placeholder="Note for the agent (optional)" autocomplete="off"></label>
     <div class="actions">
@@ -98,21 +99,54 @@
     <div><dt>{{if .Held}}Held by a watch{{else}}In use by{{end}}</dt><dd>{{.Agent}}</dd></div>
     <div><dt>Handoff</dt><dd>{{.PolicyLabel}}</dd></div>
     <div><dt>Ads and trackers</dt><dd{{if .BlockedRead}} class="num"{{end}}>{{.AdsLabel}}</dd></div>
+    {{with .Login}}<div><dt>Login</dt><dd>{{if .Link}}<a href="/profiles/{{$.Name}}/edit#login">{{.Link.Label}}</a>{{else}}None{{end}}</dd></div>{{end}}
   </dl>
+  {{with .Login}}{{if .Link}}
+  {{if .Restart}}<p class="notice" style="margin:12px 0 0">Started before its login was linked: restart the browser to use the login.</p>{{end}}
+  {{if not .Configured}}<p class="notice" style="margin:12px 0 0">Its login can’t be used: no vault is set up.</p>{{end}}
+  {{with .LastError}}{{if .Message}}<p class="errors" style="margin:12px 0 0">Last vault error, {{ago .At}}: {{.Message}}</p>{{end}}{{end}}
+  {{end}}{{end}}
 </section>
 <section class="cell" aria-labelledby="log-title">
-  <div class="cell-head"><h2 class="cell-title" id="log-title">Agent log</h2><a class="cell-link" href="/profiles/{{.Name}}/log">{{if .LogMore}}All entries{{else}}Full log{{end}} →</a></div>
-  {{if .Log}}
-  <ol class="log">{{range .Log}}{{template "log-entry" (logLine . ($.LogLink .At))}}{{end}}</ol>
-  {{else if .Live}}
+  <div class="cell-head"><h2 class="cell-title" id="log-title">Activity</h2><a class="cell-link" href="/profiles/{{.Name}}/log">{{if .LogMore}}All entries{{else}}Full log{{end}} →</a></div>
+  {{with .Rows}}
+  <ol class="log">{{range .}}{{with .Refusal}}{{template "refusal-entry" .}}{{else}}{{template "log-entry" (logLine .Entry ($.LogLink .Entry.At))}}{{end}}{{end}}</ol>
+  {{else}}{{if .Live}}{{if not .Refusals.Any}}
   <p class="small muted" style="margin:0">Nothing yet. What agents do in this browser shows up here.</p>
-  {{else if .LastRun}}{{with .LastRun}}
+  {{end}}{{else if .LastRun}}{{with .LastRun}}
   <p class="small" style="margin:0">Last run ended <time datetime="{{.Ended.Format "2006-01-02T15:04:05Z07:00"}}">{{if ne (dayName .Ended) "Today"}}{{dayName .Ended}} {{end}}{{hhmm .Ended}}</time>. <span class="run-end{{if .End.Failed}} failed{{end}}">{{.EndText}}</span>.</p>
-  <p style="margin:8px 0 0"><a class="cell-link" href="/profiles/{{$.Name}}/log#run-{{.SessionID}}">What happened in it →</a></p>
+  <p style="margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px 16px"><a class="cell-link" href="/profiles/{{$.Name}}/log#run-{{.SessionID}}">What happened in it →</a>{{with $.LastRunRec}}<a class="cell-link" href="{{.}}">Play its recording →</a>{{end}}</p>
   {{end}}{{else}}
   <p class="small muted" style="margin:0">Starts when the browser does.</p>
+  {{end}}{{end}}
+  {{with .Refusals}}{{if .Any}}
+  <div class="refusal-sum">
+    {{if .More}}<p>and {{.More}} more local {{plural .More "address" "addresses"}} refused</p>{{end}}
+    {{if .Always}}<p>The browser was refused {{.Always}} {{plural .Always "connection" "connections"}} to addresses that are always blocked{{with .AlwaysLast}} (such as <span class="mono">{{.}}</span>){{end}}.</p>{{end}}
+    <p class="caption">Refused connections show only while the browser runs, and clear when it stops.</p>
+  </div>
+  {{end}}{{end}}
+</section>
+{{with .Vault}}
+<section class="cell" aria-labelledby="standing-title">
+  <div class="cell-head"><h2 class="cell-title" id="standing-title">Standing approvals</h2><span class="caption">end after 90 days unused</span></div>
+  {{if .Standing}}
+  <ul class="rows vault-rows">{{range .Standing}}<li><div class="grow"><b style="font-weight:500">{{.Agent}}</b> · {{fieldWords .Field}} · {{modeWords .Mode}}<code class="vault-origin">{{shownOrigin .Origin}}</code><div class="caption num">Since {{day .CreatedAt}} · last used {{ago .LastUsedAt}}</div></div><form class="inline-form" method="post" action="/profiles/{{$.Name}}/vault-approvals/{{.ID}}/revoke" data-busy="Revoking…"><button class="btn small danger-text" type="submit">Revoke</button></form></li>{{end}}</ul>
+  {{if .Paused}}<p class="notice" style="margin:10px 0 0">Not used while the handoff policy is Full sign-in: every fill is asked for.</p>{{end}}
+  {{else}}
+  <p class="small muted" style="margin:0">None. Choose Always on a fill request and that agent can fill that field on that page without asking; it shows here, to revoke.</p>
   {{end}}
 </section>
+<section class="cell" aria-labelledby="fills-title">
+  <div class="cell-head"><h2 class="cell-title" id="fills-title">Fill history</h2><span class="caption">kept 30 days</span></div>
+  {{if .Fills}}
+  <ol class="rows vault-rows">{{range .Fills}}<li><div class="grow"><b style="font-weight:500">{{.Agent}}</b> · {{fieldWords .Field}} · {{or .Item "—"}}<code class="vault-origin">{{shownOrigin .Origin}}</code><div class="caption num"><time datetime="{{.At.Format "2006-01-02T15:04:05Z07:00"}}">{{day .At}}</time> · {{modeWords .Mode}} · {{.Approval.Label}}</div></div><span class="pill plain fill-{{.Outcome}}">{{outcomeWords .Outcome}}</span></li>{{end}}</ol>
+  {{else}}
+  <p class="small muted" style="margin:0">No fills in the last 30 days.</p>
+  {{end}}
+  <p class="caption" style="margin:10px 0 0">The one record of agents' activity BrowserPier keeps across restarts, for fills only. Never a value.</p>
+</section>
+{{end}}
 {{if or .Record .Recordings}}
 <section class="cell" aria-labelledby="rec-title">
   <div class="cell-head"><h2 class="cell-title" id="rec-title">Recordings</h2>{{if .RetentionDays}}<span class="caption">kept {{.RetentionDays}} {{plural .RetentionDays "day" "days"}}</span>{{end}}</div>
@@ -132,7 +166,7 @@
   {{if .CaptureActive}}
   <div class="cap-live">
     <span class="pill rec{{if .CapturePaused}} paused{{end}}">{{.CaptureLabel}}</span>
-    <span class="small muted grow">{{if .CapturePaused}}Paused for {{or .CaptureToken "an agent"}} while a person has control, a handoff is open, or the browser is held.{{else}}Capturing sound for {{or .CaptureToken "an agent"}}.{{end}}</span>
+    <span class="small muted grow">{{if .CapturePaused}}Paused for {{or .CaptureToken "an agent"}} while a person has control, a handoff is open, or the browser is held.{{else if .CaptureVideo}}Capturing video + sound ({{.CaptureRegion}}) for {{or .CaptureToken "an agent"}}.{{else}}Capturing sound for {{or .CaptureToken "an agent"}}.{{end}}</span>
     <form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>
   </div>
   {{end}}
@@ -141,8 +175,8 @@
     <li class="cap-item">
       <div class="cap-row">
         <div class="grow">
-          <div class="cap-title"><b style="font-weight:500">{{day .StartedAt}}</b>{{if .IsActive}}<span class="pill rec{{if .IsPaused}} paused{{end}}">{{.StateLabel}}</span>{{end}}</div>
-          <div class="caption num">{{with .TokenName}}{{.}} · {{end}}{{length .Duration}} · {{mb .TotalBytes}} · {{len .Segments}} {{plural (len .Segments) "segment" "segments"}}{{if .Gaps}} · {{len .Gaps}} {{plural (len .Gaps) "gap" "gaps"}}{{end}}{{with .StopLabel}} · {{.}}{{end}}</div>
+          <div class="cap-title"><b style="font-weight:500">{{day .StartedAt}}</b>{{if .Video}}<span class="cap-tag">Video + sound</span>{{end}}{{if .IsActive}}<span class="pill rec{{if .IsPaused}} paused{{end}}">{{.StateLabel}}</span>{{end}}</div>
+          <div class="caption num">{{with .TokenName}}{{.}} · {{end}}{{if .Video}}<span{{with .RegionTitle}} title="{{.}}"{{end}}>{{.RegionLabel}}</span> · {{end}}{{length .Duration}} · {{mb .TotalBytes}} · {{len .Segments}} {{plural (len .Segments) "segment" "segments"}}{{if .Gaps}} · {{len .Gaps}} {{plural (len .Gaps) "gap" "gaps"}}{{end}}{{with .StopLabel}} · {{.}}{{end}}</div>
         </div>
         {{if .IsActive}}
         <form class="inline-form" method="post" action="/profiles/{{$.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>
@@ -151,7 +185,7 @@
         {{end}}
       </div>
       {{if .Segments}}
-      <div class="cap-segs">{{range .Segments}}<a class="btn small" href="{{.URL}}" title="Download {{.File}} ({{mb .Bytes}})">{{.File}}</a>{{end}}</div>
+      <div class="cap-segs">{{range .Segments}}{{if .VideoURL}}<a class="btn small" href="{{.VideoURL}}" title="Download {{.VideoFile}} ({{mb .VideoBytes}})">{{.VideoFile}}</a>{{end}}{{if .URL}}<a class="btn small" href="{{.URL}}" title="Download {{.File}} ({{mb .Bytes}})">{{.File}}</a>{{end}}{{end}}</div>
       {{end}}
       {{if .Gaps}}
       <ul class="cap-gaps">{{range .Gaps}}<li class="caption">{{.Label}} ({{clock .Start}}–{{clock .End}})</li>{{end}}</ul>
@@ -159,15 +193,17 @@
     </li>
   {{end}}</ul>
   {{else if .AllowSoundCapture}}
-  <p class="small muted" style="margin:0">No sound captures yet. Agents can capture page sound when this browser runs, never while a person has control.</p>
+  <p class="small muted" style="margin:0">No sound captures yet. Agents can capture page sound (and optional video) when this browser runs, never while a person has control.</p>
   {{end}}
   {{if not .AllowSoundCapture}}<p class="caption" style="margin:{{if or .Captures .CaptureActive}}10px{{else}}0{{end}} 0 0">Off for this profile. Turn on Agents may capture sound in Edit settings to allow it.</p>{{end}}
 </section>
 {{end}}
 {{end}}
 
-{{define "capture-pill"}}{{if .CaptureActive}}<span class="pill rec{{if .CapturePaused}} paused{{end}}" title="{{if .CapturePaused}}Sound capture is paused while a person has control, a handoff is open, or the browser is held.{{else}}An agent is capturing this browser's sound.{{end}}">{{.CaptureLabel}}</span><form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>{{end}}{{end}}
+{{define "capture-pill"}}{{if .CaptureActive}}<span class="pill rec{{if .CapturePaused}} paused{{end}}" title="{{if .CapturePaused}}Capture is paused while a person has control, a handoff is open, or the browser is held.{{else if .CaptureVideo}}An agent is capturing this browser's video and sound ({{.CaptureRegion}}).{{else}}An agent is capturing this browser's sound.{{end}}">{{.CaptureLabel}}</span><form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>{{end}}{{end}}
 
-{{define "capture-line-body"}}{{if .CaptureActive}}<span class="pill rec{{if .CapturePaused}} paused{{end}}">{{.CaptureLabel}}</span><span class="grow">{{if .CapturePaused}}Sound capture by <b>{{or .CaptureToken "an agent"}}</b> is paused. Nothing is captured while a person has control or a handoff is open.{{else}}<b>{{or .CaptureToken "An agent"}}</b> is capturing this browser’s sound. Never captures while a person has control.{{end}}</span><form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>{{end}}{{end}}
+{{define "capture-line-body"}}{{if .CaptureActive}}<span class="pill rec{{if .CapturePaused}} paused{{end}}">{{.CaptureLabel}}</span><span class="grow">{{if .CapturePaused}}{{if .CaptureVideo}}Video + sound capture{{else}}Sound capture{{end}} by <b>{{or .CaptureToken "an agent"}}</b> is paused. Nothing is captured while a person has control or a handoff is open.{{else if .CaptureVideo}}<b>{{or .CaptureToken "An agent"}}</b> is capturing this browser’s video and sound ({{.CaptureRegion}}). Never captures while a person has control.{{else}}<b>{{or .CaptureToken "An agent"}}</b> is capturing this browser’s sound. Never captures while a person has control.{{end}}</span><form class="inline-form" method="post" action="/profiles/{{.Name}}/capture/stop" data-busy="Stopping…"><button class="btn small" type="submit">Stop</button></form>{{end}}{{end}}
+
+{{define "refusal-entry"}}<li class="refusal">The browser was refused <span class="mono">{{.IP}}</span> (local network){{with .Ports}}, {{if $.Many}}ports{{else}}port{{end}} {{.}}{{end}}{{if gt .Count 1}} <span class="num">(×{{.Count}})</span>{{end}}{{with .Name}}<span class="refusal-name mono">{{.}}</span>{{end}}<span class="refusal-note">{{.Note}}</span><time datetime="{{.At.Format "2006-01-02T15:04:05.000Z07:00"}}">{{clock .At}}</time></li>{{end}}
 
 {{define "side-poll"}}{{template "side" .}}<span id="capture-pill" class="cap-head" hx-swap-oob="true">{{template "capture-pill" .}}</span>{{if .Preview}}<div id="capture-line" class="capture-line{{if .CapturePaused}} paused{{end}}" role="status" hx-swap-oob="outerHTML"{{if not .CaptureActive}} hidden{{end}}>{{template "capture-line-body" .}}</div>{{end}}{{end}}

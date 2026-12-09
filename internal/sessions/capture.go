@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/capture"
@@ -60,6 +62,41 @@ func (m *Manager) CaptureStream(ctx context.Context, profile string, handover bo
 		// The status alone: the container's words don't go to the log.
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("capture stream: %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
+// CaptureVideoStream opens the profile's browser's video+audio capture stream
+// (GET /video on its control socket) for the capturer, with optional region
+// coordinates (screen pixels) and ?handover=1 during planned segment rollover.
+func (m *Manager) CaptureVideoStream(ctx context.Context, profile string, region *capture.Region, handover bool) (io.ReadCloser, error) {
+	u := "http://control/video"
+	q := url.Values{}
+	if handover {
+		q.Set("handover", "1")
+	}
+	if region != nil {
+		q.Set("x", strconv.Itoa(region.X))
+		q.Set("y", strconv.Itoa(region.Y))
+		q.Set("w", strconv.Itoa(region.W))
+		q.Set("h", strconv.Itoa(region.H))
+	}
+	if enc := q.Encode(); enc != "" {
+		u += "?" + enc
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	// The host is the profile's Unix socket; the path is fixed.
+	resp, err := controlClient(m.layout.ControlSocket(profile)).Do(req) //nolint:gosec // Unix socket and fixed path
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		// The status alone: the container's words don't go to the log.
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("capture video stream: %d", resp.StatusCode)
 	}
 	return resp.Body, nil
 }
@@ -141,13 +178,27 @@ func (m *Manager) RefreshCapture(ctx context.Context, profile string) error {
 	return nil
 }
 
+// StartCaptureOptions configures an agent sound or video+sound capture.
+type StartCaptureOptions struct {
+	MaxMinutes int
+	Video      bool
+	Region     *capture.Region
+}
+
 // StartCapture starts a sound capture on a running session for tokenID.
 // maxMinutes defaults to 45 when 0 and is capped at 120. After registering
 // the capture under m.mu, checkToken (when non-nil; otherwise the manager's
 // SetTokenCheck callback) is called without the lock so a token revoked
 // concurrently during the start request can never leave a capture running.
 func (m *Manager) StartCapture(ctx context.Context, sessionID, tokenID, tokenName string, maxMinutes int, checkToken func() bool) (capture.CaptureInfo, error) {
-	if maxMinutes < 0 || maxMinutes > capture.LimitMaxMinutes {
+	return m.StartCaptureWithOptions(ctx, sessionID, tokenID, tokenName, StartCaptureOptions{MaxMinutes: maxMinutes}, checkToken)
+}
+
+// StartCaptureWithOptions starts a sound or video+sound capture on a running
+// session for tokenID. When opts.Region is set, it is clamped against the
+// running session's screen dimensions and rounded down to even >= 2 pixels.
+func (m *Manager) StartCaptureWithOptions(ctx context.Context, sessionID, tokenID, tokenName string, opts StartCaptureOptions, checkToken func() bool) (capture.CaptureInfo, error) {
+	if opts.MaxMinutes < 0 || opts.MaxMinutes > capture.LimitMaxMinutes {
 		return capture.CaptureInfo{}, capture.ErrInvalidMaxMinutes
 	}
 	m.mu.Lock()
@@ -167,6 +218,17 @@ func (m *Manager) StartCapture(ctx context.Context, sessionID, tokenID, tokenNam
 	if l.capID != "" || l.capStarting {
 		m.mu.Unlock()
 		return capture.CaptureInfo{}, capture.ErrCaptureActive
+	}
+	var clampedRegion *capture.Region
+	if opts.Region != nil {
+		clamped, err := capture.ClampRegion(*opts.Region, l.sess.Width, l.sess.Height)
+		if err != nil {
+			m.mu.Unlock()
+			return capture.CaptureInfo{}, err
+		}
+		if opts.Video {
+			clampedRegion = &clamped
+		}
 	}
 	// Register the pending capture under m.mu so ConnectedTokens and
 	// DisconnectToken see this token before the post-registration check runs.
@@ -221,7 +283,9 @@ func (m *Manager) StartCapture(ctx context.Context, sessionID, tokenID, tokenNam
 		Profile:    l.sess.Profile,
 		TokenID:    tokenID,
 		TokenName:  tokenName,
-		MaxMinutes: maxMinutes,
+		MaxMinutes: opts.MaxMinutes,
+		Video:      opts.Video,
+		Region:     clampedRegion,
 		GateAllow:  allow,
 		GateReason: why,
 	})

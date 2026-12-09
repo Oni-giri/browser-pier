@@ -57,7 +57,7 @@ const (
 )
 
 // defaultOn is whether each event is sent before the admin chooses.
-var defaultOn = map[Kind]bool{HandoffRequested: true, HandoffExpired: true, HandoffCancelled: true, BrowserFailed: false}
+var defaultOn = map[Kind]bool{HandoffRequested: true, HandoffExpired: true, HandoffCancelled: true, BrowserFailed: false, WatchFired: false}
 
 func load(ctx context.Context, db *sql.DB) (config, error) {
 	c := config{On: map[Kind]bool{}}

@@ -28,6 +28,7 @@
   }
   function open(dialog) {
     if (!dialog || dialog.open) return;
+    closeMenus(); // the ⋯ menu that opened it would stay open behind it
     dialog.showModal();
     const first = $("[autofocus]", dialog) || $("input:not([type=hidden]):not([readonly]), select, textarea", dialog);
     if (first) first.focus();
@@ -38,7 +39,6 @@
       const dialog = document.getElementById(opener.dataset.dialog);
       const data = { ...opener.dataset };
       data["agent-warning"] = data.agent ? `${data.agent} is using this browser right now and will lose its session. ` : "";
-      closeMenus();
       fill(dialog, data);
       open(dialog);
       return;
@@ -125,6 +125,15 @@
   document.addEventListener("close", (e) => { if (e.target.parentElement && e.target.parentElement.id === "modal") e.target.remove(); }, true);
   // A dialog marked data-open opens once, when it arrives.
   function openMarked() { $$("dialog[data-open]").forEach((d) => { d.removeAttribute("data-open"); open(d); }); }
+  // A form with data-tick-one="name" can't be sent until one of its name
+  // boxes is ticked. The server checks too; this only keeps a download
+  // form from saying it's exporting when it won't.
+  function syncTick(form) {
+    const none = !$$("input[type=checkbox]", form).some((c) => c.name === form.dataset.tickOne && c.checked);
+    $$("button[type=submit]", form).forEach((b) => { b.disabled = none; });
+  }
+  function syncTicks() { $$("form[data-tick-one]").forEach(syncTick); }
+  document.addEventListener("change", (e) => { if (e.target.form && e.target.form.dataset.tickOne) syncTick(e.target.form); });
 
   // Forms say they're busy, so a slow start isn't clicked twice.
   document.addEventListener("submit", (e) => {
@@ -132,7 +141,7 @@
     // A download doesn't leave the page: close the dialog and say so.
     if (form.dataset.download) {
       const dialog = form.closest("dialog");
-      setTimeout(() => { form.reset(); if (dialog) dialog.close(); }, 0);
+      setTimeout(() => { form.reset(); if (form.dataset.tickOne) syncTick(form); if (dialog) dialog.close(); }, 0);
       toast(form.dataset.download);
       return;
     }
@@ -162,6 +171,7 @@
     if (document.hidden || $("details.menu[open]") || $("dialog[open]") || e.target.contains(document.activeElement) && document.activeElement.matches("input, textarea, select")) e.preventDefault();
   });
   document.addEventListener("htmx:afterSwap", (e) => {
+    syncTicks();
     openMarked();
     // The page light follows the header's "needs you" chip.
     if (e.target.id === "chip") document.body.classList.toggle("has-help", !!$(".chip-help", e.target));
@@ -344,5 +354,6 @@
     addEventListener("beforeunload", (e) => { if (!bar.hidden && !tracked.dataset.submitted) e.preventDefault(); });
   }
 
+  syncTicks();
   openMarked();
 })();

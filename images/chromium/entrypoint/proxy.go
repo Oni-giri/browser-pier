@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,8 @@ type forwarder struct {
 	lookup   func(ctx context.Context, host string) ([]netip.Addr, error)
 	up, down atomic.Int64 // bytes sent and received
 	refused  atomic.Int64 // connections refused by the policy
+	// refusals are the policy's refusals by the ranges, for the admin.
+	refusals refusalLog
 	log      *slog.Logger
 }
 
@@ -119,7 +122,10 @@ func (f *forwarder) handle(client net.Conn) {
 		case errors.Is(err, errRefused):
 			code = 0x02 // not allowed by ruleset
 			f.refused.Add(1)
-			f.log.Info("refused a connection to the local network", "to", addr)
+			if r := (*egressRefusal)(nil); errors.As(err, &r) {
+				f.refusals.add(r)
+				f.logRefusal(r)
+			}
 		case errors.Is(err, errBlocked):
 			code = 0x02
 			f.block.blocked.Add(1)
@@ -221,14 +227,16 @@ func (f *forwarder) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	portN, _ := strconv.Atoi(port)
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if !f.policy.allows(ip) {
-			return nil, fmt.Errorf("%w: %s", errRefused, host)
+		if r := f.policy.refuse("", ip); r != nil {
+			r.port = portN
+			return nil, r
 		}
 		return f.connect(ctx, addr)
 	}
 	if localhostName(host) {
-		return nil, fmt.Errorf("%w: %s", errRefused, host)
+		return nil, &egressRefusal{class: classAlways, name: host, port: portN}
 	}
 	// Names only: an address was judged above, by the policy alone. The
 	// list is checked before the name is looked up or sent upstream, so a
@@ -246,10 +254,9 @@ func (f *forwarder) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, ip := range ips {
-		if !f.policy.allows(ip) {
-			return nil, fmt.Errorf("%w: %s is %s", errRefused, host, ip)
-		}
+	if r := f.policy.refuse(host, ips...); r != nil {
+		r.port = portN
+		return nil, r
 	}
 	// Connect to the addresses checked, not to the name: looked up again,
 	// it could answer differently.
@@ -512,6 +519,129 @@ func (c counter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n.Add(int64(n))
 	return n, err
+}
+
+// logRefusal notes a refusal in the container's log. Its last line can
+// reach agents (last_log), so it says what was refused, never what would
+// let it through: that is for the admin, on the profile's page.
+func (f *forwarder) logRefusal(r *egressRefusal) {
+	attrs := []any{"class", string(r.class)}
+	if r.ip.IsValid() {
+		attrs = append(attrs, "to", r.ip.String())
+	}
+	if r.name != "" {
+		attrs = append(attrs, "name", cutName(r.name))
+	}
+	f.log.Info("refused a connection", attrs...)
+}
+
+// Bounds of what the forwarder keeps of its refusals, since a page
+// chooses how many it makes.
+const (
+	maxRefusedAddrs = 64 // local addresses, by address
+	maxRefusedPorts = 3  // ports kept for each, the most recent
+	maxRefusedName  = 60 // bytes of a name kept
+)
+
+// refusedAddr is a local-network address refused this session.
+type refusedAddr struct {
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	Count     int64     `json:"count"`
+	IP        string    `json:"ip"`
+	// Name is the last name the page asked for that resolved to IP, cut
+	// to maxRefusedName bytes: the page chose it.
+	Name string `json:"name,omitempty"`
+	// Ports are the most recent distinct ports, the newest first.
+	Ports []int `json:"ports,omitempty"`
+}
+
+// refusalLog keeps the session's refusals by the ranges for the admin
+// (GET /proxy/refusals): local-network addresses one by one, up to
+// maxRefusedAddrs, and the always-blocked ones as a count only, so a
+// page probing loopback can't push out what the admin could act on.
+type refusalLog struct {
+	mu  sync.Mutex
+	now func() time.Time // time.Now when nil
+	// local is least recently refused first; the first goes when full.
+	local []refusedAddr
+	// evicted counts the addresses pushed out of local. One pushed out,
+	// refused again and pushed out again counts twice.
+	evicted    int
+	always     int64
+	lastAlways string
+}
+
+func (l *refusalLog) add(r *egressRefusal) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r.class != classLocal {
+		l.always++
+		l.lastAlways = cutName(r.target())
+		return
+	}
+	if l.now == nil {
+		l.now = time.Now
+	}
+	now, ip := l.now(), r.ip.String()
+	e := refusedAddr{IP: ip, FirstSeen: now}
+	if i := slices.IndexFunc(l.local, func(e refusedAddr) bool { return e.IP == ip }); i >= 0 {
+		e = l.local[i]
+		l.local = slices.Delete(l.local, i, i+1)
+	} else if len(l.local) == maxRefusedAddrs {
+		l.local = slices.Delete(l.local, 0, 1)
+		l.evicted++
+	}
+	e.LastSeen = now
+	e.Count++
+	if r.name != "" {
+		e.Name = cutName(r.name)
+	}
+	if r.port > 0 {
+		ports := append([]int{r.port}, slices.DeleteFunc(e.Ports, func(p int) bool { return p == r.port })...)
+		e.Ports = ports[:min(len(ports), maxRefusedPorts)]
+	}
+	l.local = append(l.local, e)
+}
+
+// refusalsJSON is GET /proxy/refusals's answer.
+type refusalsJSON struct {
+	// LocalNetwork is whether this session's pages may reach the local
+	// network; Upstream whether it has an upstream proxy.
+	LocalNetwork bool          `json:"local_network"`
+	Upstream     bool          `json:"upstream"`
+	Entries      []refusedAddr `json:"entries"` // the most recent first
+	LocalEvicted int           `json:"local_evicted"`
+	Always       struct {
+		Count int64  `json:"count"`
+		Last  string `json:"last"`
+	} `json:"always"`
+}
+
+func (l *refusalLog) snapshot() refusalsJSON {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := refusalsJSON{Entries: make([]refusedAddr, 0, len(l.local)), LocalEvicted: l.evicted}
+	for i := len(l.local) - 1; i >= 0; i-- {
+		e := l.local[i]
+		e.Ports = slices.Clone(e.Ports)
+		out.Entries = append(out.Entries, e)
+	}
+	out.Always.Count, out.Always.Last = l.always, l.lastAlways
+	return out
+}
+
+// cutName is a page's name cut to maxRefusedName bytes.
+func cutName(s string) string {
+	return s[:min(len(s), maxRefusedName)]
+}
+
+// refusalsHandler serves the refusals on the control socket.
+func (f *forwarder) refusalsHandler(w http.ResponseWriter, _ *http.Request) {
+	out := f.refusals.snapshot()
+	out.LocalNetwork, out.Upstream = f.policy.localNetwork, f.upstream != nil
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // stats serves the counters on the control socket.

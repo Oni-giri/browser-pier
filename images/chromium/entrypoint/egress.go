@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -35,8 +37,59 @@ var (
 	sixToFour = netip.MustParsePrefix("2002::/16")
 )
 
-// errRefused is a destination the profile may not reach.
-var errRefused = errors.New("destination not allowed")
+// errRefused is a destination the profile may not reach. A refusal by the
+// ranges wraps one of the two below, which also wrap errRefused.
+var (
+	errRefused = errors.New("destination not allowed")
+	// errRefusedLocal is the local network, which the profile could be
+	// allowed (localRanges, and the host's own addresses).
+	errRefusedLocal = fmt.Errorf("%w (the local network)", errRefused)
+	// errRefusedAlways is what no profile reaches: alwaysBlocked, and
+	// localhost names.
+	errRefusedAlways = fmt.Errorf("%w (always blocked)", errRefused)
+)
+
+// refusalClass is why the ranges refuse an address.
+type refusalClass string
+
+const (
+	classLocal  refusalClass = "local"
+	classAlways refusalClass = "always"
+)
+
+// egressRefusal is a connection the ranges refused: to ip, which name resolved
+// to when the page gave a name. A localhost name has no ip.
+type egressRefusal struct {
+	class refusalClass
+	ip    netip.Addr // as embedded() reads it
+	name  string
+	port  int
+}
+
+func (r *egressRefusal) Unwrap() error {
+	if r.class == classLocal {
+		return errRefusedLocal
+	}
+	return errRefusedAlways
+}
+
+func (r *egressRefusal) Error() string {
+	switch {
+	case r.name == "":
+		return r.Unwrap().Error() + ": " + r.ip.String()
+	case r.ip.IsValid():
+		return r.Unwrap().Error() + ": " + r.name + " is " + r.ip.String()
+	}
+	return r.Unwrap().Error() + ": " + r.name
+}
+
+// target is what the refusal was to: the address, or the name without one.
+func (r *egressRefusal) target() string {
+	if r.ip.IsValid() {
+		return r.ip.String()
+	}
+	return r.name
+}
 
 func prefixes(ss ...string) []netip.Prefix {
 	out := make([]netip.Prefix, len(ss))
@@ -60,22 +113,38 @@ type egressPolicy struct {
 
 // allows reports whether a page may connect to ip.
 func (p egressPolicy) allows(ip netip.Addr) bool {
-	if p.blockAll {
-		return false
-	}
+	ok, _ := p.classify(ip)
+	return ok && !p.blockAll
+}
+
+// classify says whether the ranges let a page reach ip (blockAll aside),
+// and which class it is in: classLocal for the local network, whether
+// the profile allows it or not, classAlways for what is never reachable,
+// "" for the rest.
+func (p egressPolicy) classify(ip netip.Addr) (allowed bool, class refusalClass) {
 	ip = embedded(ip)
 	if !ip.IsValid() || within(ip, alwaysBlocked) {
-		return false
+		return false, classAlways
 	}
-	if p.localNetwork {
-		return true
+	if within(ip, localRanges) || slices.ContainsFunc(p.host, func(h netip.Addr) bool { return embedded(h) == ip }) {
+		return p.localNetwork, classLocal
 	}
-	for _, h := range p.host {
-		if embedded(h) == ip {
-			return false
+	return true, ""
+}
+
+// refuse is the refusal of a connection to ips, the addresses name
+// resolved to ("" for an address the page gave), or nil if the ranges let
+// every one through. One always-blocked address makes the refusal
+// classAlways, since allowing the local network wouldn't let it through.
+func (p egressPolicy) refuse(name string, ips ...netip.Addr) *egressRefusal {
+	var r *egressRefusal
+	for _, ip := range ips {
+		ok, class := p.classify(ip)
+		if !ok && (r == nil || class == classAlways && r.class != classAlways) {
+			r = &egressRefusal{class: class, ip: embedded(ip), name: name}
 		}
 	}
-	return !within(ip, localRanges)
+	return r
 }
 
 // embedded is the address ip reaches: the IPv4 address inside an

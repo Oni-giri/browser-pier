@@ -159,6 +159,40 @@ func TestFormSavesSiteAndIcon(t *testing.T) {
 	}
 }
 
+// The Advanced settings' Pace persists, on a new profile and an edit,
+// and a form without it keeps the profile's.
+func TestFormSavesPace(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if r := f.get("/profiles/new"); !strings.Contains(r.body, `name="pace" value="human" checked`) || !strings.Contains(r.body, "Human (default)") {
+		t.Fatalf("new profile form: %d, no Pace with Human checked", r.code)
+	}
+	if r := f.post("/profiles", url.Values{"name": {"fast"}, "pace": {"instant"}}); r.code != http.StatusSeeOther {
+		t.Fatalf("create: %d %.300s", r.code, r.body)
+	}
+	if p, err := f.m.Profiles().Get(ctx, "fast"); err != nil || p.Pace != profiles.PaceInstant {
+		t.Fatalf("created %+v, %v", p, err)
+	}
+	if r := f.get("/profiles/fast/edit"); !strings.Contains(r.body, `name="pace" value="instant" checked`) {
+		t.Fatalf("edit form: %d, Instant not checked", r.code)
+	}
+	if r := f.post("/profiles/fast/edit", url.Values{"mode": {"api"}}); r.code != http.StatusSeeOther {
+		t.Fatalf("edit without pace: %d %.300s", r.code, r.body)
+	}
+	if p, _ := f.m.Profiles().Get(ctx, "fast"); p.Pace != profiles.PaceInstant {
+		t.Fatalf("after an edit without it: %q", p.Pace)
+	}
+	if r := f.post("/profiles/fast/edit", url.Values{"pace": {"human"}}); r.code != http.StatusSeeOther {
+		t.Fatalf("edit: %d %.300s", r.code, r.body)
+	}
+	if p, _ := f.m.Profiles().Get(ctx, "fast"); p.Pace != profiles.PaceHuman {
+		t.Fatalf("after the edit: %q", p.Pace)
+	}
+	if r := f.post("/profiles/fast/edit", url.Values{"pace": {"slow"}}); r.code != http.StatusUnprocessableEntity {
+		t.Fatalf("pace slow: %d, want 422", r.code)
+	}
+}
+
 func TestProfilesShowTheirIcon(t *testing.T) {
 	f := newFixture(t)
 	for _, name := range []string{"google", "notion"} {

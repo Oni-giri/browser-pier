@@ -396,3 +396,136 @@ func TestStoreMoveAsideDeleteAndTraversalProtection(t *testing.T) {
 		t.Fatal("Store.Run did not exit on ctx cancel")
 	}
 }
+
+func TestStorePairedVideoSegmentsOpenAndReconcile(t *testing.T) {
+	st, dir := newTestStore(t)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	reg := &Region{X: 10, Y: 20, W: 400, H: 300}
+	info := CaptureInfo{
+		ID:         testCap1,
+		SessionID:  testSess,
+		Profile:    testProf,
+		TokenID:    "tok1",
+		State:      StateRunning,
+		Video:      true,
+		Region:     reg,
+		StartedAt:  now,
+		MaxMinutes: 45,
+		Segments:   []Segment{},
+	}
+	if err := st.createCapture(info); err != nil {
+		t.Fatal(err)
+	}
+
+	oggData := append(testOggHeaders(1), testAudioPage(1, 2, 'A', 100)...)
+	mp4Data := append(testMP4Init(), testMP4Fragment(1, 'V', 200)...)
+
+	pd, err := st.newPairedSegment(testProf, testSess, testCap1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pd.openAudio(oggData); err != nil {
+		t.Fatal(err)
+	}
+	if err := pd.openVideo(mp4Data); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uncommitted .part files must not be openable.
+	for _, name := range []string{"0001.ogg", "0001.mp4", "0001.ogg.part", "0001.mp4.part"} {
+		if _, _, err := st.OpenSegment(testProf, testSess, testCap1, name); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("OpenSegment(%q) before commit = %v, want ErrNotFound", name, err)
+		}
+	}
+
+	seg, err := pd.commit(now, now.Add(2*time.Second), nil, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg.File != "0001.ogg" || seg.VideoFile != "0001.mp4" || seg.Bytes != int64(len(oggData)) || seg.VideoBytes != int64(len(mp4Data)) {
+		t.Fatalf("committed segment = %+v", seg)
+	}
+
+	gotInfo, err := st.Get(testCap1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTotal := int64(len(oggData) + len(mp4Data))
+	if !gotInfo.Video || gotInfo.Region == nil || *gotInfo.Region != *reg || gotInfo.TotalBytes != wantTotal {
+		t.Fatalf("Get = %+v, want Video=true Region=%+v TotalBytes=%d", gotInfo, reg, wantTotal)
+	}
+	// Mutating returned Region must not affect store state.
+	gotInfo.Region.X = 999
+	if check, _ := st.Get(testCap1); check.Region.X != 10 {
+		t.Fatalf("Region was not deep-copied: got %+v", check.Region)
+	}
+
+	// OpenSegment serves both .ogg and .mp4, rejects unknown/traversal names.
+	for name, wantBytes := range map[string][]byte{"0001.ogg": oggData, "0001.mp4": mp4Data} {
+		f, gotSeg, err := st.OpenSegment(testProf, testSess, testCap1, name)
+		if err != nil {
+			t.Fatalf("OpenSegment(%q): %v", name, err)
+		}
+		raw, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(raw, wantBytes) || gotSeg.VideoFile != "0001.mp4" {
+			t.Fatalf("OpenSegment(%q) mismatch: got %d bytes, seg=%+v", name, len(raw), gotSeg)
+		}
+	}
+	for _, bad := range []string{"0002.mp4", "../0001.mp4", "0001.mp4.part", "0001.mkv"} {
+		if _, _, err := st.OpenSegment(testProf, testSess, testCap1, bad); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("OpenSegment(%q) = %v, want ErrNotFound", bad, err)
+		}
+	}
+
+	// Leave half-written .mp4.part/.ogg.part and orphaned .mp4 before restart Reconcile.
+	pd2, err := st.newPairedSegment(testProf, testSess, testCap1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pd2.openAudio([]byte("partial-ogg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pd2.openVideo([]byte("partial-mp4")); err != nil {
+		t.Fatal(err)
+	}
+	_ = pd2.audioFile.Close()
+	_ = pd2.videoFile.Close()
+	if err := os.WriteFile(filepath.Join(dir, testProf, testSess, testCap1, "9999.mp4"), []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	restarted := NewStore(dir, slog.New(slog.DiscardHandler))
+	restarted.Free = func() (int64, error) { return 1 << 40, nil }
+	restarted.SetClock(func() time.Time { return now })
+	defer restarted.Close()
+	if err := restarted.Reconcile(map[string]bool{testProf: true}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	after, err := restarted.Get(testCap1)
+	if err != nil {
+		t.Fatalf("Get after Reconcile: %v", err)
+	}
+	if after.State != StateEnded || after.StopReason != "restart" || !after.Video || after.TotalBytes != wantTotal || len(after.Segments) != 1 {
+		t.Fatalf("after Reconcile = %+v, want ended/restart Video=true TotalBytes=%d 1 segment", after, wantTotal)
+	}
+	if after.Segments[0].File != "0001.ogg" || after.Segments[0].VideoFile != "0001.mp4" {
+		t.Fatalf("after Reconcile segment = %+v", after.Segments[0])
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, testProf, testSess, testCap1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "index.json" && e.Name() != "0001.ogg" && e.Name() != "0001.mp4" {
+			t.Errorf("unexpected leftover file after Reconcile: %s", e.Name())
+		}
+	}
+}

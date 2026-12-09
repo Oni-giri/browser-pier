@@ -20,7 +20,7 @@ Opens a handoff on a running session and returns its link. The agent is paused u
 | `reason` | string | yes | `sensitive_input`, `captcha`, `file_upload`, `review` or `manual_step`. |
 | `detail` | string | no | What the person should do, such as "Enter the 2FA code". Up to 500 characters; longer is cut. |
 | `require` | string | no | `link`, `pin` or `signin`. Raises the profile's policy for this handoff; a lower level is ignored. |
-| `until_url` | string | no | Ends the handoff as `done` when the tab in front reaches an address containing this text. 4 to 200 characters, matched against the origin and path, without `?` or `#`. |
+| `until_url` | string | no | Ends the handoff as `done` when the tab in front reaches an address containing this text. 4 to 200 characters, matched against the origin and path, without `?` or `#`. It must name a page: a path with at least 2 characters besides `/` and `.`, such as `/account` or `/ok/` (`/ok` is under 4 characters), or a host, such as `example.com/home`, `app.example.com`, `localhost` or `[::1]:8080`. Patterns like `.com`, `www.` or `https:///account` answer `400`. |
 
 ### Response
 
@@ -62,6 +62,64 @@ curl -s -X POST "https://pier.example.com/api/sessions/$SESSION/handoff" \
 | 400 | `reason: want sensitive_input, captcha, file_upload, review or manual_step` | Use one of these. |
 | 400 | `require: want link, pin or signin` | Use one of these, or leave `require` out. |
 | 400 | `until_url: …` | The rest of the message says what's wrong with the pattern. |
+
+## Ask for a login from the vault
+
+`POST /api/sessions/{id}/credential`
+
+Asks for one field of the profile's vault login to be filled into the field that has the focus. A person approves the fill on a one-time link, or has already chosen **Always** for this page; you never see the value. It works only if the admin ticked **May request logins from the vault** on your token. `GET /api/profiles` then shows each profile's `login`: its label and which fields are set.
+
+Click into the field first. BrowserPier checks the page before it asks anyone: one tab in front (in Visual mode, the one with the keyboard), on a site the login is for, the focused field of the kind you asked for, in the page itself (not a frame), and its form posting to a site the login is for.
+
+### Login request
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `field` | string | yes | `username`, `password` or `totp` (the 2FA code). |
+| `require` | string | no | `pin` or `signin`. The link always asks for at least the PIN, or the admin's sign-in when no PIN is set; a lower level is ignored. |
+
+### Login response
+
+`202 Accepted` with `{"handoff": {…}, "prompt": "Fill the password for https://accounts.example.com"}`. The handoff is a [handoff object](#the-handoff-object) with `reason` `credential` and `field`. Send its `url` to the person, then [wait for it](#wait-for-the-hand-back) as for any handoff. The person answers **No**, **Allow once**, **Always** or **I'll do it myself**; the statuses below say which.
+
+`200 OK` when the person chose **Always** for this request before: BrowserPier fills the field at once, and no handoff opens. Send `require` as `pin` or `signin` to have a person asked all the same; `link` raises nothing, so a standing approval still answers.
+
+```json
+{"status": "filled", "standing": true, "field": "password", "origin": "https://accounts.example.com", "message": "BrowserPier filled the password for https://accounts.example.com at once: …"}
+```
+
+| Field | Description |
+|---|---|
+| `status` | `filled`, or `fill_failed` when the fill didn't work. |
+| `standing` | Always `true`: a standing approval answered, not a person. |
+| `field`, `origin` | What was filled, and the site. |
+| `note` | With `fill_failed`: why. Re-read the page before acting. |
+
+**Always** covers one token, one profile, one vault login, one field, one mode and one page: the same origin and path. The query doesn't count, so `/login?next=/home` is the same page as `/login`; `/settings/security` is another and asks again. It is never offered on a profile whose handoff policy is **Full sign-in**, or for a login that asks for the master password again. It ends after 90 days unused, when the admin revokes it, and when your token loses **May request logins from the vault** or is revoked.
+
+### Login example
+
+```sh
+curl -X POST https://pier.example.com/api/sessions/$ID/credential \
+  -H "Authorization: Bearer $PIER_TOKEN" \
+  -d '{"field": "password"}'
+```
+
+### Login errors
+
+| Status | `error` | What to do |
+|---|---|---|
+| 404 | `no such session` | Start the session first. |
+| 403 | `this agent may not request logins; the admin can allow it in Agents` | Ask the admin, or ask for a [handoff](#ask-for-a-handoff) instead. |
+| 429 | `too many fill requests for this profile: at most 10 in 10 minutes` | Wait. Refused requests count too. |
+| 409 | `restart the browser to use this login: …` | Stop the session and start it again. |
+| 409 | `no page has the keyboard: …`, `the field with the focus doesn't look like a password field: …` | Click into the field, then ask again. |
+| 409 | `the profile's login isn't for https://…`, `the field's form posts to https://…, which the profile's login isn't for` | The page isn't the login's site. Don't ask again here. |
+| 409 | `the browser is busy: try again in a moment` | Another fill has the browser. Ask again in a few seconds. |
+| 409 | `fills are stopped in this browser: …` | Ask for a handoff: a person must have the browser before fills go on. |
+| 409 | `the profile has no login from the vault…`, `the profile's login has no 2FA code` | The admin links one, or sets the field, in the vault. |
+| 503 | `the vault couldn't be reached: …` | Try later. The admin sees why in Settings → Vault. |
+| 400 | `field: want username, password or totp` | Use one of these. |
 
 ## Wait for the hand-back
 
@@ -131,8 +189,9 @@ Returns the [handoff](#the-handoff-object), with `note` `the agent withdrew it: 
 | `id` | The handoff's ID, `h_` and 16 characters. |
 | `session_id` | The session it's for. |
 | `profile` | The profile's name. |
-| `status` | `pending`, `done`, `cant`, `cancelled` or `expired`. See below. |
-| `reason` | The reason the agent gave. |
+| `status` | `pending`, `done`, `cant`, `cancelled` or `expired`; for a login from the vault also `filled`, `refused` or `fill_failed`. See below. |
+| `reason` | The reason the agent gave, or `credential` for a login from the vault. |
+| `field` | For a login from the vault: `username`, `password` or `totp`. Left out otherwise. |
 | `policy` | What the link asks for: `link`, `pin` or `signin`. The stricter of the profile's policy and `require`. |
 | `origin` | The origin of the page in front when the handoff opened, such as `https://github.com`. Never the path. Left out when there was none. |
 | `url` | The link for the person. Only in the response that created it. |
@@ -153,6 +212,9 @@ Returns the [handoff](#the-handoff-object), with `note` `the agent withdrew it: 
 | `cant` | The person tapped **Can't do this**. | Stop the task and report back. |
 | `cancelled` | The browser stopped, five wrong PINs were entered, or the agent withdrew it. `note` says which. | Re-read the page before acting. |
 | `expired` | The 15 minutes ran out. | Re-read the page, then ask again or report back. |
+| `filled` | A login from the vault: BrowserPier filled the field. You can't read it; it reads `<hidden>` wherever the page shows it. | Re-read the page, then carry on. |
+| `refused` | A login from the vault: the person said **No**. | Carry on without it, or stop and report back. Don't ask again. |
+| `fill_failed` | A login from the vault: the fill didn't work. `note` says why. | Re-read the page before acting. |
 
 ## Over MCP
 
@@ -161,3 +223,4 @@ Returns the [handoff](#the-handoff-object), with `note` `the agent withdrew it: 
 | `request_handoff` | Opens a handoff. Clients that can show links to their user show it, and the call waits up to 4 minutes for the hand-back. Other clients get the link to pass on. |
 | `wait_for_handoff` | Waits again while the handoff is pending. |
 | `cancel_handoff` | Withdraws it. |
+| `fill_credential` | Asks for a login from the vault, as `POST /api/sessions/{id}/credential`. The client is asked to show the link with BrowserPier's own words, as for `request_handoff`. Under **Always** it fills at once and says `filled` (or `fill_failed`, and why). |

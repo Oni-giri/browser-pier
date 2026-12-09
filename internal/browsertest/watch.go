@@ -32,6 +32,10 @@ func (h Hit) String() string { return h.Kind + "@" + h.Where + " " + h.Detail }
 // (see WatchPositiveControl).
 //
 // Every 200 ms, on the main thread and in a dedicated worker, it checks:
+//   - prepare-stack: an Error.prepareStackTrace hook, in place for one
+//     console.debug of a fresh Error, that only formatting the error's
+//     stack calls, which the inspector does while a client has the
+//     Runtime domain enabled on that thread (Detector.CDPURL's check);
 //   - console-stack: a getter on an Error's stack that only a client
 //     with the Runtime domain enabled used to read, when the inspector
 //     serialised console arguments (the classic Runtime.enable leak,
@@ -66,6 +70,10 @@ func (h Hit) String() string { return h.Kind + "@" + h.Where + " " + h.Detail }
 //
 // And printing (print): beforeprint, or the print media query matching,
 // which Page.printToPDF causes as a person's ctrl+P does.
+//
+// At FramedURL the page also holds a form in a same-origin iframe, which
+// runs the same hooks and input and file checks in its own window (hits
+// from "frame"); its console checks are the page's, on the same thread.
 type Watch struct {
 	URL string
 	// Attached lists what stays attached to the browser's pages. Quiet
@@ -100,6 +108,11 @@ const watchPage = `<!doctype html><title>Watch</title>
     const once = new Set();
     function probe(where, report) {
       const fire = (k, d) => { if (!once.has(k)) { once.add(k); report(k, where, d); } };
+      let formatted = false;
+      const saved = Error.prepareStackTrace;
+      Error.prepareStackTrace = () => { formatted = true; return ''; };
+      try { console.debug(new Error('x')); } finally { Error.prepareStackTrace = saved; }
+      if (formatted) fire('prepare-stack', '');
       const e = new Error('x');
       let got = false;
       Object.defineProperty(e, 'stack', {configurable: true, get() { got = true; return ''; }});
@@ -142,12 +155,25 @@ const watchPage = `<!doctype html><title>Watch</title>
   // The page's own use of the DOM, before the hooks below.
   const out = document.getElementById('out');
   document.getElementById('go').addEventListener('click', () => { out.textContent = 'Clicked'; });
+  ` + watchHooks + `
+  instrument('main', report);
+  // Printing (Page.printToPDF prints as ctrl+P does).
+  addEventListener('beforeprint', () => report('print', 'main', 'beforeprint'));
+  matchMedia('print').addEventListener('change', e => { if (e.matches) report('print', 'main', 'print media'); });
+})();
+</script>`
+
+// watchHooks defines instrument(where, report), which a detector page
+// calls on its own window: hooks on the DOM methods automation calls in
+// the page's own world, and the input and file checks, each hit reported
+// as from where.
+const watchHooks = `function instrument(where, report) {
   // Hooks on what automation calls in the page's own world.
   const hook = (proto, name) => {
     const orig = proto[name];
     if (typeof orig !== 'function') return;
     Object.defineProperty(proto, name, {configurable: true, writable: true, value: function (...args) {
-      report('main-world-call', 'main', name);
+      report('main-world-call', where, name);
       return orig.apply(this, args);
     }});
   };
@@ -163,22 +189,19 @@ const watchPage = `<!doctype html><title>Watch</title>
   addEventListener('mousemove', () => { lastMove = performance.now(); }, true);
   for (const type of ['mousedown', 'mouseup', 'click']) {
     addEventListener(type, e => {
-      if (!e.isTrusted) report('untrusted-event', 'main', type);
+      if (!e.isTrusted) report('untrusted-event', where, type);
       const toolbar = outerHeight - innerHeight;
-      if (e.screenX === e.clientX && e.screenY === e.clientY && toolbar > 0) report('input-screen-equals-client', 'main', type + ' at ' + e.clientX + ',' + e.clientY);
-      if (type === 'click' && performance.now() - lastMove > 2000) report('click-without-move', 'main', '');
+      if (e.screenX === e.clientX && e.screenY === e.clientY && toolbar > 0) report('input-screen-equals-client', where, type + ' at ' + e.clientX + ',' + e.clientY);
+      if (type === 'click' && performance.now() - lastMove > 2000) report('click-without-move', where, '');
     }, true);
   }
   addEventListener('keydown', e => {
     keyAt = performance.now();
-    if (!e.isTrusted) report('untrusted-event', 'main', 'keydown');
-    if (e.code === '' && e.key.length === 1) report('key-without-code', 'main', '');
+    if (!e.isTrusted) report('untrusted-event', where, 'keydown');
+    if (e.code === '' && e.key.length === 1) report('key-without-code', where, '');
   }, true);
-  // Printing (Page.printToPDF prints as ctrl+P does).
-  addEventListener('beforeprint', () => report('print', 'main', 'beforeprint'));
-  matchMedia('print').addEventListener('change', e => { if (e.matches) report('print', 'main', 'print media'); });
   addEventListener('beforeinput', e => {
-    if (e.inputType === 'insertText' && performance.now() - keyAt > 1000) report('input-without-key', 'main', e.inputType);
+    if (e.inputType === 'insertText' && performance.now() - keyAt > 1000) report('input-without-key', where, e.inputType);
   }, true);
   // Files: a person picks them in the chooser a click on the input (or
   // its label) opened, or drops them on it; files set with no click
@@ -192,12 +215,35 @@ const watchPage = `<!doctype html><title>Watch</title>
     addEventListener(type, e => {
       const t = e.target;
       if (!(t instanceof HTMLInputElement) || t.type !== 'file') return;
-      if (!e.isTrusted) report('untrusted-event', 'main', 'file ' + type);
-      if (type === 'change' && performance.now() - fileClickAt > 60000) report('file-without-click', 'main', t.files.length + ' files');
+      if (!e.isTrusted) report('untrusted-event', where, 'file ' + type);
+      if (type === 'change' && performance.now() - fileClickAt > 60000) report('file-without-click', where, t.files.length + ' files');
     }, true);
   }
+}`
+
+// watchFrame is the page of the same-origin iframe the framed detector
+// page holds (Watch.FramedURL): a form for the tools to read and act in,
+// in the page's process, with its own hooks and input checks ("frame").
+const watchFrame = `<!doctype html><title>Comments</title>
+<style>body{font:16px sans-serif;margin:10px}input,button{display:block;margin:8px 0;font-size:18px;padding:6px}</style>
+<p>Comments are moderated.</p>
+<label for="comment">Comment</label><input id="comment" name="comment">
+<button id="post" type="button">Post</button>
+<p id="posted"></p>
+<script>
+(() => {
+  const report = (kind, where, detail) => {
+    fetch('/hit', {method: 'POST', body: JSON.stringify({kind, where, detail: String(detail || '')})}).catch(() => {});
+  };
+  const posted = document.getElementById('posted');
+  document.getElementById('post').addEventListener('click', () => { posted.textContent = 'Posted'; });
+  ` + watchHooks + `
+  instrument('frame', report);
 })();
 </script>`
+
+// watchFrameTag is where the framed detector page holds its iframe.
+const watchFrameTag = `<iframe id="comments" title="Comments" src="/frame" width="420" height="300"></iframe>`
 
 // NewWatch serves the detector on every interface; host is how the
 // browser container reaches this machine.
@@ -208,6 +254,14 @@ func NewWatch(t *testing.T, host string) *Watch {
 	mux.HandleFunc("GET /", func(rw http.ResponseWriter, _ *http.Request) {
 		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(rw, watchPage)
+	})
+	mux.HandleFunc("GET /framed", func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(rw, strings.Replace(watchPage, `<p id="out"></p>`, `<p id="out"></p>`+watchFrameTag, 1))
+	})
+	mux.HandleFunc("GET /frame", func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(rw, watchFrame)
 	})
 	mux.HandleFunc("POST /hit", func(rw http.ResponseWriter, r *http.Request) {
 		var h Hit
@@ -235,6 +289,11 @@ func NewWatch(t *testing.T, host string) *Watch {
 	w.URL = fmt.Sprintf("http://%s:%d/", host, ln.Addr().(*net.TCPAddr).Port)
 	return w
 }
+
+// FramedURL is the detector page with a form in a same-origin iframe
+// (in the page's process), hooked and checked as the page is: its hits
+// are from "frame".
+func (w *Watch) FramedURL() string { return w.URL + "framed" }
 
 // Ready waits until a page has started polling.
 func (w *Watch) Ready(t *testing.T) {

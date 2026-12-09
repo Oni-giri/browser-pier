@@ -15,12 +15,24 @@ import (
 
 func parseAll(t *testing.T, list string) ([]string, Stats) {
 	t.Helper()
-	var got []string
-	st, err := Parse(strings.NewReader(list), func(n string) { got = append(got, n) })
+	got, except, st := parseRules(t, list)
+	if len(except) > 0 {
+		t.Errorf("exceptions %q", except)
+	}
+	return got, st
+}
+
+// parseRules parses list, returning the names it blocks and those its
+// exceptions let through.
+func parseRules(t *testing.T, list string) (block, except []string, st Stats) {
+	t.Helper()
+	st, err := Parse(strings.NewReader(list),
+		func(n string) { block = append(block, n) },
+		func(n string) { except = append(except, n) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	return got, st
+	return block, except, st
 }
 
 func TestParseHostsFormat(t *testing.T) {
@@ -59,7 +71,7 @@ func TestParseHostsFormat(t *testing.T) {
 }
 
 func TestParseABP(t *testing.T) {
-	got, st := parseAll(t, `[Adblock Plus 2.0]
+	got, except, st := parseRules(t, `[Adblock Plus 2.0]
 ! Title: EasyPrivacy
 ||tracker.example.com^
 ||Metrics.Example.ORG^
@@ -80,7 +92,49 @@ plain.example.com
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q\nwant %q", got, want)
 	}
-	if st.Skipped != 9 || st.Invalid != 1 || st.Comments != 2 {
+	if !slices.Equal(except, []string{"allowed.example.com"}) {
+		t.Errorf("exceptions %q", except)
+	}
+	if st.Skipped != 8 || st.Invalid != 1 || st.Comments != 2 || st.Names != 4 || st.Exceptions != 1 {
+		t.Errorf("%+v", st)
+	}
+}
+
+// TestParseExceptions: only bare @@||name^ exceptions are kept, checked
+// and normalised as ||name^ rules are; the rest are skipped.
+func TestParseExceptions(t *testing.T) {
+	got, except, st := parseRules(t, `@@||Good.Example.COM^
+@@||bücher.de^
+@@||xn--mnchen-3ya.de^
+@@||ads.example.net.^
+@@||com^
+@@||co.uk^
+@@||1.2.3.4^
+@@||localhost^
+@@||ads.example.com^$third-party
+@@||ads.example.com^$document
+@@||example.com/pixel.gif
+@@||*.wild.example.com^
+@@||wild*.example.com^
+@@||ads.example.org^|
+@@||ads.example.org
+@@|https://ads.example.org^
+@@/ad.js
+@@ads.example.org
+@@||^
+@@
+@@@@||twice.example.com^
+||blocked.example.com^
+`)
+	if !slices.Equal(got, []string{"blocked.example.com"}) {
+		t.Errorf("blocked %q", got)
+	}
+	want := []string{"good.example.com", "xn--bcher-kva.de", "xn--mnchen-3ya.de", "ads.example.net"}
+	if !slices.Equal(except, want) {
+		t.Errorf("exceptions %q\nwant %q", except, want)
+	}
+	// com, co.uk: public suffixes; 1.2.3.4: an address; localhost: one label.
+	if st.Exceptions != 4 || st.Invalid != 4 || st.Skipped != 13 || st.Names != 1 || st.Lines != 22 {
 		t.Errorf("%+v", st)
 	}
 }
@@ -116,7 +170,7 @@ func TestParseLargeList(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	start := time.Now()
-	st, err := Parse(r, c.add)
+	st, err := Parse(r, c.add, c.addException)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,11 +225,18 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("0.0.0.0 ads.example.com\n||t.example.com^\n# x\n"))
 	f.Add([]byte("||bücher.de^\n:: a.b\n"))
 	f.Add([]byte(strings.Repeat("z", 2000) + "\n"))
+	f.Add([]byte("@@||good.example.com^\n@@||com^\n@@||x.example.com^$third-party\n"))
 	f.Fuzz(func(t *testing.T, b []byte) {
-		_, _ = Parse(bytes.NewReader(b), func(n string) {
-			if m, ok := domainset.Normalize(n); !ok || m != n {
-				t.Fatalf("kept %q, which isn't a normalised name", n)
+		valid := func(kind string) func(string) {
+			return func(n string) {
+				if m, ok := domainset.Normalize(n); !ok || m != n {
+					t.Fatalf("kept %s %q, which isn't a normalised name", kind, n)
+				}
+				if domainset.PublicSuffix(n) {
+					t.Fatalf("kept %s %q, a public suffix", kind, n)
+				}
 			}
-		})
+		}
+		_, _ = Parse(bytes.NewReader(b), valid("name"), valid("exception"))
 	})
 }

@@ -177,7 +177,7 @@ func TestHandoffUntilURL(t *testing.T) {
 	for _, bad := range []string{
 		`"/` + strings.Repeat("a", 200) + `"`,
 		`"/acc\u0007ount"`, `"/acc\nount"`, `"/acc\u202eount"`,
-		`"/cb?code="`, `"/account#top"`, `"/"`, `"/a"`, `"https://"`, `"..."`,
+		`"/cb?code="`, `"/account#top"`, `"/"`, `"/a"`, `"https://"`, `"..."`, `".com"`, `"www."`,
 	} {
 		var e struct{ Error string }
 		if code := f.call(f.all, http.MethodPost, path, `{"reason": "sensitive_input", "until_url": `+bad+`}`, &e); code != http.StatusBadRequest || !strings.Contains(e.Error, "until_url") {
@@ -190,12 +190,12 @@ func TestHandoffUntilURL(t *testing.T) {
 
 	// A pattern only in the query never matches.
 	var h handoffJSON
-	if code := f.call(f.all, http.MethodPost, path, `{"reason": "sensitive_input", "until_url": "code="}`, &h); code != http.StatusCreated || h.UntilURL != "code=" {
+	if code := f.call(f.all, http.MethodPost, path, `{"reason": "sensitive_input", "until_url": "/account/home"}`, &h); code != http.StatusCreated || h.UntilURL != "/account/home" {
 		t.Fatalf("create: %d %+v", code, h)
 	}
 	f.unlock(h.ID)
 	f.b.mu.Lock()
-	f.b.pageURL = "https://site.example/cb?code=1"
+	f.b.pageURL = "https://site.example/cb?next=/account/home"
 	f.b.mu.Unlock()
 	var got handoffJSON
 	if code := f.call(f.all, http.MethodGet, "/api/handoffs/"+h.ID+"?wait=2", "", &got); code != http.StatusOK || got.Status != "pending" {

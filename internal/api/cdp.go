@@ -6,13 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/scrub"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
@@ -53,7 +53,9 @@ func (a *API) cdpTicket(w http.ResponseWriter, r *http.Request) {
 //	/cdp/{profile}/devtools/...      a target's WebSocket
 //
 // It needs a running API-mode session: in Visual mode no CDP client may
-// attach to the page, so the proxy refuses.
+// attach to the page, so the proxy refuses. What the browser sends back
+// is scrubbed of the secrets BrowserPier filled (relayCDP), the /json
+// answers included.
 func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 	tok, _ := auth.TokenFromContext(r.Context())
 	profile := r.PathValue("profile")
@@ -110,6 +112,10 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "a person is driving this browser from the live view; wait until they hand it back")
 		return
 	}
+	if errors.Is(err, sessions.ErrFillHeld) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "the session isn't running (it may have stopped, or a person has it)")
 		return
@@ -120,27 +126,17 @@ func (a *API) cdp(w http.ResponseWriter, r *http.Request) {
 	byTok := sessions.WithCall(r.Context(), a.m.NewCall(tok.ID, tok.Name, "cdp"))
 	a.m.NoteFor(byTok, s.ID, tok.Name, "Connected over CDP")
 	defer a.m.NoteFor(byTok, s.ID, tok.Name, "Disconnected")
-	proxy := &httputil.ReverseProxy{
-		Transport: controlTransport(sock),
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL = &url.URL{Scheme: "http", Host: "control", Path: "/cdp" + target}
-			pr.Out.Host = "control"
-			// Nothing of the agent's credentials goes to the browser.
-			pr.Out.Header.Del("Authorization")
-			pr.Out.Header.Del("Cookie")
-			pr.Out.Header.Del("Origin")
-		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			a.browserUnreachable(w, r, profile, s.ID, "proxying CDP", err)
-		},
-	}
-	proxy.ServeHTTP(w, r.WithContext(ctx))
+	// The secrets BrowserPier filled into the token's browsers come out of
+	// what the browser sends back (SPEC §8, Filled secrets).
+	a.relayCDP(ctx, w, r, sock, target, func() *scrub.Scrubber { return a.m.Scrubber(tok.Allows) })
 }
 
 // WatchRevocations closes the CDP connections, and breaks off the page
 // calls and input actions under way, of tokens that have been revoked,
-// checking every interval until ctx ends. Revoking in the UI does so at
-// once; this also catches the token CLI, which runs in another process.
+// and cancels the open credential approvals of tokens that may no longer
+// request logins, checking every interval until ctx ends. The UI does so
+// at once; this also catches the token CLI, which runs in another
+// process.
 func (a *API) WatchRevocations(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -159,6 +155,25 @@ func (a *API) checkRevocations(ctx context.Context) {
 		if _, err := a.web.Tokens().Get(ctx, id); errors.Is(err, auth.ErrTokenNotFound) {
 			a.log.Info("closing connections of a revoked token", "token_id", id)
 			a.m.DisconnectToken(id)
+		}
+	}
+	if a.handoffs == nil {
+		return
+	}
+	// The credential approvals of tokens that may no longer request
+	// logins: revoked, or their vault fills turned off (the token CLI).
+	ids, err := a.handoffs.PendingCredentials(ctx)
+	if err != nil {
+		a.log.Warn("listing open credential approvals", "err", err)
+		return
+	}
+	for _, id := range ids {
+		t, err := a.web.Tokens().Get(ctx, id)
+		if errors.Is(err, auth.ErrTokenNotFound) || (err == nil && !t.VaultFills) {
+			a.log.Info("cancelling the credential approvals of a token that may no longer request logins", "token_id", id)
+			if err := a.handoffs.CancelCredentials(ctx, id); err != nil {
+				a.log.Warn("cancelling credential approvals", "token_id", id, "err", err)
+			}
 		}
 	}
 }
@@ -245,5 +260,14 @@ func (a *API) cdpJSON(w http.ResponseWriter, r *http.Request, profile, path stri
 		writeError(w, http.StatusInternalServerError, "couldn't make a ticket")
 		return
 	}
-	writeJSON(w, http.StatusOK, body)
+	// A tab's title or URL may echo a filled secret.
+	out, err := json.Marshal(body)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "unexpected answer from the browser")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(append(a.m.Scrubber(tok.Allows).JSON(out), '\n'))
 }

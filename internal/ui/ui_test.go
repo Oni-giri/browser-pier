@@ -32,6 +32,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/sessions/sessionstest"
 	"github.com/Oni-giri/browser-pier/internal/settings"
+	"github.com/Oni-giri/browser-pier/internal/vault"
 )
 
 type fixture struct {
@@ -61,6 +62,11 @@ type fixture struct {
 	app     *UI
 	cookie  string // the signed-in admin session's
 	db      *sql.DB
+	// vault is the vault service, over vaultBackend (vault_test.go).
+	vault        *vault.Service
+	vaultBackend *fakeBackend
+	// logs is everything the UI logged.
+	logs *lockedBuffer
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -76,7 +82,8 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	log := slog.New(slog.DiscardHandler)
+	logs := &lockedBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	rt := sessionstest.New(dir)
 	ctl := http.NewServeMux()
 	ctl.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
@@ -125,8 +132,10 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.logs, f.vaultBackend = logs, &fakeBackend{}
+	f.vault = vault.NewService(f.settings, vault.Config{}, func(vault.Config, string) (vault.Backend, error) { return f.vaultBackend, nil }, vault.Options{})
 	app := New(m, web, f.handoffs, f.settings, log, Options{HostMemory: 16 << 30, HostFree: func() int64 { return f.free }, SetRAMLimit: func(p int) { f.ram = p },
-		Recordings: f.recordings, Picker: f.picker, Notify: f.notify})
+		Recordings: f.recordings, Picker: f.picker, Notify: f.notify, Vault: f.vault})
 	f.app = app
 	mux := http.NewServeMux()
 	web.Register(mux)
@@ -173,6 +182,12 @@ func (f *fixture) post(path string, form url.Values, header ...string) reply {
 
 func (f *fixture) do(method, path string, form url.Values, header ...string) reply {
 	f.t.Helper()
+	return f.doWith(f.client, method, path, form, header...)
+}
+
+// doWith sends the request with c, another client than the fixture's own.
+func (f *fixture) doWith(c *http.Client, method, path string, form url.Values, header ...string) reply {
+	f.t.Helper()
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -184,7 +199,7 @@ func (f *fixture) do(method, path string, form url.Values, header ...string) rep
 	for i := 0; i+1 < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
-	resp, err := f.client.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -276,7 +291,7 @@ func TestEveryPageRenders(t *testing.T) {
 	} else if strings.Contains(r.body, "Copy CDP URL") {
 		t.Fatal("the profile page's menu repeats its Connection card")
 	}
-	want(t, f.get("/profiles/google/side"), http.StatusOK, "Agent log")
+	want(t, f.get("/profiles/google/side"), http.StatusOK, `id="log-title">Activity</h2>`)
 	want(t, f.get("/profiles/github/edit"), http.StatusOK, "Profile settings", "Time zone")
 	want(t, f.get("/agents"), http.StatusOK, "research-bot", "bp_live_…", "Quick start")
 	// The Agent tab's message, shown and copied, points to this BrowserPier's
@@ -725,6 +740,7 @@ func TestExportAndImport(t *testing.T) {
 	p.DefaultMode, p.Width, p.Height = profiles.ModeAPI, 1280, 800
 	p.Site, p.IconGlyph, p.IconColor = "mail.google.com", "envelope", "sky"
 	p.Record = true
+	p.Pace = profiles.PaceInstant
 	p.Proxy = "http://pier-{sticky}:pw@proxy.example:8080"
 	created, err := f.m.Profiles().Create(ctx, p)
 	if err != nil {
@@ -787,7 +803,7 @@ func TestExportAndImport(t *testing.T) {
 	}
 	copied, err := f.m.Profiles().Get(ctx, "google-copy")
 	if err != nil || copied.DefaultMode != profiles.ModeAPI || copied.Width != 1280 ||
-		copied.Site != "mail.google.com" || copied.IconGlyph != "envelope" || copied.IconColor != "sky" {
+		copied.Site != "mail.google.com" || copied.IconGlyph != "envelope" || copied.IconColor != "sky" || copied.Pace != profiles.PaceInstant {
 		t.Fatalf("imported profile %+v, %v", copied, err)
 	}
 	if copied.Record {

@@ -75,9 +75,10 @@ input:focus{outline:none;box-shadow:0 0 0 1px #2F6BFF,0 0 0 4px rgba(47,107,255,
                     <span style="display: flex; flex-direction: column; gap: 1px"><span style="font-weight: 500">{{k.name}}</span><span style="font-family: 'Geist Mono', monospace; font-size: 12px; color: #8A99B0">{{k.prefix}}</span></span>
                   </div>
                 </td>
-                <td style="padding: 14px 12px; border-bottom: 1px solid #1C273B"><span style="padding: 2px 8px; border-radius: 6px; background: #0A1222; font-size: 13px; color: #C5CEDB">{{k.scope}}</span></td>
+                <td style="padding: 14px 12px; border-bottom: 1px solid #1C273B"><span style="padding: 2px 8px; border-radius: 6px; background: #0A1222; font-size: 13px; color: #C5CEDB">{{k.scope}}</span><sc-if value="{{k.vault}}" hint-placeholder-val="{{false}}"> <span title="May request logins from the vault" style="display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; padding: 2px 8px; border-radius: 999px; background: #1A3728; color: #77D68E; font-size: 12px; font-weight: 500"><span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 50%; background: currentColor"></span>Vault logins</span></sc-if></td>
                 <td style="padding: 14px 12px; border-bottom: 1px solid #1C273B; color: #A7B3C6">{{k.used}}</td>
                 <td style="padding: 14px 18px 14px 12px; border-bottom: 1px solid #1C273B; text-align: right">
+                  <button type="button" onClick="{{k.edit}}" style="min-height: 30px; padding: 0 10px; margin-right: 6px; background: #111A2E; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #283449; color: #E8EDF5; font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer">Edit</button>
                   <button type="button" style="min-height: 30px; padding: 0 10px; background: #111A2E; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #283449; color: #FFA195; font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer">Revoke</button>
                 </td>
               </tr>
@@ -171,10 +172,25 @@ curl -X DELETE https://pier.local/api/sessions/s_8f2c -H "Authorization: Bearer 
                 </div>
               </sc-if>
             </fieldset>
+            <label style="display: flex; align-items: flex-start; gap: 10px; font-size: 14px; cursor: pointer"><input type="checkbox" checked="{{vaultOn}}" onChange="{{toggleVault}}" style="width: 16px; height: 16px; margin: 2px 0 0; accent-color: #E8EDF5"><span style="display: flex; flex-direction: column; gap: 2px"><span style="font-weight: 500">May request logins from the vault</span><span style="font-size: 13px; color: #8A99B0">Lets this agent ask you to fill passwords and 2FA codes; each use still needs your approval unless you chose Always.</span></span></label>
           </div>
           <div style="padding: 14px 24px; background: #0E1628; border-top: 1px solid #1C273B; display: flex; justify-content: flex-end; gap: 8px">
             <button type="button" onClick="{{close}}" style="min-height: 36px; padding: 0 14px; background: #111A2E; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #283449; color: #E8EDF5; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Cancel</button>
             <button type="button" onClick="{{create}}" style="min-height: 36px; padding: 0 14px; background: #E8EDF5; border: 0; border-radius: 8px; color: #111A2E; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Create token</button>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{isEdit}}" hint-placeholder-val="{{false}}">
+          <div style="padding: 22px 24px; display: flex; flex-direction: column; gap: 18px">
+            <div style="display: flex; flex-direction: column; gap: 4px">
+              <h2 style="margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.4px">Edit {{editName}}</h2>
+              <span style="font-size: 13px; color: #8A99B0">Scope can’t change: make a new token for other profiles.</span>
+            </div>
+            <label style="display: flex; align-items: flex-start; gap: 10px; font-size: 14px; cursor: pointer"><input type="checkbox" checked="{{vaultOn}}" onChange="{{toggleVault}}" style="width: 16px; height: 16px; margin: 2px 0 0; accent-color: #E8EDF5"><span style="display: flex; flex-direction: column; gap: 2px"><span style="font-weight: 500">May request logins from the vault</span><span style="font-size: 13px; color: #8A99B0">Lets this agent ask you to fill passwords and 2FA codes; each use still needs your approval unless you chose Always.</span></span></label>
+          </div>
+          <div style="padding: 14px 24px; background: #0E1628; border-top: 1px solid #1C273B; display: flex; justify-content: flex-end; gap: 8px">
+            <button type="button" onClick="{{close}}" style="min-height: 36px; padding: 0 14px; background: #111A2E; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px #283449; color: #E8EDF5; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Cancel</button>
+            <button type="button" onClick="{{close}}" style="min-height: 36px; padding: 0 14px; background: #E8EDF5; border: 0; border-radius: 8px; color: #111A2E; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Save</button>
           </div>
         </sc-if>
 
@@ -200,16 +216,18 @@ curl -X DELETE https://pier.local/api/sessions/s_8f2c -H "Authorization: Bearer 
 class Component extends DCLogic {
   constructor(props) {
     super(props);
-    this.state = { step: null, scope: 'all', copied: false };
+    this.state = { step: null, scope: 'all', copied: false, vault: false, editing: null };
   }
   renderVals() {
     const step = this.state.step;
     const ui = {
       pinSet: !this.props.noPin, noPin: !!this.props.noPin,
-      dlgOpen: !!step, isForm: step === 'form', isCreated: step === 'created',
+      dlgOpen: !!step, isForm: step === 'form', isCreated: step === 'created', isEdit: step === 'edit',
+      vaultOn: this.state.vault, toggleVault: () => this.setState({ vault: !this.state.vault }),
+      editName: this.state.editing || '',
       scopeAll: this.state.scope === 'all', scopeSome: this.state.scope === 'some',
       profiles: ['google', 'linkedin', 'github', 'x-com', 'notion'],
-      openNew: () => this.setState({ step: 'form', copied: false }),
+      openNew: () => this.setState({ step: 'form', copied: false, vault: false }),
       close: () => this.setState({ step: null }),
       create: () => this.setState({ step: 'created' }),
       pickAll: () => this.setState({ scope: 'all' }),
@@ -231,15 +249,17 @@ class Component extends DCLogic {
       ['POST', '/api/sessions/{id}/computer', 'Visual mode actions'],
       ['GET', '/api/profiles/{name}/files', 'Downloaded files'],
       ['POST', '/api/sessions/{id}/handoff', 'One-time link for a human'],
+      ['POST', '/api/sessions/{id}/credential', 'Ask for a login from the vault'],
       ['GET', '/api/handoffs/{id}', 'Wait for the answer']
     ];
+    const edit = (k) => () => this.setState({ step: 'edit', editing: k.name, vault: k.vault });
     return {
       ...ui,
       tokens: [
-        { i: 'RB', name: 'research-bot', prefix: 'bp_live_7f3a…', scope: 'all profiles', used: '2 min ago', bg: '#2F6BFF' },
-        { i: 'LP', name: 'linkedin-poster', prefix: 'bp_live_c91e…', scope: 'linkedin', used: '3 min ago', bg: '#26344F' },
-        { i: 'CC', name: 'claude-code', prefix: 'bp_live_04bd…', scope: 'github, notion', used: 'Just now', bg: '#3B4863' }
-      ],
+        { i: 'RB', name: 'research-bot', prefix: 'bp_live_7f3a…', scope: 'all profiles', used: '2 min ago', bg: '#2F6BFF', vault: true },
+        { i: 'LP', name: 'linkedin-poster', prefix: 'bp_live_c91e…', scope: 'linkedin', used: '3 min ago', bg: '#26344F', vault: false },
+        { i: 'CC', name: 'claude-code', prefix: 'bp_live_04bd…', scope: 'github, notion', used: 'Just now', bg: '#3B4863', vault: false }
+      ].map((k) => Object.assign(k, { edit: edit(k) })),
       endpoints: ep.map(([m, p, d]) => ({ m, p, d, c: C[m].c, bg: C[m].bg }))
     };
   }

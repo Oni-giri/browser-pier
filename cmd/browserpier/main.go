@@ -37,6 +37,7 @@ import (
 	"github.com/Oni-giri/browser-pier/internal/sessions"
 	"github.com/Oni-giri/browser-pier/internal/settings"
 	"github.com/Oni-giri/browser-pier/internal/ui"
+	"github.com/Oni-giri/browser-pier/internal/vault"
 	"github.com/Oni-giri/browser-pier/internal/webrtc"
 )
 
@@ -196,6 +197,7 @@ func run(log *slog.Logger) error {
 	})
 	defer capStore.Close()
 	capturer := capture.NewCapturer(capStore, mgr.CaptureStream, log)
+	capturer.SetVideoDialer(mgr.CaptureVideoStream)
 	// Deferred after mgr.Close, so it runs first: segments under way are
 	// finalized before the manager lets go.
 	defer capturer.Close()
@@ -211,6 +213,7 @@ func run(log *slog.Logger) error {
 	}
 	go notifier.Run(ctx)
 	mgr.OnFailed(func(s sessions.Session, how sessions.EndReason) { notifier.BrowserFailed(s.Profile, string(how)) })
+	mgr.SetWatchDoorbell(notifier) // watch.fired, for watches set with webhook
 	if err := mgr.Reconcile(ctx); err != nil {
 		return fmt.Errorf("checking browsers left running: %w", err)
 	}
@@ -251,7 +254,6 @@ func run(log *slog.Logger) error {
 		"host_data_dir", hostDataDir, "browser_image", image)
 	agentAPI := api.New(mgr, web, fileStore, log, cfg.PublicURL)
 	agentAPI.SetSettings(prefs)
-	go agentAPI.WatchRevocations(ctx, 10*time.Second)
 	turn := webrtc.TURN{URLs: cfg.TURNURLs, Secret: cfg.TURNSecret, Username: cfg.TURNUsername, Password: cfg.TURNPassword, PeerIPs: cfg.TURNPeerIPs}
 	relay, err := webrtc.New(webrtc.Options{Port: cfg.WebRTCPort, IPs: cfg.WebRTCIPs, TURN: turn}, mgr.LiveStream, log)
 	if err != nil {
@@ -272,10 +274,26 @@ func run(log *slog.Logger) error {
 	defer handoffs.Close()
 	go handoffs.Sweep(ctx, 15*time.Second)
 	agentAPI.SetHandoffs(handoffs)
+	// The admin's vault (Settings → Vault): BROWSERPIER_VAULT_* over
+	// what Settings saved. It signs in only when first used. Credential
+	// approvals fill from it, for tokens whose vault fills are on, looked
+	// up again before each fill.
+	vaults := vault.NewService(prefs, cfg.Vault, nil, vault.Options{})
+	handoffs.SetCredentials(vaults, func(ctx context.Context, id string) (bool, error) {
+		t, err := web.Tokens().Get(ctx, id)
+		if errors.Is(err, auth.ErrTokenNotFound) {
+			return false, nil
+		}
+		return t.VaultFills, err
+	})
+	agentAPI.SetVault(vaults)
+	// Only now: the watch reads the handoffs the API was just given.
+	go agentAPI.WatchRevocations(ctx, 10*time.Second)
 	// The person's answer to a page's file chooser, in the live view and
 	// on a handoff link (PROJ-181).
 	people := picker.New(mgr, fileStore, log)
 	app := ui.New(mgr, web, handoffs, prefs, log, ui.Options{
+		Vault:           vaults,
 		Picker:          people,
 		PublicURL:       cfg.PublicURL,
 		HostMemory:      total,

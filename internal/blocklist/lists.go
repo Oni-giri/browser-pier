@@ -25,7 +25,7 @@ import (
 // set: conservative ones, made of ad and tracker servers only, so few
 // pages break. Peter Lowe's list is in the hosts format; EasyPrivacy is an
 // Adblock Plus list, of which only the plain ||name^ rules (its tracking
-// servers) are kept.
+// servers) are kept, less its plain @@||name^ exceptions.
 var DefaultURLs = []string{
 	"https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
 	"https://easylist.to/easylist/easyprivacy.txt",
@@ -226,12 +226,13 @@ func (l *Lists) fetch(ctx context.Context, u string, m meta) (bool, error) {
 		return false, fmt.Errorf("the list is over %d MB", maxListBytes>>20)
 	}
 	// A list in which nothing parses is a broken download (an error page
-	// served as 200, say), not an empty list.
-	st, err := Parse(bytes.NewReader(body), func(string) {})
+	// served as 200, say), not an empty list. One of exceptions alone is
+	// a list.
+	st, err := Parse(bytes.NewReader(body), func(string) {}, func(string) {})
 	if err != nil {
 		return false, err
 	}
-	if st.Names == 0 {
+	if st.Names == 0 && st.Exceptions == 0 {
 		return false, fmt.Errorf("no name in it (%d lines)", st.Lines)
 	}
 	if err := writeFile(filepath.Join(l.dir, base(u)+".txt"), body); err != nil {
@@ -254,7 +255,7 @@ func (l *Lists) compile() error {
 		if err != nil {
 			return err
 		}
-		st, err := Parse(io.LimitReader(f, maxListBytes), c.add)
+		st, err := Parse(io.LimitReader(f, maxListBytes), c.add, c.addException)
 		_ = f.Close()
 		if err != nil {
 			return err
@@ -269,12 +270,15 @@ func (l *Lists) compile() error {
 	if c.over > 0 {
 		l.log.Warn("the ad and tracker lists hold more names than a browser takes; the rest are left out", "kept", set.Len(), "left_out", c.over)
 	}
+	if c.exceptOver > 0 {
+		l.log.Warn("the ad and tracker lists hold more exceptions than are kept; the rest are left out", "kept", len(c.except), "left_out", c.exceptOver)
+	}
 	l.mu.Lock()
 	l.set, l.file, l.stats = set, buf.Bytes(), total
 	l.mu.Unlock()
 	if set.Len() > 0 {
 		l.log.Info("ad and tracker lists compiled", "names", set.Len(), "lines", total.Lines,
-			"skipped", total.Skipped, "invalid", total.Invalid, "too_long", total.Long)
+			"exceptions", total.Exceptions, "skipped", total.Skipped, "invalid", total.Invalid, "too_long", total.Long)
 	}
 	return nil
 }

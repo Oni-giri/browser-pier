@@ -264,7 +264,7 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		state        State
 		agents, held []string
 		capturingBy  string
-		importing    bool
+		importing    string // "importing" or "exporting" for an offline browser
 	}
 	m.mu.Lock()
 	var entries []entry
@@ -283,7 +283,11 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		if imp.isNew {
 			prof = ""
 		}
-		entries = append(entries, entry{profile: prof, cid: imp.cid, state: st, importing: true})
+		why := "importing"
+		if imp.export {
+			why = "exporting"
+		}
+		entries = append(entries, entry{profile: prof, cid: imp.cid, state: st, importing: why})
 	}
 	m.mu.Unlock()
 	sort.Slice(entries, func(i, j int) bool {
@@ -309,8 +313,8 @@ func (m *Manager) memoryInUse(ctx context.Context, each int64) (total, growing i
 		}
 		total += used
 		why := string(e.state)
-		if e.importing {
-			why = "importing"
+		if e.importing != "" {
+			why = e.importing
 		} else if len(e.agents) > 0 {
 			why = "in use by " + strings.Join(e.agents, ", ")
 		} else if e.state == NeedsHelp {

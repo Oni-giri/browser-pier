@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1293,5 +1294,38 @@ func TestWaitEndingWakesWhenContainerExitsBeforeStopReturns(t *testing.T) {
 	close(releaseStop)
 	if err := <-stopDone; err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// A browser whose Chromium couldn't have a network namespace of its own
+// says why on GET /network, and the orchestrator logs it as the session
+// starts; one that has it, or an image from before (404), logs nothing.
+func TestStartLogsTheBrowsersNetworkWarning(t *testing.T) {
+	for _, c := range []struct {
+		name, body string
+		status     int
+		want       bool
+	}{
+		{"fallback", `{"own_namespace":false,"warning":"Chromium couldn't get a network namespace of its own: no veth"}`, http.StatusOK, true},
+		{"own namespace", `{"own_namespace":true}`, http.StatusOK, false},
+		{"older image", "404 page not found\n", http.StatusNotFound, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+			mux.HandleFunc("GET /network", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(c.status)
+				_, _ = w.Write([]byte(c.body))
+			})
+			f.rt.Control = mux
+			var logs bytes.Buffer
+			f.m.log = slog.New(slog.NewTextHandler(&logs, nil))
+			f.start(f.m)
+			got := strings.Contains(logs.String(), `msg="browser network" profile=google warning="Chromium couldn't get a network namespace of its own: no veth"`)
+			if got != c.want {
+				t.Errorf("logged the warning: %t, want %t:\n%s", got, c.want, logs.String())
+			}
+		})
 	}
 }

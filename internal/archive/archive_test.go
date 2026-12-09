@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -62,7 +63,7 @@ func profileDir(t *testing.T) string {
 func TestRoundTrip(t *testing.T) {
 	src := profileDir(t)
 	var buf bytes.Buffer
-	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{Name: "google", DefaultMode: "visual", Width: 1440, Height: 900, Proxy: "http://u-{sticky}:p@proxy:1", StickyToken: "k3y9x2m1"}}
+	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{Name: "google", DefaultMode: "visual", Width: 1440, Height: 900, Proxy: "http://u-{sticky}:p@proxy:1", StickyToken: "k3y9x2m1", Pace: "instant"}}
 	if err := Export(&buf, src, m, pass); err != nil {
 		t.Fatal(err)
 	}
@@ -330,6 +331,7 @@ func TestImportRefusesDeepPaths(t *testing.T) {
 
 // TestImportAnArchiveWithoutAStickyToken: an archive from before
 // PROJ-153 has a proxy but no sticky_token; it still imports, with none.
+// Nor has it a pace, which imports as human.
 func TestImportAnArchiveWithoutAStickyToken(t *testing.T) {
 	old := []byte(`{"format": 1, "browserpier_version": "1.0.0", "exported_at": "2026-01-02T03:04:05Z",
 		"profile": {"name": "google", "default_mode": "visual", "auto_stop_minutes": 15, "width": 1440, "height": 900,
@@ -353,6 +355,10 @@ func TestImportAnArchiveWithoutAStickyToken(t *testing.T) {
 	}
 	if got.Profile.Proxy != "http://u:p@proxy:1" || got.Profile.StickyToken != "" {
 		t.Fatalf("profile %+v", got.Profile)
+	}
+	// Nor a pace: its profile keeps the human pace it had.
+	if got.Profile.Pace != "human" {
+		t.Fatalf("pace %q, want human", got.Profile.Pace)
 	}
 }
 
@@ -435,5 +441,32 @@ func TestArchiveNeverExportsOrImportsAllowSoundCapture(t *testing.T) {
 	}
 	if p.Record {
 		t.Fatal("imported profile has Record=true")
+	}
+}
+
+// TestRoundTripCarriesLoginLinksOnly: an archive carries a profile's vault
+// logins as item IDs and labels, nothing else of them.
+func TestRoundTripCarriesLoginLinksOnly(t *testing.T) {
+	logins := []Login{{ItemID: "aaaaaaaa-0000-4000-8000-000000000001", Label: "login 1"}}
+	m := Manifest{Version: "test", ExportedAt: time.Now(), Profile: Profile{Name: "mail", DefaultMode: "visual", Width: 1440, Height: 900, Logins: logins}}
+	var buf bytes.Buffer
+	if err := Export(&buf, profileDir(t), m, pass); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Import(bytes.NewReader(buf.Bytes()), pass, filepath.Join(t.TempDir(), "imported"), DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Profile.Logins, logins) {
+		t.Fatalf("logins %+v", got.Profile.Logins)
+	}
+	raw, err := json.Marshal(got.Profile.Logins[0])
+	if err != nil || string(raw) != `{"item_id":"aaaaaaaa-0000-4000-8000-000000000001","label":"login 1"}` {
+		t.Fatalf("a login is written as %s", raw)
+	}
+	// A profile without one writes no logins key at all.
+	b, _ := json.Marshal(Profile{Name: "x"})
+	if strings.Contains(string(b), "logins") {
+		t.Fatalf("an unlinked profile: %s", b)
 	}
 }

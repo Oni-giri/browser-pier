@@ -28,7 +28,7 @@ import (
 const maxScreens = 1024
 
 func (s *Server) addTools(srv *sdk.Server) {
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_profiles", Description: "List the browser profiles this token can use, with whether each is running and whether it goes through a proxy."}, s.listProfiles)
+	sdk.AddTool(srv, &sdk.Tool{Name: "list_profiles", Description: "List the browser profiles this token can use, with whether each is running and whether it goes through a proxy, and, if this token may request logins, which fields of each profile's login fill_credential can fill."}, s.listProfiles)
 	sdk.AddTool(srv, &sdk.Tool{Name: "start_browser", Description: "Start a profile's browser, or attach to it if it's already running. Returns the session_id the other tools take."}, s.startBrowser)
 	sdk.AddTool(srv, &sdk.Tool{Name: "stop_browser", Description: "Stop a browser to free its memory. Cookies and logins are kept for next time."}, s.stopBrowser)
 	sdk.AddTool(srv, &sdk.Tool{Name: "screenshot", Description: "See the browser's screen (Visual mode); the strip along the bottom is the desktop's taskbar, not the page. Other tools take coordinates in this screenshot's pixels."}, s.screenshot)
@@ -67,6 +67,14 @@ func (s *Server) listProfiles(ctx context.Context, req *sdk.CallToolRequest, _ n
 			Status      string `json:"status"`
 			SessionID   string `json:"session_id"`
 			Proxied     bool   `json:"proxied"`
+			// Login, for a token that may request logins: the label and
+			// which fields the profile's login has, never a value.
+			Login *[]struct {
+				Label    string `json:"label"`
+				Username bool   `json:"username"`
+				Password bool   `json:"password"`
+				TOTP     bool   `json:"totp"`
+			} `json:"login"`
 		} `json:"profiles"`
 	}
 	if err := s.callJSON(ctx, req.Extra, "GET", "/api/profiles", nil, &out); err != nil {
@@ -86,6 +94,26 @@ func (s *Server) listProfiles(ctx context.Context, req *sdk.CallToolRequest, _ n
 		}
 		if p.SessionID != "" {
 			fmt.Fprintf(&b, ", session_id %s", p.SessionID)
+		}
+		if p.Login != nil {
+			if len(*p.Login) == 0 {
+				b.WriteString(", no login from the vault")
+			}
+			for _, l := range *p.Login {
+				var fields []string
+				for _, f := range []struct {
+					has  bool
+					name string
+				}{{l.Username, "username"}, {l.Password, "password"}, {l.TOTP, "totp"}} {
+					if f.has {
+						fields = append(fields, f.name)
+					}
+				}
+				if len(fields) == 0 {
+					fields = []string{"none known now"}
+				}
+				fmt.Fprintf(&b, ", login %q from the vault (fill_credential fields: %s)", l.Label, strings.Join(fields, ", "))
+			}
 		}
 		b.WriteByte('\n')
 	}
@@ -334,7 +362,7 @@ type pointArgs struct {
 	X          int    `json:"x" jsonschema:"in the last screenshot's pixels"`
 	Y          int    `json:"y" jsonschema:"in the last screenshot's pixels"`
 	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"return a screenshot after"`
-	Pace       string `json:"pace,omitempty" jsonschema:"human (default): moves, aims and types like a hand, so it takes longer; instant: at once"`
+	Pace       string `json:"pace,omitempty" jsonschema:"human (default, unless the profile's default pace is instant): moves, aims and types like a hand, so it takes longer; instant: at once"`
 }
 
 type clickArgs struct {
@@ -344,7 +372,7 @@ type clickArgs struct {
 	Y          *int   `json:"y,omitempty" jsonschema:"in the last screenshot's pixels; with x, instead of ref"`
 	Ref        string `json:"ref,omitempty" jsonschema:"Visual mode: an element's ref from visual_snapshot, like vk3n12, instead of x and y"`
 	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"return a screenshot after"`
-	Pace       string `json:"pace,omitempty" jsonschema:"human (default): moves, aims and types like a hand, so it takes longer; instant: at once"`
+	Pace       string `json:"pace,omitempty" jsonschema:"human (default, unless the profile's default pace is instant): moves, aims and types like a hand, so it takes longer; instant: at once"`
 	Button     string `json:"button,omitempty" jsonschema:"left (default), right or middle"`
 	Double     bool   `json:"double,omitempty" jsonschema:"double-click"`
 	// DownloadWaitMS is a pointer, so 0 (don't wait) differs from unset.
@@ -412,7 +440,7 @@ type typeArgs struct {
 	SessionID  string `json:"session_id" jsonschema:"from start_browser"`
 	Text       string `json:"text" jsonschema:"what to type; use press_keys for Return, Tab and shortcuts. At most 150 characters at human pace (about 0.25 s a character), 2000 at instant; text with many different non-ASCII characters (CJK, say) takes longer, and a call that would take over about 45 s is refused: split it"`
 	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"return a screenshot after"`
-	Pace       string `json:"pace,omitempty" jsonschema:"human (default): moves, aims and types like a hand, so it takes longer; instant: at once"`
+	Pace       string `json:"pace,omitempty" jsonschema:"human (default, unless the profile's default pace is instant): moves, aims and types like a hand, so it takes longer; instant: at once"`
 	// CallID is passed on as the API's Idempotency-Key (PROJ-156).
 	CallID *string `json:"call_id,omitempty" jsonschema:"optional: a new id of yours (1 to 64 letters, digits, - or _) for an action that must not happen twice; if its answer is lost, send the same call again with the same call_id and it won't run twice, or ask call_status how it went"`
 }
@@ -425,7 +453,8 @@ type typeArgs struct {
 // timeouts, takes 500.
 const maxHumanType = 150
 
-// humanPace reports whether a call's pace is human, the default.
+// humanPace reports whether a call's pace is human, the default. An unset
+// one counts as human: MCP doesn't know the profile's default.
 func humanPace(pace string) bool { return pace == "" || pace == "human" }
 
 // tooLongToType refuses human-paced text over maxHumanType characters.
@@ -440,7 +469,8 @@ func tooLongToType(what string, n int, fill bool) error {
 	return toolError(fmt.Sprintf("%s: %d characters at human pace, at most %d per call (about 0.25 s a character, so the call ends before your client's timeout); %s", what, n, maxHumanType, alt))
 }
 
-// maxTypeTime is the longest a type_text call may be estimated to take
+// maxTypeTime is the longest a type_text call, or a human-paced act call
+// (actTime), may be estimated to take
 // (keyplan.Estimate: its keys, and the stretches of characters the
 // keyboard map lacks, as the browser plans them, PROJ-195). A longer one
 // is refused before anything is typed (PROJ-207), so the call ends before
@@ -477,7 +507,7 @@ type keysArgs struct {
 	SessionID  string `json:"session_id" jsonschema:"from start_browser"`
 	Keys       string `json:"keys" jsonschema:"a key or combination, or several separated by spaces: Return, Tab, Escape, ctrl+a, ctrl+shift+t"`
 	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"return a screenshot after"`
-	Pace       string `json:"pace,omitempty" jsonschema:"human (default): moves, aims and types like a hand, so it takes longer; instant: at once"`
+	Pace       string `json:"pace,omitempty" jsonschema:"human (default, unless the profile's default pace is instant): moves, aims and types like a hand, so it takes longer; instant: at once"`
 	// DownloadWaitMS is a pointer, so 0 (don't wait) differs from unset.
 	DownloadWaitMS *int `json:"download_wait_ms,omitempty" jsonschema:"how long to wait for a download the keys started to finish, in ms; default 3000, 0 not to wait, at most 30000; when set, also how long to look for one to start, so a slow server's download is told now rather than with the next action"`
 	// CallID is passed on as the API's Idempotency-Key (PROJ-156).
@@ -499,7 +529,7 @@ type openArgs struct {
 	SessionID  string `json:"session_id" jsonschema:"from start_browser"`
 	URL        string `json:"url" jsonschema:"an http or https URL to open"`
 	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"return a screenshot after"`
-	Pace       string `json:"pace,omitempty" jsonschema:"human (default): moves, aims and types like a hand, so it takes longer; instant: at once"`
+	Pace       string `json:"pace,omitempty" jsonschema:"human (default, unless the profile's default pace is instant): moves, aims and types like a hand, so it takes longer; instant: at once"`
 	// DownloadWaitMS is a pointer, so 0 (don't wait) differs from unset.
 	DownloadWaitMS *int `json:"download_wait_ms,omitempty" jsonschema:"if the URL is a file: how long to wait for its download to finish, in ms; default 3000, 0 not to wait, at most 30000"`
 	// CallID is passed on as the API's Idempotency-Key (PROJ-156).
@@ -546,7 +576,7 @@ type dragArgs struct {
 	ToX        int    `json:"to_x"`
 	ToY        int    `json:"to_y"`
 	Screenshot bool   `json:"screenshot,omitempty" jsonschema:"return a screenshot after"`
-	Pace       string `json:"pace,omitempty" jsonschema:"human (default): moves, aims and types like a hand, so it takes longer; instant: at once"`
+	Pace       string `json:"pace,omitempty" jsonschema:"human (default, unless the profile's default pace is instant): moves, aims and types like a hand, so it takes longer; instant: at once"`
 	// CallID is passed on as the API's Idempotency-Key (PROJ-156).
 	CallID *string `json:"call_id,omitempty" jsonschema:"optional: a new id of yours (1 to 64 letters, digits, - or _) for an action that must not happen twice; if its answer is lost, send the same call again with the same call_id and it won't run twice, or ask call_status how it went"`
 }

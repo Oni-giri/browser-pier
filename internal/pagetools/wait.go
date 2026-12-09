@@ -32,7 +32,8 @@ const loadQuiet = 500 * time.Millisecond
 
 // WaitIn is wait_for's input: one condition, and how long to wait.
 type WaitIn struct {
-	// Text waits for the page's visible text to contain it (ignoring case).
+	// Text waits for the page's visible text, shadow roots included, to
+	// contain it (ignoring case); see check1 and deepText.
 	Text string `json:"text,omitempty"`
 	// Ref waits for an element to be State: visible (the default) or hidden.
 	Ref string `json:"ref,omitempty"`
@@ -155,6 +156,8 @@ type waiter struct {
 	// deadline is when the wait ends: a look waits no longer for a read
 	// slot.
 	deadline time.Time
+	// deepAt is when a text wait last read the DOM snapshot (deepText).
+	deepAt time.Time
 }
 
 // WaitFor waits for one condition on the active tab, polling every 250 ms
@@ -182,6 +185,10 @@ func (t *Tools) WaitFor(ctx context.Context, s sessions.Session, who Caller, in 
 		if tgt, err = parseTarget(in.Target); err != nil {
 			return "", err
 		}
+	}
+	if in.Text != "" && collapse(in.Text) == "" {
+		// Every page holds the empty string: such a wait would always be met.
+		return "", &Error{Status: 400, Msg: "text: say what to wait for, not only spaces"}
 	}
 	if len([]rune(in.Text)) > maxQuery {
 		return "", &Error{Status: 400, Msg: fmt.Sprintf("text: at most %d characters", maxQuery)}
@@ -297,6 +304,16 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 		if errors.Is(err, cdp.ErrWorldGone) {
 			return waitCheck{}, nil
 		}
+		if err != nil || ok {
+			return waitCheck{ok: ok}, err
+		}
+		// innerText doesn't see into shadow roots, and a script can't see
+		// into a closed one: look at the DOM snapshot, which holds both,
+		// at the first and last looks and once every four polls between.
+		if first || !time.Now().Before(w.deadline) || time.Since(w.deepAt) >= 4*c.t.poll {
+			w.deepAt = time.Now()
+			ok, err = c.deepText(ctx, w)
+		}
 		return waitCheck{ok: ok}, err
 	case in.Load:
 		return c.checkLoad(ctx, w)
@@ -316,26 +333,86 @@ func (c *call) check1(ctx context.Context, w *waiter, first bool) (waitCheck, er
 		// Gone during the wait. Another document in the tab never brings
 		// it back; a node taken out of this one may be put back.
 		k, lerr := c.st.refs.lookup(in.Ref)
-		moved := lerr != nil || k.loader != c.loader || k.frame != c.frame
+		moved := lerr != nil || c.docGone(ctx, k)
 		return waitCheck{now: in.Ref + " is gone (the page changed)", gone: moved}, nil
 	}
 	if err != nil {
 		return waitCheck{}, err
 	}
-	var visible bool
-	if err := c.callOn(ctx, n.obj, jsVisible, nil, &visible); err != nil {
-		if errors.Is(err, cdp.ErrWorldGone) {
-			// Its document went since resolve: the next look tells gone
-			// from hidden, and whether it can come back.
-			return waitCheck{now: in.Ref + " is gone (the page changed)"}, nil
+	// In an iframe, it shows only if every iframe it is inside does too:
+	// a document's own styles don't see its iframe hidden or 0×0.
+	visible := true
+	for _, obj := range append(hopObjs(n), n.obj) {
+		if err := c.callOn(ctx, obj, jsVisible, nil, &visible); err != nil {
+			if errors.Is(err, cdp.ErrWorldGone) {
+				// Its document went since resolve: the next look tells
+				// gone from hidden, and whether it can come back.
+				return waitCheck{now: in.Ref + " is gone (the page changed)"}, nil
+			}
+			return waitCheck{}, err
 		}
-		return waitCheck{}, err
+		if !visible {
+			break
+		}
 	}
 	ck := waitCheck{ok: visible != hidden}
 	if !ck.ok && !hidden {
 		ck.now = in.Ref + " is on the page but hidden"
 	}
 	return ck, nil
+}
+
+// textStyles are the computed styles deepText asks for: display and
+// visibility, as dom.shown expects.
+var textStyles = []string{"display", "visibility"}
+
+// deepText reports whether the page's shown text, shadow roots (open and
+// closed) and shown iframes in the page's process included (shownFrames),
+// holds the awaited text, ignoring case and runs of spaces. It reads the DOM snapshot's text as find does on a page too
+// large for the accessibility tree (textOnly): text that is laid out, not
+// hidden and not zero-size, joined by block. It takes a read slot, waiting
+// no later than the deadline; busy, a page between documents, or one past
+// maxContentNodes, is no match this time.
+func (c *call) deepText(ctx context.Context, w *waiter) (bool, error) {
+	c.slotWait = max(time.Until(w.deadline), c.t.poll)
+	release, err := c.readSlot(ctx)
+	c.slotWait = 0
+	if errors.Is(err, errBusy) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	var s domSnapshot
+	err = c.renderer(ctx, c.t.slow, "DOMSnapshot.captureSnapshot", map[string]any{"computedStyles": textStyles}, &s)
+	var ce *cdp.Error
+	switch {
+	case errors.Is(err, cdp.ErrTooLarge), errors.As(err, &ce):
+		// Too large, or refused (as during a navigation): no match.
+		return false, nil
+	case err != nil:
+		return false, err
+	case len(s.Documents) == 0 || len(s.Documents[0].Nodes.BackendNodeID) == 0 || len(s.Documents[0].Nodes.BackendNodeID) > maxContentNodes:
+		return false, nil
+	}
+	docs, err := shownFrames(ctx, &s, maxContentNodes)
+	if err != nil {
+		return false, err
+	}
+	want := fold(collapse(w.in.Text))
+	for _, d := range docs {
+		items, _, err := textOnly(ctx, d, [4]float64{})
+		if err != nil {
+			return false, err
+		}
+		for _, it := range items {
+			if strings.Contains(fold(it.text), want) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // checkLoad is the load condition: the document is complete, and neither
@@ -466,7 +543,7 @@ func (c *call) checkTarget(ctx context.Context, w *waiter) (waitCheck, error) {
 	}
 	if picked >= 0 {
 		w.ambiguous = time.Time{}
-		c.st.refs.dropStale(c.tgt.ID, r.loader)
+		c.st.refs.dropStale(c.tgt.ID, r.live...)
 		ref := c.st.refs.ref(refKey{target: c.tgt.ID, frame: r.frame, loader: r.loader, backend: r.matches[picked].backend})
 		return waitCheck{ok: true, note: " (it is " + ref + ")"}, nil
 	}

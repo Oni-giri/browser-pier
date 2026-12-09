@@ -78,6 +78,11 @@ type visual struct {
 	// chromium is the installed Chromium's major version (0 if unknown),
 	// which the address bar's place depends on (open.go).
 	chromium int
+	// secrets serves /input/secret, in Visual-mode sessions only (API
+	// mode fills through CDP), and runSecret runs its xdotool, replaced
+	// in tests (secret.go).
+	secrets   bool
+	runSecret func(ctx context.Context, cmd *exec.Cmd) error
 }
 
 // shortcutGap is the least time between an agent's key call that ends on
@@ -164,7 +169,8 @@ func newVisual(width, height int) *visual {
 	live := newLiveInput(width, height)
 	v := &visual{width: width, height: height, run: runCommand, output: runStdout, mot: motion.NewRandom(), live: live,
 		clip: clipState{hold: holdClipboard, read: readSelection}, now: time.Now, sleep: sleepCtx, look: lookAt, chromium: installedChromium(chromiumVersionFile),
-		keymap: dialKeyboard, bindSettle: keymapSettle, log: slog.New(slog.NewTextHandler(os.Stderr, nil)), fence: live.fence, grid: newGridReader()}
+		keymap: dialKeyboard, bindSettle: keymapSettle, log: slog.New(slog.NewTextHandler(os.Stderr, nil)), fence: live.fence, grid: newGridReader(),
+		runSecret: runSecretCommand}
 	v.live.runSync = func(args ...string) error {
 		_, err := v.run(context.Background(), "xdotool", args...)
 		return err
@@ -184,6 +190,9 @@ func (v *visual) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /input/open", v.open)
 	if v.tree != nil {
 		v.tree.register(mux)
+	}
+	if v.secrets {
+		mux.HandleFunc("POST /input/secret", v.secret)
 	}
 	if v.live != nil {
 		mux.HandleFunc("POST /input/events", v.live.events)

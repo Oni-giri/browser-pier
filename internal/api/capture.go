@@ -29,15 +29,20 @@ func (a *API) registerCaptures(mux Router) {
 }
 
 type startCaptureRequest struct {
-	MaxMinutes *int `json:"max_minutes"`
+	MaxMinutes *int            `json:"max_minutes"`
+	Video      *bool           `json:"video"`
+	Region     *capture.Region `json:"region"`
 }
 
 type captureSegmentJSON struct {
-	File  string    `json:"file"`
-	Start time.Time `json:"start"`
-	End   time.Time `json:"end"`
-	Bytes int64     `json:"bytes"`
-	URL   string    `json:"url"`
+	File       string    `json:"file"`
+	Start      time.Time `json:"start"`
+	End        time.Time `json:"end"`
+	Bytes      int64     `json:"bytes"`
+	URL        string    `json:"url"`
+	VideoFile  string    `json:"video_file,omitempty"`
+	VideoBytes int64     `json:"video_bytes,omitempty"`
+	VideoURL   string    `json:"video_url,omitempty"`
 }
 
 type captureGapJSON struct {
@@ -50,6 +55,8 @@ type captureJSON struct {
 	ID              string               `json:"id"`
 	SessionID       string               `json:"session_id"`
 	State           string               `json:"state"`
+	Video           bool                 `json:"video,omitempty"`
+	Region          *capture.Region      `json:"region,omitempty"`
 	StartedAt       time.Time            `json:"started_at"`
 	EndedAt         *time.Time           `json:"ended_at,omitempty"`
 	MaxMinutes      int                  `json:"max_minutes"`
@@ -71,6 +78,7 @@ func captureOut(info capture.CaptureInfo) captureJSON {
 		ID:              info.ID,
 		SessionID:       info.SessionID,
 		State:           string(info.State),
+		Video:           info.Video,
 		StartedAt:       info.StartedAt.UTC(),
 		MaxMinutes:      info.MaxMinutes,
 		StopReason:      info.StopReason,
@@ -79,18 +87,30 @@ func captureOut(info capture.CaptureInfo) captureJSON {
 		DownloadPrefix:  prefix,
 		Segments:        make([]captureSegmentJSON, 0, len(info.Segments)),
 	}
+	if info.Region != nil {
+		r := *info.Region
+		out.Region = &r
+	}
 	if info.EndedAt != nil {
 		t := info.EndedAt.UTC()
 		out.EndedAt = &t
 	}
 	for _, seg := range info.Segments {
-		out.Segments = append(out.Segments, captureSegmentJSON{
-			File:  seg.File,
-			Start: seg.Start.UTC(),
-			End:   seg.End.UTC(),
-			Bytes: seg.Bytes,
-			URL:   prefix + "/" + url.PathEscape(seg.File),
-		})
+		item := captureSegmentJSON{
+			File:       seg.File,
+			Start:      seg.Start.UTC(),
+			End:        seg.End.UTC(),
+			Bytes:      seg.Bytes,
+			VideoFile:  seg.VideoFile,
+			VideoBytes: seg.VideoBytes,
+		}
+		if seg.File != "" {
+			item.URL = prefix + "/" + url.PathEscape(seg.File)
+		}
+		if seg.VideoFile != "" {
+			item.VideoURL = prefix + "/" + url.PathEscape(seg.VideoFile)
+		}
+		out.Segments = append(out.Segments, item)
 	}
 	if len(info.Gaps) > 0 {
 		out.Gaps = make([]captureGapJSON, 0, len(info.Gaps))
@@ -115,7 +135,7 @@ func (a *API) startCapture(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "body too large")
 		return
 	}
-	maxMinutes := 0
+	opts := sessions.StartCaptureOptions{}
 	if len(bytes.TrimSpace(body)) > 0 {
 		var in startCaptureRequest
 		if err := decodeOne(bytes.NewReader(body), &in); err != nil {
@@ -127,7 +147,18 @@ func (a *API) startCapture(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("max_minutes: want a number between 1 and %d", capture.LimitMaxMinutes))
 				return
 			}
-			maxMinutes = *in.MaxMinutes
+			opts.MaxMinutes = *in.MaxMinutes
+		}
+		if in.Video != nil {
+			opts.Video = *in.Video
+		}
+		if in.Region != nil {
+			if in.Video != nil && !*in.Video {
+				writeError(w, http.StatusBadRequest, "region requires video: true")
+				return
+			}
+			opts.Video = true
+			opts.Region = in.Region
 		}
 	}
 
@@ -141,11 +172,11 @@ func (a *API) startCapture(w http.ResponseWriter, r *http.Request) {
 		return checkErr == nil
 	}
 
-	info, err := a.m.StartCapture(r.Context(), s.ID, tok.ID, tok.Name, maxMinutes, checkToken)
+	info, err := a.m.StartCaptureWithOptions(r.Context(), s.ID, tok.ID, tok.Name, opts, checkToken)
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusCreated, captureOut(info))
-	case errors.Is(err, capture.ErrInvalidMaxMinutes):
+	case errors.Is(err, capture.ErrInvalidMaxMinutes), errors.Is(err, capture.ErrInvalidRegion):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, sessions.ErrRevoked):
 		switch {
@@ -263,7 +294,8 @@ func (a *API) getCaptureSegment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such capture")
 		return
 	}
-	f, seg, err := store.OpenSegment(s.Profile, s.ID, cid, r.PathValue("file"))
+	requestedFile := r.PathValue("file")
+	f, seg, err := store.OpenSegment(s.Profile, s.ID, cid, requestedFile)
 	if errors.Is(err, capture.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "no such segment")
 		return
@@ -273,10 +305,14 @@ func (a *API) getCaptureSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = f.Close() }()
+	downloadName := seg.File
+	if seg.VideoFile != "" && requestedFile == seg.VideoFile {
+		downloadName = seg.VideoFile
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": seg.File}))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": downloadName}))
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, "", seg.End, f)
 }

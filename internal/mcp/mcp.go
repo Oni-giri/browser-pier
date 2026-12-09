@@ -54,10 +54,9 @@ type Server struct {
 	// (tests set others).
 	docs *docs.Docs
 
-	// large holds a place for each request whose body may be over
-	// smallBody, so only a couple of near-cap messages are in memory at
-	// once (see gateLarge).
-	large chan struct{}
+	// large lets requests whose body may be over smallBody in a few at
+	// a time, so only a couple of near-cap messages are in memory at once.
+	large *largeGate
 }
 
 // smallBody is the SDK's default body limit: a request known to be no
@@ -65,17 +64,23 @@ type Server struct {
 // waits for a place in Server.large.
 const smallBody = 4 << 20
 
-// largeAtOnce is how many large requests are served at once. An
-// upload_file near its cap holds several copies of its message (the
-// SDK's read, the raw arguments, the decoded string and bytes): over
-// 100 MiB each.
+// largeAtOnce is how many large requests are served at once, in all;
+// each token has one of them at a time. An upload_file near its cap
+// holds several copies of its message (the SDK's read, the raw
+// arguments, the decoded string and bytes): over 100 MiB each.
 const largeAtOnce = 2
+
+// largeReadTime is how long a large request's body may take to arrive
+// once it has its places: a near-cap upload_file (about 28 MiB in base64)
+// needs only some 250 KB/s, and a body that trickles in slower lets go of
+// its places instead of holding them up for everyone.
+const largeReadTime = 2 * time.Minute
 
 // New makes the MCP endpoint over api, the mux the agent API is registered on.
 func New(api http.Handler, web *auth.Web, log *slog.Logger, version string) *Server {
 	return &Server{api: api, web: web, log: log, version: version,
 		handlers: map[string]*sdk.StreamableHTTPHandler{}, screens: map[string]screen{}, maxUpload: MaxUpload,
-		docs: docs.Embedded(), large: make(chan struct{}, largeAtOnce)}
+		docs: docs.Embedded(), large: newLargeGate(largeAtOnce, largeReadTime)}
 }
 
 // Register adds /mcp, for agents with a token.
@@ -93,17 +98,44 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del(hostHeader)
 	r.Header.Set(peerHeader, r.RemoteAddr)
 	r.Header.Set(hostHeader, r.Host)
-	gateLarge(s.large, s.handler(tok)).ServeHTTP(w, r)
+	s.large.wrap(tok.ID, s.handler(tok)).ServeHTTP(w, r)
 }
 
-// gateLarge serves a request whose body is over smallBody only while it
-// holds a place in sem, so the raised body limit (room for one
-// upload_file) can't be multiplied by many requests at once. A body of
+// largeGate serves a request whose body is over smallBody only while it
+// holds a place of its token's (one each) and one of all (at most a
+// few), so the raised body limit (room for one upload_file) can't be
+// multiplied by many requests at once, and one token's slow uploads take
+// at most one of the places the others share. Once in, its body has
+// readTime to arrive.
+type largeGate struct {
+	all      chan struct{}
+	readTime time.Duration
+	mu       sync.Mutex
+	tokens   map[string]chan struct{} // by token ID; a token's place
+}
+
+func newLargeGate(atOnce int, readTime time.Duration) *largeGate {
+	return &largeGate{all: make(chan struct{}, atOnce), readTime: readTime, tokens: map[string]chan struct{}{}}
+}
+
+// token is a token's own place.
+func (g *largeGate) token(id string) chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, ok := g.tokens[id]
+	if !ok {
+		c = make(chan struct{}, 1)
+		g.tokens[id] = c
+	}
+	return c
+}
+
+// wrap serves a request of the token tokenID through the gate. A body of
 // unknown length (chunked) is read up to smallBody first, as the SDK's
 // default limit allows any request: one that ends by then goes on like a
-// small one, and a longer one waits for a place. The handler's own limit
-// still caps every body.
-func gateLarge(sem chan struct{}, next http.Handler) http.Handler {
+// small one, and a longer one waits for its places. The handler's own
+// limit still caps every body.
+func (g *largeGate) wrap(tokenID string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body == nil || r.Body == http.NoBody || (r.ContentLength >= 0 && r.ContentLength <= smallBody) {
 			next.ServeHTTP(w, r)
@@ -126,12 +158,18 @@ func gateLarge(sem chan struct{}, next http.Handler) http.Handler {
 				io.Closer
 			}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-r.Context().Done():
-			return
+		for _, sem := range []chan struct{}{g.token(tokenID), g.all} {
+			select {
+			case sem <- struct{}{}:
+			case <-r.Context().Done():
+				return
+			}
+			defer func() { <-sem }()
 		}
-		defer func() { <-sem }()
+		// net/http clears it once the body has all arrived. Not
+		// supported by every writer (a test's recorder): the server's
+		// own limits stay then.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.readTime))
 		next.ServeHTTP(w, r)
 	})
 }
@@ -174,8 +212,9 @@ func (s *Server) pruneLocked() {
 const instructions = `BrowserPier runs real, persistent Chromium browsers, one per profile, that stay logged in between runs.
 Start (or attach to) a profile's browser with start_browser; every other tool takes the session_id it returns.
 In Visual mode you see the screen with screenshot and act with click, type_text, scroll, press_keys and drag; coordinates are in the pixels of the last screenshot. visual_snapshot reads the page as text instead, with refs (like vk3n12) that click takes in place of x and y: click a field's ref, then type_text.
-In API mode you read the page with snapshot and find, which give refs (like a7e12) for its controls, act on refs with act, wait with wait_for, open pages with navigate and handle tabs (sign-in popups) with tabs; to read a whole page or article cheaply, use page_content with markdown or readability (pdf saves it as a PDF; outline is snapshot); to fill a file input, put the file in with upload_file, then use act's upload step on the <input type=file> or its label; or connect your own CDP client to the cdp_url.
+In API mode you read the page with snapshot and find, which give refs (like a7e12) for its controls, act on refs with act, wait with wait_for, open pages with navigate and handle tabs (sign-in popups) with tabs; to read values by CSS selector as JSON when you know the page's markup, use extract; to read a whole page or article cheaply, use page_content with markdown or readability (pdf saves it as a PDF; outline is snapshot); to fill a file input, put the file in with upload_file, then use act's upload step on the <input type=file> or its label; or connect your own CDP client to the cdp_url.
 When a page needs a person (a login, 2FA, a CAPTCHA, a payment), call request_handoff: the person gets a one-time link and you get the browser back when they hand back. Re-read the page after.
+If your token may request logins (list_profiles then shows the fields of each profile's login), fill_credential asks for the username, password or 2FA code from the admin's vault to be filled into the focused field, once a person approves; you never see the value.
 For an action that must not happen twice (a click on Pay, a form sent, a message), pass a new call_id of your own to click, type_text, press_keys, open_url, scroll, drag, act, navigate or tabs: if its answer is lost, send the same call again with the same call_id and it won't run twice, or ask call_status (session_status lists your recent calls).
 To be told when something happens instead of asking again and again (a text appears, or goes in API mode, part of the screen changes or stops changing, the address, title or tabs change, a person takes control), set a watch, then call wait_for_event in a loop, passing after the cursor each answer gives. Events never carry page text: read the page after one.
 To capture a browser's sound (for speech-to-text when a video has no captions), use start_capture, capture_status, and stop_capture, then fetch finished Ogg/Opus segments over HTTP with your token.

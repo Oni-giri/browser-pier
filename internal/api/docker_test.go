@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,6 +54,27 @@ type agent struct {
 	ho    *handoff.Service
 	web   *auth.Web
 	db    *sql.DB
+	// logs is everything the orchestrator logged, for tests that check
+	// a value never reaches its log.
+	logs *logBuffer
+}
+
+// logBuffer is a log's text, written to from many goroutines.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func (a agent) do(method, path, body string, out any) int {
@@ -173,7 +195,8 @@ func newRealAPIEnv(t *testing.T, env ...string) agent {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	log := slog.New(slog.DiscardHandler)
+	logs := &logBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, nil))
 	m, err := sessions.NewManager(d, rt, sessions.Layout{DataDir: dir, HostDataDir: dir, UID: os.Getuid(), GID: os.Getgid()}, log)
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +220,7 @@ func newRealAPIEnv(t *testing.T, env ...string) agent {
 	}
 	capStore := capture.NewStore(filepath.Join(dir, "captures"), log)
 	capturer := capture.NewCapturer(capStore, m.CaptureStream, log)
+	capturer.SetVideoDialer(m.CaptureVideoStream)
 	t.Cleanup(func() {
 		capturer.Close()
 		capStore.Close()
@@ -234,7 +258,7 @@ func newRealAPIEnv(t *testing.T, env ...string) agent {
 	hw.Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return agent{t: t, base: srv.URL, token: secret, m: m, ho: handoffs, web: web, db: d}
+	return agent{t: t, base: srv.URL, token: secret, m: m, ho: handoffs, web: web, db: d, logs: logs}
 }
 
 // allowLocalNetwork lets the profile's pages reach the test sites, on the

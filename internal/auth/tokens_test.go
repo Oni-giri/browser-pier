@@ -156,3 +156,85 @@ func TestTokensMadeInTheSameMillisecondListInOrder(t *testing.T) {
 		t.Fatalf("List order\n got %v\nwant %v", got, want)
 	}
 }
+
+func TestVaultFillsAreOffUntilTurnedOn(t *testing.T) {
+	ctx := context.Background()
+	s := NewTokens(openDB(t))
+	plain, secret, err := s.Create(ctx, "claude", true, nil)
+	if err != nil || plain.VaultFills {
+		t.Fatalf("Create = %+v, %v; want vault fills off", plain, err)
+	}
+	if got, err := s.Authenticate(ctx, secret); err != nil || got.VaultFills {
+		t.Fatalf("Authenticate = %+v, %v; want vault fills off", got, err)
+	}
+	on, _, err := s.CreateToken(ctx, NewToken{Name: "filler", All: true, VaultFills: true})
+	if err != nil || !on.VaultFills {
+		t.Fatalf("CreateToken = %+v, %v", on, err)
+	}
+	if got, err := s.Get(ctx, on.ID); err != nil || !got.VaultFills {
+		t.Fatalf("Get = %+v, %v; want vault fills on", got, err)
+	}
+	if err := s.SetVaultFills(ctx, on.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(ctx, on.ID); got.VaultFills {
+		t.Fatal("still on after SetVaultFills(false)")
+	}
+	if err := s.SetVaultFills(ctx, plain.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(ctx, plain.ID); !got.VaultFills {
+		t.Fatal("still off after SetVaultFills(true)")
+	}
+	if err := s.SetVaultFills(ctx, "t_missing", true); !errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("SetVaultFills(missing) = %v", err)
+	}
+}
+
+// Turning a token's vault fills off deletes its standing approvals, and
+// on again brings none back; revoking it deletes them too. Other tokens
+// keep theirs, and turning fills on deletes nothing.
+func TestVaultFillsOffAndRevokeDeleteStandingApprovals(t *testing.T) {
+	ctx := context.Background()
+	d := openDB(t)
+	s := NewTokens(d)
+	a, _, err := s.CreateToken(ctx, NewToken{Name: "a", All: true, VaultFills: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := s.CreateToken(ctx, NewToken{Name: "b", All: true, VaultFills: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `INSERT INTO profiles (name, default_mode, auto_stop_minutes, screen_width, screen_height, handoff_policy, created_at, updated_at)
+		VALUES ('mail', 'visual', 15, 1440, 900, 'pin', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	give := func(id, token string) {
+		if _, err := d.ExecContext(ctx, `INSERT INTO vault_standing_approvals (id, token_id, profile, item_id, origin, path, field, mode, created_at, last_used_at)
+			VALUES (?, ?, 'mail', 'item', 'https://mail.example.com', '/login', 'password', 'visual', 0, 0)`, id, token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(token string) int {
+		var n int
+		if err := d.QueryRowContext(ctx, `SELECT count(*) FROM vault_standing_approvals WHERE token_id = ?`, token).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	give("sa_a", a.ID)
+	give("sa_b", b.ID)
+	if err := s.SetVaultFills(ctx, a.ID, true); err != nil || count(a.ID) != 1 {
+		t.Fatalf("on: %d left, %v", count(a.ID), err)
+	}
+	if err := s.SetVaultFills(ctx, a.ID, false); err != nil || count(a.ID) != 0 || count(b.ID) != 1 {
+		t.Fatalf("off: %d and %d left, %v", count(a.ID), count(b.ID), err)
+	}
+	if err := s.SetVaultFills(ctx, a.ID, true); err != nil || count(a.ID) != 0 {
+		t.Fatalf("on again: %d, %v", count(a.ID), err)
+	}
+	if err := s.Revoke(ctx, b.ID); err != nil || count(b.ID) != 0 {
+		t.Fatalf("revoked: %d left, %v", count(b.ID), err)
+	}
+}

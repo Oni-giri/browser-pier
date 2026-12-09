@@ -24,6 +24,12 @@ func (s *Server) addHandoffTools(srv *sdk.Server) {
 		"once the tab in front navigates to an address with that text in its origin and path, after the person opened the link, so you don't wait for a person who forgot to tap Done."}, s.requestHandoff)
 	sdk.AddTool(srv, &sdk.Tool{Name: "wait_for_handoff", Description: "Wait for the person to hand back. Returns at once if they have; call it again while it says pending."}, s.waitForHandoff)
 	sdk.AddTool(srv, &sdk.Tool{Name: "cancel_handoff", Description: "Withdraw a handoff nobody will take: the link stops working and you get the browser back."}, s.cancelHandoff)
+	sdk.AddTool(srv, &sdk.Tool{Name: "fill_credential", Description: "Ask for the profile's login from the admin's vault to be filled into the field that has the focus: its username, password or 2FA code. " +
+		"Only for tokens the admin allowed to request logins; list_profiles shows which fields a profile's login has. Click into the field first. " +
+		"BrowserPier checks the page (the site must be the login's, the field of the kind asked), then asks a person to approve, as a handoff: " +
+		"they allow it once, allow it always for this page, say no, or do it themselves; you're paused meanwhile and get the result as wait_for_handoff's: filled, refused, fill_failed, or done/cant if they did it. " +
+		"Once they chose Always, the same request on the same page fills at once, without asking (unless you give require), and the answer says so. " +
+		"You never see the value, and it is hidden from everything BrowserPier returns. At most 10 requests per profile in 10 minutes, refused ones included."}, s.fillCredential)
 }
 
 type handoffArgs struct {
@@ -31,7 +37,7 @@ type handoffArgs struct {
 	Reason    string `json:"reason" jsonschema:"sensitive_input (login, 2FA, payment), captcha, file_upload, review or manual_step"`
 	Detail    string `json:"detail" jsonschema:"what the person should do, in one sentence: Enter the 2FA code Google sent to your phone"`
 	Require   string `json:"require,omitempty" jsonschema:"ask for a stricter check than the profile's: pin or signin"`
-	UntilURL  string `json:"until_url,omitempty" jsonschema:"optional: end the handoff by itself when the tab in front navigates to an address whose origin and path contain this text, such as example.com/account or /dashboard; never the query or fragment, so no ? or #; 4 to 200 characters, naming a page (not just / or https://). A page already there when the person opens the link doesn't count"`
+	UntilURL  string `json:"until_url,omitempty" jsonschema:"optional: end the handoff by itself when the tab in front navigates to an address whose origin and path contain this text, such as example.com/account or /dashboard; never the query or fragment, so no ? or #; 4 to 200 characters, naming a page: a path with at least 2 characters besides / and . (/account, /ok/), or a host such as example.com, localhost or [::1]:8080 (not .com or www.). A page already there when the person opens the link doesn't count"`
 }
 
 type handoffOut struct {
@@ -67,16 +73,24 @@ func (s *Server) requestHandoff(ctx context.Context, req *sdk.CallToolRequest, i
 			"%sIt works once, for 15 minutes. Then call wait_for_handoff with handoff_id %s; you're paused until they hand back. "+
 			"If nobody will take it, call cancel_handoff.", why, h.URL, also, h.ID), nil, nil
 	}
-	caps := req.ClientCapabilities()
-	if caps == nil || caps.Elicitation == nil || caps.Elicitation.URL == nil || req.Session == nil {
-		return fallback("")
-	}
 	msg := "Your agent needs you in its browser"
 	if in.Detail != "" {
 		msg += ": " + in.Detail
 	}
 	if h.Origin != "" {
 		msg += " (" + h.Origin + ")"
+	}
+	return s.showLink(ctx, req, h, msg, fallback)
+}
+
+// showLink asks a client that can open URLs for its user (URL
+// elicitation) to show the handoff's link with msg, and waits for the
+// hand-back; any other, or one that doesn't show it, gets fallback's
+// answer: the link, for the agent to pass on itself.
+func (s *Server) showLink(ctx context.Context, req *sdk.CallToolRequest, h handoffOut, msg string, fallback func(why string) (*sdk.CallToolResult, any, error)) (*sdk.CallToolResult, any, error) {
+	caps := req.ClientCapabilities()
+	if caps == nil || caps.Elicitation == nil || caps.Elicitation.URL == nil || req.Session == nil {
+		return fallback("")
 	}
 	ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	res, err := req.Session.Elicit(ectx, &sdk.ElicitParams{Mode: "url", URL: h.URL, ElicitationID: h.ID,
@@ -92,6 +106,42 @@ func (s *Server) requestHandoff(ctx context.Context, req *sdk.CallToolRequest, i
 		return fallback("The link wasn't opened in your app (" + res.Action + "). If the person is elsewhere: ")
 	}
 	return s.waitAndReport(ctx, req, h.ID, inCallWait)
+}
+
+type credentialArgs struct {
+	SessionID string `json:"session_id" jsonschema:"from start_browser"`
+	Field     string `json:"field" jsonschema:"username, password or totp (the 2FA code)"`
+	Require   string `json:"require,omitempty" jsonschema:"ask for a stricter check than the profile's: signin"`
+}
+
+// fillCredential asks for a field of the login to be filled. Under a
+// standing approval it is filled at once, and the call says how it went.
+// Otherwise the person is asked in BrowserPier's own words (the API's
+// prompt), never the agent's: the approval page and the client's prompt
+// say the same.
+func (s *Server) fillCredential(ctx context.Context, req *sdk.CallToolRequest, in credentialArgs) (*sdk.CallToolResult, any, error) {
+	var out struct {
+		Handoff handoffOut `json:"handoff"`
+		Prompt  string     `json:"prompt"`
+		// A standing approval's fill (no handoff): its status and message.
+		Standing bool   `json:"standing"`
+		Status   string `json:"status"`
+		Message  string `json:"message"`
+	}
+	body := map[string]string{"field": in.Field, "require": in.Require}
+	if err := s.callJSON(ctx, req.Extra, "POST", "/api/sessions/"+url.PathEscape(in.SessionID)+"/credential", body, &out); err != nil {
+		return nil, nil, err
+	}
+	if out.Standing {
+		return text("%s: %s", out.Status, out.Message), nil, nil
+	}
+	h := out.Handoff
+	fallback := func(why string) (*sdk.CallToolResult, any, error) {
+		return text("%sA person must approve this fill. Send them this link through your own channel: %s\n"+
+			"It works once, for 15 minutes. Then call wait_for_handoff with handoff_id %s; you're paused until they answer. "+
+			"If nobody will, call cancel_handoff.", why, h.URL, h.ID), nil, nil
+	}
+	return s.showLink(ctx, req, h, out.Prompt, fallback)
 }
 
 type handoffIDArgs struct {
@@ -144,14 +194,7 @@ func (s *Server) waitAndReport(ctx context.Context, req *sdk.CallToolRequest, id
 			if req.Session != nil {
 				_ = req.Session.NotifyElicitationComplete(ctx, &sdk.ElicitationCompleteParams{ElicitationID: id})
 			}
-			out := fmt.Sprintf("Handoff %s: %s", h.Status, h.Message)
-			if !strings.HasSuffix(out, ".") {
-				out += "."
-			}
-			if h.Note != "" && !h.Reached { // a reached until_url's note is BrowserPier's, said in the message
-				out += " The person's note: " + h.Note
-			}
-			return text("%s", out), nil, nil
+			return text("%s", handoffEnded(h)), nil, nil
 		}
 		if time.Until(deadline) <= 0 || ctx.Err() != nil {
 			return text("Still waiting for the person (handoff_id %s, the link expires at %s). Call wait_for_handoff again.",
@@ -162,4 +205,20 @@ func (s *Server) waitAndReport(ctx context.Context, req *sdk.CallToolRequest, id
 				Progress: float64(turn), Message: "Waiting for the person to hand back"})
 		}
 	}
+}
+
+// handoffEnded is what wait_for_handoff says of a handoff that is over:
+// its status and message, then the person's note, which only a person's
+// answer (done or can't) has. Any other note is BrowserPier's (a fill's,
+// a reached until_url's) or the agent's own, and the message says it
+// already if it says anything.
+func handoffEnded(h handoffOut) string {
+	out := fmt.Sprintf("Handoff %s: %s", h.Status, h.Message)
+	if !strings.HasSuffix(out, ".") {
+		out += "."
+	}
+	if h.Note != "" && !h.Reached && (h.Status == "done" || h.Status == "cant") {
+		out += " The person's note: " + h.Note
+	}
+	return out
 }

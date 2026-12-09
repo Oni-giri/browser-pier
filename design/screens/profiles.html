@@ -177,6 +177,8 @@ th{font-weight:500}
                     </sc-if>
                     <button type="button" role="menuitem" style="min-height: 34px; padding: 0 10px; background: transparent; border: 0; border-radius: 6px; color: #0F172A; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer">Edit settings</button>
                     <button type="button" role="menuitem" style="min-height: 34px; padding: 0 10px; background: transparent; border: 0; border-radius: 6px; color: #0F172A; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer">Export profile…</button>
+                    <sc-if value="{{r.isLive}}" hint-placeholder-val="{{true}}"><button type="button" role="menuitem" disabled title="Stop the browser first" style="min-height: 34px; padding: 0 10px; background: transparent; border: 0; border-radius: 6px; color: #0F172A; font-family: inherit; font-size: 13px; text-align: left; opacity: 0.5">Export cookies (JSON)…</button></sc-if>
+                    <sc-if value="{{r.notLive}}" hint-placeholder-val="{{false}}"><button type="button" role="menuitem" onClick="{{r.exportCookies}}" style="min-height: 34px; padding: 0 10px; background: transparent; border: 0; border-radius: 6px; color: #0F172A; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer">Export cookies (JSON)…</button></sc-if>
                     <div aria-hidden="true" style="height: 1px; margin: 4px 0; background: #EEF2F7"></div>
                     <button type="button" role="menuitem" onClick="{{r.askDelete}}" style="min-height: 34px; padding: 0 10px; background: transparent; border: 0; border-radius: 6px; color: #B91C1C; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer">Delete profile…</button>
                   </div>
@@ -316,12 +318,74 @@ th{font-weight:500}
     </div>
   </sc-if>
 
+  <sc-if value="{{ceOpen}}" hint-placeholder-val="{{false}}">
+    <div style="position: fixed; inset: 0; z-index: 20; background: rgba(15,23,42,0.4); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; padding: 16px">
+      <section role="dialog" aria-modal="true" aria-labelledby="bp-ce-title" style="width: 100%; max-width: 560px; max-height: calc(100vh - 48px); overflow: auto; background: #FFFFFF; border-radius: 16px; box-shadow: 0 0 0 1px #E2E8F0, 0 24px 60px rgba(15,23,42,0.2); display: flex; flex-direction: column">
+        <div style="display: flex; justify-content: space-between; gap: 16px; padding: 22px 24px 16px; border-bottom: 1px solid #EEF2F7">
+          <div>
+            <h2 id="bp-ce-title" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.4px">Export cookies from {{ceName}}</h2>
+            <p style="margin: 4px 0 0; font-size: 14px; color: #475569">A Playwright storageState file, encrypted with your passphrase. Choose only the domains you need.</p>
+          </div>
+          <button type="button" onClick="{{closeCookieExport}}" aria-label="Close" style="width: 34px; height: 34px; flex: none; border: 0; border-radius: 8px; background: #FFFFFF; box-shadow: 0 0 0 1px #E2E8F0; color: #0F172A; cursor: pointer">✕</button>
+        </div>
+        <sc-if value="{{ceReading}}" hint-placeholder-val="{{false}}">
+          <div style="padding: 28px 24px; display: flex; align-items: center; gap: 12px; font-size: 14px; color: #475569">
+            <svg class="bp-spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2F6BFF" stroke-width="3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9"></path></svg>
+            <span>Reading cookies offline (no network). The profile can't start until this is done…</span>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding: 16px 24px 20px; border-top: 1px solid #EEF2F7">
+            <button type="button" onClick="{{closeCookieExport}}" style="min-height: 36px; padding: 0 14px; background: #FFFFFF; border: 0; border-radius: 8px; color: #0F172A; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #E2E8F0">Cancel</button>
+          </div>
+        </sc-if>
+        <sc-if value="{{ceReview}}" hint-placeholder-val="{{false}}">
+          <div style="padding: 20px 24px 4px; display: flex; flex-direction: column; gap: 16px; font-size: 14px">
+            <p style="margin: 0; padding: 10px 12px; border-radius: 8px; background: #F1F5F9; color: #475569; font-size: 13px; line-height: 1.55">Anyone with the file and its passphrase can sign in as this profile on the domains you tick. Keep both safe.</p>
+            <sc-if value="{{ceLeftOut}}" hint-placeholder-val="{{false}}">
+              <p style="margin: 0; padding: 10px 12px; border-radius: 8px; background: #F1F5F9; color: #475569; font-size: 13px; line-height: 1.55">localStorage was left out because it's over the 64 MiB the export reads. The file holds cookies only.</p>
+            </sc-if>
+            <div style="display: flex; flex-direction: column; gap: 8px">
+              <span style="font-weight: 500">Domains to export</span>
+              <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; box-shadow: 0 0 0 1px #E2E8F0">
+                <input type="checkbox" style="margin-top: 3px">
+                <span><b>github.com</b><span style="display: block; font-size: 12px; color: #64748B">{{ceGithub}}</span></span>
+              </label>
+              <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; box-shadow: 0 0 0 1px #E2E8F0">
+                <input type="checkbox" style="margin-top: 3px">
+                <span><b>githubusercontent.com</b><span style="display: block; font-size: 12px; color: #64748B">3 cookies (0 HttpOnly, 3 Secure) · latest expiry 2027-01-09</span></span>
+              </label>
+              <span style="font-size: 13px; color: #64748B">All domains start unticked.</span>
+            </div>
+            <label style="display: flex; flex-direction: column; gap: 8px">
+              <span style="font-weight: 500">Passphrase</span>
+              <input type="password" autocomplete="new-password" style="min-height: 36px; padding: 0 10px; border: 0; border-radius: 8px; background: #FFFFFF; color: #0F172A; box-shadow: 0 0 0 1px #E2E8F0; font-family: inherit; font-size: 14px">
+              <span style="font-size: 13px; color: #64748B">At least 10 characters. <code style="font-family: 'Geist Mono', monospace; font-size: 12px">age -d</code> opens the file and gives the JSON, for Playwright's storageState or Import cookies.</span>
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 8px">
+              <span style="font-weight: 500">Repeat it</span>
+              <input type="password" autocomplete="new-password" style="min-height: 36px; padding: 0 10px; border: 0; border-radius: 8px; background: #FFFFFF; color: #0F172A; box-shadow: 0 0 0 1px #E2E8F0; font-family: inherit; font-size: 14px">
+            </label>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding: 16px 24px 20px; border-top: 1px solid #EEF2F7; margin-top: 16px">
+            <button type="button" onClick="{{closeCookieExport}}" style="min-height: 36px; padding: 0 14px; background: #FFFFFF; border: 0; border-radius: 8px; color: #0F172A; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #E2E8F0">Cancel</button>
+            <button type="button" onClick="{{downloadCookieExport}}" style="min-height: 36px; padding: 0 14px; background: #0F172A; border: 0; border-radius: 8px; color: #FFFFFF; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer">Download encrypted file</button>
+          </div>
+        </sc-if>
+        <sc-if value="{{ceEmpty}}" hint-placeholder-val="{{false}}">
+          <p style="margin: 0; padding: 24px; font-size: 14px; color: #475569">{{ceName}} has no cookies or localStorage to export.</p>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; padding: 16px 24px 20px; border-top: 1px solid #EEF2F7">
+            <button type="button" onClick="{{closeCookieExport}}" style="min-height: 36px; padding: 0 14px; background: #FFFFFF; border: 0; border-radius: 8px; color: #0F172A; font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px #E2E8F0">Close</button>
+          </div>
+        </sc-if>
+      </section>
+    </div>
+  </sc-if>
+
   <sc-if value="{{toastOn}}" hint-placeholder-val="{{false}}">
     <div role="status" style="position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 30; padding: 10px 14px; display: flex; align-items: center; gap: 8px; background: #0F172A; color: #F8FAFC; border-radius: 10px; font-size: 13px; box-shadow: 0 12px 32px rgba(15,23,42,0.25)"><span aria-hidden="true" style="color: #4ADE80">✓</span>{{toast}}</div>
   </sc-if>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"empty":{"editor":"boolean","default":false},"layout":{"editor":"enum","options":["grid","table"],"default":"grid"},"cookieImport":{"editor":"enum","options":["none","upload","review","progress"],"default":"none"},"$preview":{"width":1440,"height":960}}'>
+<script type="text/x-dc" data-dc-script data-props='{"empty":{"editor":"boolean","default":false},"layout":{"editor":"enum","options":["grid","table"],"default":"grid"},"cookieImport":{"editor":"enum","options":["none","upload","review","progress"],"default":"none"},"cookieExport":{"editor":"enum","options":["none","reading","review","leftout","empty"],"default":"none"},"$preview":{"width":1440,"height":960}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
@@ -330,6 +394,8 @@ class Component extends DCLogic {
       menu: null,
       dialog: null,
       cookieStep: null,
+      exportStep: null,
+      exportName: null,
       toast: null,
       view: null
     };
@@ -375,6 +441,11 @@ class Component extends DCLogic {
         vLoading: s === 'starting', vCrash: s === 'failed', vParked: s === 'stopped',
         isHelp: s === 'help', isRunning: s === 'running', isStarting: s === 'starting',
         isStopped: s === 'stopped', isFailed: s === 'failed', isLive: live,
+        notLive: !live,
+        exportCookies: () => {
+          this.setState({ menu: null, exportStep: 'reading', exportName: r.name });
+          setTimeout(() => this.setState({ exportStep: r.name === 'notion' ? 'empty' : 'review' }), 1600);
+        },
         showDot: s !== 'starting',
         menuOpen: open, menuExpanded: open ? 'true' : 'false', menuBtnBg: open ? '#F1F5F9' : '#FFFFFF',
         _o: order[s],
@@ -426,6 +497,17 @@ class Component extends DCLogic {
       toCookieReview: () => this.setState({ cookieStep: 'review' }),
       toCookieProgress: () => this.setState({ cookieStep: 'progress' }),
       closeCookieImport: () => this.setState({ cookieStep: 'none' }),
+      ceOpen: (this.state.exportStep || this.props.cookieExport || 'none') !== 'none',
+      ceName: this.state.exportName || 'x-com',
+      ceReading: (this.state.exportStep || this.props.cookieExport) === 'reading',
+      ceReview: ['review', 'leftout'].includes(this.state.exportStep || this.props.cookieExport),
+      ceLeftOut: (this.state.exportStep || this.props.cookieExport) === 'leftout',
+      ceEmpty: (this.state.exportStep || this.props.cookieExport) === 'empty',
+      ceGithub: (this.state.exportStep || this.props.cookieExport) === 'leftout'
+        ? '14 cookies (8 HttpOnly, 12 Secure) · latest expiry 2027-06-01'
+        : '14 cookies (8 HttpOnly, 12 Secure) · latest expiry 2027-06-01 · localStorage (6 keys)',
+      closeCookieExport: () => this.setState({ exportStep: 'none' }),
+      downloadCookieExport: () => { this.setState({ exportStep: 'none' }); this.flash('Exporting. The download starts in a moment.'); },
       closeDialog: () => this.setState({ dialog: null }),
       confirmDialog: () => {
         if (d.kind === 'stop') this.set(d.name, 'stopped');

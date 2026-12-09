@@ -67,10 +67,24 @@ type Profile struct {
 	SiteInferred string `json:"site_inferred,omitempty"`
 	IconGlyph    string `json:"icon_glyph,omitempty"`
 	IconColor    string `json:"icon_color,omitempty"`
+	// Pace is the profile's default input pace, human or instant.
+	// Archives made before it have none: Import reads that as human.
+	Pace string `json:"pace,omitempty"`
 	// Icon is the cached icon (favicon.FileName), a PNG. Export reads it
 	// from the folder and Import writes it back, drawn again: Export's
 	// caller needn't set it.
 	Icon []byte `json:"icon_png,omitempty"`
+	// Logins are the profile's links to logins in the admin's vault: each
+	// item's ID and label, nothing else, never a credential or a value.
+	// On a BrowserPier whose vault doesn't share the item, the link shows
+	// as broken until the admin links another.
+	Logins []Login `json:"logins,omitempty"`
+}
+
+// Login is a link to a vault login as an archive carries it.
+type Login struct {
+	ItemID string `json:"item_id"`
+	Label  string `json:"label"`
 }
 
 // MinPassphrase and MaxPassphrase bound an export's passphrase.
@@ -94,14 +108,7 @@ var skipped = map[string]bool{
 // to w. Only regular files and folders are read, through os.Root, so
 // links the browser planted can't take it outside dir.
 func Export(w io.Writer, dir string, m Manifest, passphrase string) error {
-	if len(passphrase) < MinPassphrase || len(passphrase) > MaxPassphrase {
-		return fmt.Errorf("use a passphrase of %d to %d characters", MinPassphrase, MaxPassphrase)
-	}
-	r, err := age.NewScryptRecipient(passphrase)
-	if err != nil {
-		return err
-	}
-	enc, err := age.Encrypt(w, r)
+	enc, err := Encrypt(w, passphrase)
 	if err != nil {
 		return err
 	}
@@ -129,6 +136,22 @@ func Export(w io.Writer, dir string, m Manifest, passphrase string) error {
 		return err
 	}
 	return enc.Close()
+}
+
+// Encrypt returns a writer that encrypts what is written to it to w with
+// age and passphrase (scrypt), which `age -d` opens. The passphrase must
+// be MinPassphrase to MaxPassphrase bytes long. Close writes the last
+// authenticated chunk: a stream cut off before it fails to decrypt, so
+// nothing cut short can pass for whole.
+func Encrypt(w io.Writer, passphrase string) (io.WriteCloser, error) {
+	if len(passphrase) < MinPassphrase || len(passphrase) > MaxPassphrase {
+		return nil, fmt.Errorf("use a passphrase of %d to %d characters", MinPassphrase, MaxPassphrase)
+	}
+	r, err := age.NewScryptRecipient(passphrase)
+	if err != nil {
+		return nil, err
+	}
+	return age.Encrypt(w, r)
 }
 
 // readIcon reads dir's cached icon, nil if it has none or it can't be
@@ -342,6 +365,9 @@ func Import(r io.Reader, passphrase, dest string, lim Limits) (Manifest, error) 
 	}
 	if m.Format == 0 {
 		return m, errors.New("not a BrowserPier export: empty")
+	}
+	if m.Profile.Pace == "" {
+		m.Profile.Pace = "human" // an archive from before the per-profile pace
 	}
 	// The icon is drawn again, as one read from the browser is; one that
 	// doesn't pass is dropped, and the profile falls back to its glyph.

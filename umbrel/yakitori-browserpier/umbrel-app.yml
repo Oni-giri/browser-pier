@@ -6,7 +6,7 @@ storage:
   dataRoot: data
 category: developer
 name: BrowserPier
-version: "0.7.0"
+version: "0.9.0"
 tagline: Persistent browsers your AI agents can borrow
 icon: https://raw.githubusercontent.com/Oni-giri/yakitoris-app-store/master/yakitori-browserpier/icon.svg
 description: >-
@@ -41,16 +41,19 @@ description: >-
   and the docs are at /docs, without an Umbrel login. BrowserPier checks tokens,
   PIN and links itself.
 releaseNotes: >-
-  Import cookies and localStorage from an existing browser into a new or
-  stopped profile (admin-only, offline import), cap restored tabs to 5 on
-  graceful stop with a Start clean option, built-in docs at /docs/ and via
-  MCP read_docs, a new navy pier logo, and an expanded ad-block allowlist
-  for sign-in and checkout flows. Agents get event watches, unified
-  page_content with format: outline and a <page> envelope, faster
-  same-document back/forward, and bounded Take control fairness. Multi-arch
-  amd64 and arm64 images are back on latest. Back up your data first: 0.6.x
-  can't open it afterwards. Browsers started by 0.6.x are closed gracefully
-  on the first start, logins kept.
+  Fill logins and 2FA codes from your self-hosted Vaultwarden vault with
+  per-use approval (No, Allow once, Always standing approvals, or I'll do it
+  myself), a per-token "May request logins from the vault" switch, scrubbed
+  raw CDP, and 30-day fill history. Chromium now runs inside its own isolated
+  network namespace with quieter default egress, and the profile Activity panel
+  shows refused local-network connections. Also adds Watches Phase 2 (sound,
+  silent, chooser, download, element, snapshot payloads, and watch.fired
+  webhooks), structured data extraction (extract), encrypted cookie and
+  localStorage export, same-process iframe support in page tools, shadow-DOM
+  wait_for, fixed/popover snapshot priority, per-profile pace, and ad-blocking
+  @@||name^ exceptions with a snapshot blocked-connections count. Back up your
+  data first: 0.8.x can't open it afterwards. Browsers started by 0.8.x are
+  closed gracefully on the first start, logins kept.
 developer: Oni-giri
 website: https://github.com/Oni-giri/browser-pier
 dependencies: []

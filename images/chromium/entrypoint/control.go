@@ -21,6 +21,8 @@ import (
 //	GET /stream    the display as an H.264 Annex-B byte stream, one reader at a time
 //	GET /record    the display as a fragmented MP4 made to be kept, one reader at a time
 //	GET /audio     the browser's sound as mono Opus in Ogg, one reader at a time (two briefly on handover=1)
+//	GET /video     the display and sound as H.264 + mono Opus in fragmented MP4, one reader at a time (two briefly on handover=1)
+//	GET /audio/level   the sound's loudest peak over a short window, for sound watches (level.go)
 //	GET /screenshot, POST /input/{click,type,scroll,key,drag}   Visual mode (see visual.go)
 //	GET /grid          a region of the display as a small grid of brightness, for watches (grid.go)
 //	POST /input/events, POST /input/release   the live view's mouse and keyboard (live.go)
@@ -30,12 +32,14 @@ import (
 //	POST /input/paste              {"text"}: the same, then Ctrl+V
 //	DELETE /input/clipboard        empty CLIPBOARD and PRIMARY, as the person's control ends
 //	GET /geo           the location the browser runs with
+//	GET /network       whether Chromium has its own network namespace, and if not why
 //	GET /proxy/stats   bytes through the upstream proxy, connections refused, and blocked for the ad list
+//	GET /proxy/refusals   this session's refusals by the egress ranges, for the admin (proxy.go)
 //	POST /proxy/blocking/off, POST /proxy/exempt   the ad list's controls (block.go)
 //	GET /chooser, POST /chooser/{id}   the page's file choosers (portal.go)
-func newControlHandler(cdp string, stream, record, audio http.Handler, vis *visual, fwd *forwarder, where geo, portal *portal, portalOff string) http.Handler {
+func newControlHandler(cdp string, cdpClient *http.Client, stream, record, audio, video, level http.Handler, vis *visual, fwd *forwarder, where geo, network netnsStatus, portal *portal, portalOff string) http.Handler {
 	target := &url.URL{Scheme: "http", Host: cdp}
-	relay := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+	relay := &httputil.ReverseProxy{Transport: cdpClient.Transport, Rewrite: func(pr *httputil.ProxyRequest) {
 		// SetURL also sets Host to the loopback address, which Chromium requires.
 		pr.SetURL(target)
 		// Chromium refuses CDP WebSockets that carry an Origin. Only the
@@ -53,12 +57,22 @@ func newControlHandler(cdp string, stream, record, audio http.Handler, vis *visu
 	if audio != nil {
 		mux.Handle("GET /audio", audio)
 	}
+	if video != nil {
+		mux.Handle("GET /video", video)
+	}
+	if level != nil {
+		mux.Handle("GET /audio/level", level)
+	}
 	if vis != nil {
 		vis.register(mux)
 	}
 	mux.HandleFunc("GET /geo", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(where)
+	})
+	mux.HandleFunc("GET /network", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(network)
 	})
 	var fence *takeoverFence
 	if vis != nil {
@@ -67,6 +81,7 @@ func newControlHandler(cdp string, stream, record, audio http.Handler, vis *visu
 	registerChooser(mux, portal, portalOff, fence)
 	if fwd != nil {
 		mux.HandleFunc("GET /proxy/stats", fwd.stats)
+		mux.HandleFunc("GET /proxy/refusals", fwd.refusalsHandler)
 		if fwd.block != nil {
 			fwd.block.register(mux)
 		}

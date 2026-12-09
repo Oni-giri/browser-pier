@@ -110,6 +110,51 @@ func TestComputerForwardsInput(t *testing.T) {
 	}
 }
 
+// A profile set to instant gives its pace to the input that doesn't say,
+// through /computer (which MCP's Visual tools use) and /click alike; a
+// call's own pace wins, so a human one still glides.
+func TestProfilePaceIsTheInputsDefault(t *testing.T) {
+	f := newFixture(t)
+	s := f.start(f.all, "google", "visual")
+	ctx := context.Background()
+	p, _ := f.profiles.Get(ctx, "google")
+	p.Pace = "instant"
+	if _, err := f.profiles.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for body, want := range map[string]string{
+		`{"action": "click", "x": 1, "y": 2}`:                  `/input/click {"pace":"instant","x":1,"y":2}`,
+		`{"action": "type", "text": "a"}`:                      `/input/type {"pace":"instant","text":"a"}`,
+		`{"action": "click", "x": 1, "y": 2, "pace": "human"}`: `/input/click {"x":1,"y":2,"pace":"human"}`,
+	} {
+		if code, _, raw := f.computer(s.ID, body); code != http.StatusNoContent {
+			t.Fatalf("%s: %d %s", body, code, raw)
+		}
+		if got := f.lastInput(); got != want {
+			t.Errorf("%s: forwarded %s, want %s", body, got, want)
+		}
+	}
+	for body, want := range map[string]string{
+		`{"x": 3, "y": 4}`:                  `/input/click {"pace":"instant","x":3,"y":4}`,
+		`{"x": 3, "y": 4, "Pace": "human"}`: `/input/click {"x": 3, "y": 4, "Pace": "human"}`,
+	} {
+		if code := f.call(f.all, http.MethodPost, "/api/sessions/"+s.ID+"/click", body, nil); code != http.StatusNoContent {
+			t.Fatalf("%s: %d", body, code)
+		}
+		if got := f.lastInput(); got != want {
+			t.Errorf("%s: forwarded %s, want %s", body, got, want)
+		}
+	}
+	// Back to human: the input goes as it is, for the browser's default.
+	p.Pace = "human"
+	if _, err := f.profiles.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, raw := f.computer(s.ID, `{"action": "click", "x": 1, "y": 2}`); code != http.StatusNoContent || f.lastInput() != `/input/click {"x":1,"y":2}` {
+		t.Fatalf("human profile: %d %s, forwarded %s", code, raw, f.lastInput())
+	}
+}
+
 // TestComputerOpen: open sends the browser the address as navigate would
 // open it, and refuses what navigate refuses, before the browser sees it
 // (PROJ-164). The log names its origin only.

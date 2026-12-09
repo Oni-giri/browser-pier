@@ -19,9 +19,9 @@ package pagetools
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -142,6 +142,9 @@ type Tools struct {
 	// readWait is how long a call waits for one before answering busy.
 	reads    chan struct{}
 	readWait time.Duration
+	// watchReads is held by the one watch read that may take a read slot
+	// (watchSlot).
+	watchReads chan struct{}
 	// newMotion makes a session's source of human pacing (PROJ-113), and
 	// pause waits out one of its pauses; tests fix the one and skip the
 	// other.
@@ -152,7 +155,7 @@ type Tools struct {
 func New(m *sessions.Manager, log *slog.Logger) *Tools {
 	t := &Tools{m: m, log: log, pages: map[string]*state{}, bases: map[baseKey]*baseline{}, unkept: map[baseKey]baseDoc{}, quick: quickTimeout, slow: slowTimeout,
 		settle: 100 * time.Millisecond, coverWait: defaultCoverWait, coverPoll: 100 * time.Millisecond, poll: 250 * time.Millisecond, ambiguousFor: time.Second,
-		chainQuiet: chainQuiet, chainPoll: chainPoll, chainCap: chainCap, navWait: navigateTimeout, reads: make(chan struct{}, maxReads), readWait: 10 * time.Second,
+		chainQuiet: chainQuiet, chainPoll: chainPoll, chainCap: chainCap, navWait: navigateTimeout, reads: make(chan struct{}, maxReads), readWait: 10 * time.Second, watchReads: make(chan struct{}, 1),
 		newMotion: motion.NewRandom, pause: sleep}
 	if m != nil {
 		// A session's refs and kept lists go as it ends.
@@ -265,13 +268,17 @@ type call struct {
 	// document is its error page.
 	unreachable string
 	world       int64
-	notices     []string
+	// subWorlds are the isolated worlds made in same-process iframes'
+	// documents this call acted in, by frame ID (worldIn).
+	subWorlds map[string]subWorld
+	notices   []string
 	// title is the tab title page_content's read found (readTree), for
 	// noteTitle once the read is answered.
 	title string
 	// notes are BrowserPier's own lines for the result, which go after
 	// the fence, not in it: the Cloudflare note, whose only part from the
-	// page is a clamped point.
+	// page is a clamped point, and how many connections the ad and
+	// tracker list blocked, which comes from the forwarder, not the page.
 	notes []string
 	// tabsTool: the call is the tabs tool's, whose every result gives
 	// the many-tabs line when it's due.
@@ -287,6 +294,9 @@ type call struct {
 	// can do without (act's changes) or one bounded by a deadline (a
 	// target wait's look) doesn't hold the session for the full wait.
 	slotWait time.Duration
+	// watch: the call is a watch's read, which never waits for a read
+	// slot, nor holds one beside another read (watchSlot).
+	watch bool
 }
 
 // begin starts a call on a session the caller may use, sending only
@@ -333,7 +343,7 @@ func leaseError(err error) error {
 	switch {
 	case errors.Is(err, sessions.ErrHumanDriving):
 		return &Error{Status: http.StatusConflict, Msg: "a person is driving this browser from the live view; wait until they hand it back"}
-	case errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrSessionHeld), errors.Is(err, sessions.ErrTookControl):
+	case errors.Is(err, sessions.ErrHandedOver), errors.Is(err, sessions.ErrSessionHeld), errors.Is(err, sessions.ErrFillHeld), errors.Is(err, sessions.ErrTookControl):
 		return &Error{Status: http.StatusConflict, Msg: err.Error()}
 	case errors.Is(err, sessions.ErrNotRunning), errors.Is(err, sessions.ErrStopping):
 		return &Error{Status: http.StatusConflict, Msg: "the session isn't running"}
@@ -443,15 +453,74 @@ type topFrame struct {
 }
 
 func (c *call) topFrame(ctx context.Context, tgt *cdp.Target) (topFrame, error) {
+	tree, err := c.frames(ctx, tgt)
+	return tree.Frame, err
+}
+
+// frameTree is a tab's frames, as Page.getFrameTree gives them: the top
+// frame and the frames in its process under it (a frame from another
+// site, in a process of its own, isn't in it).
+type frameTree struct {
+	Frame       topFrame    `json:"frame"`
+	ChildFrames []frameTree `json:"childFrames"`
+}
+
+// frames reads a tab's frame tree.
+func (c *call) frames(ctx context.Context, tgt *cdp.Target) (frameTree, error) {
 	var r struct {
-		FrameTree struct {
-			Frame topFrame `json:"frame"`
-		} `json:"frameTree"`
+		FrameTree frameTree `json:"frameTree"`
 	}
-	if err := c.rendererOn(ctx, tgt, c.t.quick, "Page.getFrameTree", nil, &r); err != nil {
-		return topFrame{}, err
+	err := c.rendererOn(ctx, tgt, c.t.quick, "Page.getFrameTree", nil, &r)
+	return r.FrameTree, err
+}
+
+// loaders maps each frame's ID to its document (loader ID).
+func (f *frameTree) loaders() map[string]string {
+	out := map[string]string{}
+	var walk func(f *frameTree)
+	walk = func(f *frameTree) {
+		out[f.Frame.ID] = f.Frame.LoaderID
+		for i := range f.ChildFrames {
+			walk(&f.ChildFrames[i])
+		}
 	}
-	return r.FrameTree.Frame, nil
+	walk(f)
+	return out
+}
+
+// live lists the documents the tab's frames show now, for refs.dropStale.
+func (f *frameTree) live() []string {
+	var out []string
+	for _, l := range f.loaders() {
+		out = append(out, l)
+	}
+	return out
+}
+
+// path is the frames from the top one down to frame id (both included),
+// nil if the tree hasn't it.
+func (f *frameTree) path(id string) []topFrame {
+	if f.Frame.ID == id {
+		return []topFrame{f.Frame}
+	}
+	for i := range f.ChildFrames {
+		if p := f.ChildFrames[i].path(id); p != nil {
+			return append([]topFrame{f.Frame}, p...)
+		}
+	}
+	return nil
+}
+
+// dropStaleRefs forgets the active tab's refs to documents none of its
+// frames shows any more; if the frames can't be read, those of every
+// document but the top frame's.
+func (c *call) dropStaleRefs(ctx context.Context) {
+	tree, err := c.frames(ctx, c.tgt)
+	if err != nil {
+		c.st.refs.dropStale(c.tgt.ID, c.loader)
+		return
+	}
+	c.st.refs.dropStale(c.tgt.ID, tree.live()...)
 }
 
 // refresh reads the active tab's current document and isolated world.
@@ -470,7 +539,9 @@ func (c *call) refresh(ctx context.Context) error {
 		if loader == c.loader && frame == c.frame && c.world != 0 {
 			return nil
 		}
-		c.frame, c.loader, c.world = frame, loader, 0
+		// Another top document: the frames' worlds were made in its
+		// predecessor's frames.
+		c.frame, c.loader, c.world, c.subWorlds = frame, loader, 0, nil
 		cctx, cancel := context.WithTimeout(ctx, c.t.quick)
 		w, err := c.tgt.IsolatedWorld(cctx, frame)
 		cancel()
@@ -618,8 +689,8 @@ func runWith[T any](ctx context.Context, t *Tools, s sessions.Session, who Calle
 }
 
 // thousands writes n with comma separators.
-func thousands(n int) string {
-	s := fmt.Sprint(n)
+func thousands[T ~int | ~int64](n T) string {
+	s := strconv.FormatInt(int64(n), 10)
 	for i := len(s) - 3; i > 0; i -= 3 {
 		s = s[:i] + "," + s[i:]
 	}

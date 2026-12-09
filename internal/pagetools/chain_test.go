@@ -338,11 +338,33 @@ func TestNavigateFromAnErrorPage(t *testing.T) {
 	if _, err := nav(NavigateIn{URL: "https://example.com/next"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nav(NavigateIn{Action: "back"}); !isStatus(err, 502) {
+	// Its 502 says the tab moved, so an agent doesn't go back twice.
+	if _, err := nav(NavigateIn{Action: "back"}); !isStatus(err, 502) || !strings.HasPrefix(err.Error(), "went back, but that page couldn't be loaded; the tab is now there") ||
+		!strings.Contains(err.Error(), "going back again would go back twice") || !strings.Contains(err.Error(), "Failed at: https://down.example/") {
 		t.Fatalf("back: %v", err)
 	}
 	if acts := f.m.Activity(f.sess.ID); acts[0].What != "Went back, but the page couldn't be loaded" {
 		t.Errorf("activity: %q", acts[0].What)
+	}
+}
+
+// TestMovedToError: back, forward and reload onto the browser's error
+// page each say the tab moved, and how to retry, with the address fenced.
+func TestMovedToError(t *testing.T) {
+	for action, want := range map[string][]string{
+		"back":    {"went back, but that page couldn't be loaded; the tab is now there", "going back again would go back twice"},
+		"forward": {"went forward, but that page couldn't be loaded; the tab is now there", "going forward again would go forward twice"},
+		"reload":  {"reloaded, but the page couldn't be loaded; the tab is now on the browser's error page (reload again to retry)"},
+	} {
+		err := movedToError(action, "https://down.example/")
+		if err.Status != 502 || !strings.HasPrefix(err.Msg, want[0]) || !strings.Contains(err.Msg, "browser error") || !strings.Contains(err.Msg, "Failed at: https://down.example/") {
+			t.Errorf("%s: %d %s", action, err.Status, err.Msg)
+		}
+		for _, w := range want[1:] {
+			if !strings.Contains(err.Msg, w) {
+				t.Errorf("%s: %q lacks %q", action, err.Msg, w)
+			}
+		}
 	}
 }
 
