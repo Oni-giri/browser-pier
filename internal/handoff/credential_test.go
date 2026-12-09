@@ -776,7 +776,7 @@ func TestTOTPFillsAFreshCode(t *testing.T) {
 		s["active"] = map[string]any{"tag": "input", "type": "text", "autocomplete": "one-time-code", "editable": true, "max_length": 6, "rendered": true}
 		after["active"] = map[string]any{"editable": true, "value_length": 6}
 	})
-	at := time.Date(2026, 12, 8, 12, 0, 10, 0, time.UTC)
+	at := time.Now().UTC().Truncate(30 * time.Second).Add(10 * time.Second)
 	f.svc.now = func() time.Time { return at }
 	h, token, err := f.request(fence.CredentialTOTP)
 	if err != nil {

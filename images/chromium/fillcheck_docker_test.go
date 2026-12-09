@@ -308,7 +308,12 @@ func visibleTabsVisual(t *testing.T, b *browser, sock string, site *fillSite) {
 }
 
 // xdotoolFromStdin: what a fill would run to type a secret without it
-// showing in any process's arguments.
+// showing in any process's arguments, the locale it needs, and a newline
+// typed as Return. This is xdotool alone, without the keys
+// /input/secret binds first (secretEndpoint), so xdotool binds each
+// non-ASCII character for its press alone, and Chromium, reading the
+// change late, can drop one: the sample is short, and typed 150 ms apart
+// to give Chromium time.
 func xdotoolFromStdin(t *testing.T, b *browser, det *browsertest.Detector) {
 	focusRecorder(t, b, det)
 	typeStdin := func(text string, env ...string) error {
@@ -316,12 +321,10 @@ func xdotoolFromStdin(t *testing.T, b *browser, det *browsertest.Detector) {
 		for _, e := range env {
 			args = append(args, "-e", e)
 		}
-		// The delay /input/secret uses: 12 ms for ASCII; 50 ms with
-		// non-ASCII, which xdotool binds to a spare key for each
-		// character, and slow runners dropped some at 12 ms.
+		// 12 ms, /input/secret's, for ASCII; 150 ms with non-ASCII.
 		delay := "12"
 		if strings.IndexFunc(text, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
-			delay = "50"
+			delay = "150"
 		}
 		args = append(args, b.name, "xdotool", "type", "--clearmodifiers", "--delay", delay, "--file", "-")
 		cmd := exec.Command("docker", args...) //nolint:gosec // the test's own container
@@ -337,8 +340,9 @@ func xdotoolFromStdin(t *testing.T, b *browser, det *browsertest.Detector) {
 		b.input(t, "/input/key", `{"keys": "BackSpace", "pace": "instant"}`)
 		waitValue(t, det, "")
 	}
-	// Shifted ASCII symbols, non-ASCII, over 64 characters, no newline.
-	secret := `Pa$$w0rd!@#%^&*()_+{}|:"<>?~` + "`" + `-=[]\;',./ éüßñ€ 漢字 ПАРОЛЬ 0123456789abcdefghijklmnopqrstuvwxyz`
+	// Shifted ASCII symbols, a short non-ASCII sample, over 64
+	// characters, no newline.
+	secret := `Pa$$w0rd!@#%^&*()_+{}|:"<>?~` + "`" + `-=[]\;',./ é€Л 0123456789abcdefghijklmnopqrstuvwxyz`
 	start := time.Now()
 	if err := typeStdin(secret, "LC_ALL=C.UTF-8"); err != nil {
 		t.Fatalf("xdotool type --file - with a UTF-8 locale: %v", err)
@@ -385,13 +389,16 @@ func focusRecorder(t *testing.T, b *browser, det *browsertest.Detector) {
 }
 
 // secretEndpoint: the entrypoint's POST /input/secret replaces what the
-// focused field holds with the value, exactly, non-ASCII included, and
-// refuses a value with a line break before typing anything.
+// focused field holds with the value, exactly, non-ASCII included: 13
+// characters the keyboard map lacks, which the image's 13 spare keys
+// take at once, and 15, typed in two stretches. It refuses a value with
+// a line break before typing anything.
 func secretEndpoint(t *testing.T, b *browser, det *browsertest.Detector) {
 	focusRecorder(t, b, det)
 	b.input(t, "/input/type", `{"text": "left over", "pace": "instant"}`)
 	waitValue(t, det, "left over")
-	for _, secret := range []string{`Pa$$w0rd!@#%^&*()_+{}|:"<>?~-=[]\;',./`, "éüßñ€ 漢字 ПАРОЛЬ 0123456789"} {
+	const last = "éüßñ€ 漢字 ПАРОЛЬ αβ 0123456789"
+	for _, secret := range []string{`Pa$$w0rd!@#%^&*()_+{}|:"<>?~-=[]\;',./`, "éüßñ€ 漢字 ПАРОЛЬ 0123456789", last} {
 		body, _ := json.Marshal(map[string]string{"value": secret})
 		start := time.Now()
 		b.inputWithin(t, "/input/secret", string(body), 30*time.Second)
@@ -408,7 +415,7 @@ func secretEndpoint(t *testing.T, b *browser, det *browsertest.Detector) {
 		t.Errorf("a line break: %d %s", resp.StatusCode, msg)
 	}
 	time.Sleep(300 * time.Millisecond)
-	if v := det.Value(); v != "éüßñ€ 漢字 ПАРОЛЬ 0123456789" {
+	if v := det.Value(); v != last {
 		t.Errorf("a refused value changed the field: %q", v)
 	}
 }
