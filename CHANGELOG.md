@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.9.0
+
+**Before you update:**
+- The browser definition changed (`docker.Spec` 23: audio level endpoint for sound watches, managed policies silencing unsolicited network time and captive portal queries, Chromium isolated in its own network namespace, and Visual-mode pre-bound stdin secret typing), so browsers started by 0.8.x are closed gracefully on the first start of 0.9.0, logins kept, and start again under the new definition the next time they're used. Restart any browser still running on the old image so it picks up the new sandbox and policies.
+- **No going back to 0.8.x:** 0.9.0 adds database migrations for per-profile pace, Vaultwarden login links, the per-token vault-fills switch, standing approvals, and 30-day fill history; 0.8.x won't open the database afterwards. Back up `./data` first.
+
+**New**
+- **Vaultwarden credential and 2FA fills with per-use approval:** connect BrowserPier to a self-hosted Vaultwarden instance (Settings → Vault, using a dedicated account with a shared view-only collection), link one login item per profile (Edit → Login, automatically disabling Chromium's own password manager via a read-only policy mount), and allow chosen agent tokens to request fills via the per-token **May request logins from the vault** switch (off by default, configurable in Agents or via `browserpier token create -vault-fills` / `token set ID -vault-fills=true|false`).
+  - Agents call `POST /api/sessions/{id}/credential` or MCP `fill_credential` (`username`, `password`, or `totp`). BrowserPier verifies the page's origin, focused field classification, and form action without ever reading field values or exposing secrets to agents, logs, URLs, command lines, or raw CDP (raw CDP text frames and `/json/list` are scrubbed once a secret is filled, closing with `1009` over 64 MiB).
+  - Each use opens a server-worded credential approval (never link-only: requires at least the handoff PIN, or full sign-in if no PIN is set; opening the link never gives control) with **No**, **Allow once**, **Always**, and **I'll do it myself**.
+  - **Standing approvals (`Always`) and 30-day fill history:** scoped by token, profile, item, origin, path, field, and session mode; disabled on Full sign-in profiles and re-prompting items; TOTP **Always** requires a second confirmation; auto-revoked on token revoke, switch toggle-off, profile delete, item unlink/replace, or 90 days unused; manageable alongside the 30-day persistent fill history on each profile page.
+  - Visual-mode fills pre-bind non-ASCII characters in X11's keyboard map before piping each stretch to `xdotool type --file -` on stdin, with origin-change fill lockout until a person handles a handoff.
+- **Chromium network-namespace isolation:** Chromium now runs by default inside its own unprivileged user and network namespace with a dead-end `veth` interface and zero direct route out, receiving its proxy and CDP sockets over `SCM_RIGHTS` FD passing from the entrypoint (falling back with a visible warning on hosts that cannot create nested namespaces; includes `netns-check`).
+- **Watches Phase 2:** new `sound`, `silent`, `chooser_opened`, `download_finished`, and `element` watch conditions, `snapshot` event payloads (`snapshot: true`), and `watch.fired` webhook doorbell notifications.
+- **Structured data extraction (`extract`):** `POST /api/sessions/{id}/extract` and MCP `extract` read structured fields, lists, and attributes from the active tab in one call, fenced like all other page output.
+- **Encrypted cookie & localStorage export:** admin-only **Export cookies (JSON)** in a stopped profile's `⋯` menu writes an age-encrypted Playwright `storageState` archive (cookies plus offline LevelDB `localStorage`), matching the existing cookie import flow.
+- **Same-process iframes in page tools:** `snapshot`, `find`, `diff`, `wait_for`, `act`, and `page_content` now read and act inside same-process iframes (per-frame refs, per-frame isolated worlds, cross-frame hit testing, ancestor iframe visibility checks in `wait_for`, zero new CDP methods), while keeping cross-origin / out-of-process iframes as a single `(not read)` line.
+
+**Changed for people running BrowserPier**
+- **Refused local-network connections in Activity:** the profile page's Activity panel now lists recent private/LAN addresses refused by the browser's egress forwarder (pointing directly to **Edit settings → Let pages reach the local network**) plus a summary of always-blocked loopback/link-local/metadata hits, on demand and never exposed to agents.
+- **Per-profile default pace:** set a profile's default input pace (`human` or `instant`) in New/Edit profile.
+- **Recording player aligned with the activity log:** recordings now align with the profile's kept activity log runs.
+- **Quieter browser egress:** managed Chromium policies disable Chromium's unsolicited start-up network time query (`clients2.google.com/time/1/current`) and certificate-error captive portal probe (`connectivitycheck.gstatic.com/generate_204`).
+
+**Changed for agents**
+- **Fixed and popover controls prioritized in `snapshot`:** overlays, cookie banners, and open popovers appear first under `-- on top of the page --` before the rest of the viewport.
+- **Shadow DOM in `wait_for`:** `wait_for {text}` now searches inside open shadow roots.
+- **Ad-blocking improvements:** bare `@@||name^` exception lines are honoured when compiling blocklists, and `snapshot` appends a post-fence `N connections blocked` note when ad blocking is active and connections were refused.
+- **`login` field visibility:** `GET /api/profiles` and MCP `list_profiles` include linked login labels and available field booleans only for tokens with **May request logins from the vault** enabled (omitted completely otherwise).
+
+**Fixed & Maintenance**
+- Stabilized non-ASCII Visual-mode typing for vault secrets via `keymap.go` spare-key pre-binding and anchored `TestTOTPFillsAFreshCode` to the current TOTP window.
+- Enforced unique headings across the built-in docs site and fixed capture activity-log recording coverage.
+
 ## 0.8.0
 
 **Before you update:**
