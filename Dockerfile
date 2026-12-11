@@ -4,7 +4,7 @@
 
 # The docs site (site/), built once on the build platform: the binary
 # embeds it (internal/docs), so each version serves its own docs.
-FROM --platform=$BUILDPLATFORM node:26.13.1-alpine AS docs
+FROM --platform=$BUILDPLATFORM node:26.14.0-alpine AS docs
 WORKDIR /src/site
 COPY site/package.json site/package-lock.json ./
 RUN npm ci --no-audit --no-fund
