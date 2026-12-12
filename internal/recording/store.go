@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -16,8 +15,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/Oni-giri/browser-pier/internal/diskspace"
 )
 
 // Defaults and bounds of the admin's settings.
@@ -166,7 +166,7 @@ func NewStore(dir string, log *slog.Logger) *Store {
 		cat: map[string]map[string]*Index{}, pending: map[string]int64{}, writing: map[string]int{}, seq: map[string]int{},
 		drafts: map[*draft]struct{}{}}
 	s.SetLimits(DefaultLimits)
-	s.Free = func() (int64, error) { return diskFree(dir) }
+	s.Free = func() (int64, error) { return diskspace.Free(dir) }
 	return s
 }
 
@@ -188,23 +188,6 @@ func (s *Store) Run(ctx context.Context, every time.Duration) {
 		case <-t.C:
 			s.Sweep()
 		}
-	}
-}
-
-// diskFree is what the disk holding dir (or its nearest parent that
-// exists) has free.
-func diskFree(dir string) (int64, error) {
-	for {
-		var st syscall.Statfs_t
-		err := syscall.Statfs(dir, &st)
-		if err == nil {
-			return int64(st.Bavail) * int64(st.Bsize), nil //nolint:gosec,unconvert // block counts fit in int64
-		}
-		parent := path.Dir(dir)
-		if !errors.Is(err, syscall.ENOENT) || parent == dir {
-			return 0, err
-		}
-		dir = parent
 	}
 }
 
