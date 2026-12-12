@@ -51,6 +51,12 @@ func (f *fixture) treeGetCount() int {
 	return f.b.treeGets
 }
 
+func (f *fixture) chooserGetCount() int {
+	f.b.mu.Lock()
+	defer f.b.mu.Unlock()
+	return f.b.chooserGets
+}
+
 func TestOptionalJSONDecodingPageTools(t *testing.T) {
 	f := newHandlerFixture(t)
 	apiSess := f.start(f.all, "google", "api")
@@ -329,6 +335,49 @@ func TestOptionalJSONDecodingPageTools(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("idempotency_release", func(t *testing.T) {
+			f := newHandlerFixture(t)
+			apiSess := f.start(f.all, "google", "api")
+			for _, tc := range []struct {
+				name    string
+				callID  string
+				body    string
+				wantErr string
+			}{
+				{
+					name:    "malformed JSON",
+					callID:  "act-bad-json",
+					body:    `{`,
+					wantErr: "bad JSON: unexpected EOF",
+				},
+				{
+					name:    "one byte over 64 KiB",
+					callID:  "act-oversized",
+					body:    padBodyTo(t, validAct, (64<<10)+1),
+					wantErr: "body too large",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					r := f.sendHandler(f.mux, f.all, apiSess.ID, "act", tc.callID, tc.body)
+					if r.code != http.StatusBadRequest {
+						t.Fatalf("status = %d, want %d (raw %q)", r.code, http.StatusBadRequest, r.raw)
+					}
+					if r.body.Error != tc.wantErr {
+						t.Errorf("error = %q, want %q", r.body.Error, tc.wantErr)
+					}
+					if got := f.receipt(f.all, apiSess.ID, tc.callID); got != "" {
+						t.Errorf("receipt(%q) = %q, want empty (unrun call ID released)", tc.callID, got)
+					}
+					if got := f.chooserGetCount(); got != 0 {
+						t.Errorf("chooserGets = %d, want 0", got)
+					}
+					if got := f.methodCount(); got != 0 {
+						t.Errorf("CDP methodCount = %d, want 0", got)
+					}
+				})
+			}
+		})
 	})
 }
 

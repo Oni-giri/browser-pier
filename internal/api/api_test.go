@@ -1225,6 +1225,12 @@ func TestHandlerServeHTTPParityWithHTTPServer(t *testing.T) {
 			if rec.Body.String() != string(raw) {
 				t.Fatalf("ServeHTTP body = %q, HTTP body = %q", rec.Body.String(), string(raw))
 			}
+			if got, want := rec.Header().Get("Content-Type"), resp.Header.Get("Content-Type"); got != want {
+				t.Fatalf("ServeHTTP Content-Type = %q, HTTP Content-Type = %q", got, want)
+			}
+			if got, want := rec.Header().Get("Cache-Control"), resp.Header.Get("Cache-Control"); got != want {
+				t.Fatalf("ServeHTTP Cache-Control = %q, HTTP Cache-Control = %q", got, want)
+			}
 		})
 	}
 }

@@ -423,8 +423,8 @@ func BenchmarkStoreReserveUnderPressure(b *testing.B) {
 
 				b.ReportAllocs()
 				b.ResetTimer()
+				b.StopTimer()
 				for i := 0; i < b.N; i++ {
-					b.StopTimer()
 					victimID := seedRealVictimOnDisk(b, st, i)
 					b.StartTimer()
 

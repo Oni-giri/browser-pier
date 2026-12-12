@@ -256,7 +256,7 @@ func TestRealRoutesScrubFileNamesAndDownloadNotices(t *testing.T) {
 // A page tool's internal error may quote the page: it is logged with the
 // session's secrets hidden.
 func TestPageToolErrorsAreLoggedScrubbed(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	s := f.start(f.all, "google", "api")
 	if err := f.m.RegisterSecret(s.ID, filledSecret); err != nil {
 		t.Fatal(err)

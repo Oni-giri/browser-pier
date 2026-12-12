@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -83,6 +84,7 @@ func TestReconcileCreatedContainerAbortsSession(t *testing.T) {
 	if _, err := f.m.db.ExecContext(ctx, `UPDATE sessions SET state = ? WHERE id = ?`, Starting, s.ID); err != nil {
 		t.Fatal(err)
 	}
+	f.rt.Exit(s.ContainerID, 0)
 	f.rt.Mu.Lock()
 	f.rt.Containers[s.ContainerID].State = "created"
 	f.rt.Mu.Unlock()
@@ -169,6 +171,7 @@ func TestReconcileStoppingCurrentVsOutdatedSyncBoundary(t *testing.T) {
 
 		stopStarted := make(chan struct{})
 		allowStop := make(chan struct{})
+		unblockStop := sync.OnceFunc(func() { close(allowStop) })
 		var once sync.Once
 		f.rt.BeforeStop = func(id string) {
 			if id == s.ContainerID {
@@ -179,7 +182,15 @@ func TestReconcileStoppingCurrentVsOutdatedSyncBoundary(t *testing.T) {
 
 		m := f.manager()
 		done := make(chan error, 1)
-		go func() { done <- m.Reconcile(ctx) }()
+		go func() {
+			defer close(done)
+			done <- m.Reconcile(ctx)
+		}()
+		t.Cleanup(func() {
+			unblockStop()
+			for range done {
+			}
+		})
 
 		select {
 		case err := <-done:
@@ -187,16 +198,14 @@ func TestReconcileStoppingCurrentVsOutdatedSyncBoundary(t *testing.T) {
 				t.Fatalf("Reconcile = %v", err)
 			}
 		case <-time.After(3 * time.Second):
-			close(allowStop)
 			t.Fatal("Reconcile blocked on a current Stopping container; want async stopContainer")
 		}
 		select {
 		case <-stopStarted:
 		case <-time.After(3 * time.Second):
-			close(allowStop)
 			t.Fatal("async stopContainer never called rt.Stop")
 		}
-		close(allowStop)
+		unblockStop()
 		eventually(t, "current stopping session to end", func() bool {
 			return f.stored(s.ID).State == Stopped
 		})
@@ -216,6 +225,7 @@ func TestReconcileStoppingCurrentVsOutdatedSyncBoundary(t *testing.T) {
 
 		stopStarted := make(chan struct{})
 		allowStop := make(chan struct{})
+		unblockStop := sync.OnceFunc(func() { close(allowStop) })
 		var once sync.Once
 		f.rt.BeforeStop = func(id string) {
 			if id == s.ContainerID {
@@ -226,22 +236,28 @@ func TestReconcileStoppingCurrentVsOutdatedSyncBoundary(t *testing.T) {
 
 		m := f.manager()
 		done := make(chan error, 1)
-		go func() { done <- m.Reconcile(ctx) }()
+		go func() {
+			defer close(done)
+			done <- m.Reconcile(ctx)
+		}()
+		t.Cleanup(func() {
+			unblockStop()
+			for range done {
+			}
+		})
 
 		select {
 		case <-stopStarted:
 		case <-time.After(3 * time.Second):
-			close(allowStop)
 			t.Fatal("outdated Stopping container did not invoke rt.Stop")
 		}
 		select {
 		case err := <-done:
-			close(allowStop)
 			t.Fatalf("Reconcile returned (%v) before outdated Stopping container finished stopping", err)
 		case <-time.After(150 * time.Millisecond):
 		}
 
-		close(allowStop)
+		unblockStop()
 		select {
 		case err := <-done:
 			if err != nil {
@@ -468,7 +484,7 @@ func TestReconcileExactPhaseAndRecoveryOrdering(t *testing.T) {
 		mu.Unlock()
 	}
 
-	var googleLiftedAt atomic.Int64
+	var googleLiftedAt atomic.Pointer[time.Time]
 	makeMux := func(profile string) http.Handler {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -477,7 +493,8 @@ func TestReconcileExactPhaseAndRecoveryOrdering(t *testing.T) {
 		mux.HandleFunc("POST /input/release", func(w http.ResponseWriter, r *http.Request) {
 			if phaseOn.Load() {
 				if profile == "google" {
-					googleLiftedAt.Store(time.Now().UnixNano())
+					now := time.Now()
+					googleLiftedAt.Store(&now)
 					if m := mRef.Load(); m != nil {
 						if live, ok := m.Live("google"); !ok || live.State != NeedsHelp {
 							t.Errorf("during release, google state = %+v (%t), want NeedsHelp", live, ok)
@@ -502,7 +519,9 @@ func TestReconcileExactPhaseAndRecoveryOrdering(t *testing.T) {
 		mux.HandleFunc("DELETE /input/clipboard", func(w http.ResponseWriter, _ *http.Request) {
 			if phaseOn.Load() {
 				if profile == "google" {
-					if waited := time.Duration(time.Now().UnixNano() - googleLiftedAt.Load()); waited < clipboardSettle {
+					if lifted := googleLiftedAt.Load(); lifted == nil {
+						t.Error("clipboard cleared before release timestamp was recorded")
+					} else if waited := time.Since(*lifted); waited < clipboardSettle {
 						t.Errorf("clipboard cleared %v after release (< %v)", waited, clipboardSettle)
 					}
 					if m := mRef.Load(); m != nil {
@@ -747,11 +766,21 @@ func TestReconcileContextCancellation(t *testing.T) {
 		f := newFixture(t)
 		rec := newFakeRecorder()
 		f.m.SetRecorder(rec, recording.NewStore(filepath.Join(f.dir, "recordings"), slog.New(slog.DiscardHandler)))
+		marker := filepath.Join(f.dir, proxyTestDir, "marker")
+		if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		err := f.m.Reconcile(ctx)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Reconcile(canceled) with recStore = %v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("proxy test marker should remain after early return: %v", err)
 		}
 	})
 
