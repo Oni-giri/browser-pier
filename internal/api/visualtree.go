@@ -1,13 +1,10 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strings"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/sessions"
@@ -30,16 +27,8 @@ func (a *API) visualSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in visualtree.SnapshotIn
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "body too large")
+	if !readOptionalJSON(w, r, &in) {
 		return
-	}
-	if strings.TrimSpace(string(body)) != "" {
-		if err := decodeOne(bytes.NewReader(body), &in); err != nil {
-			writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
-			return
-		}
 	}
 	tok, _ := auth.TokenFromContext(r.Context())
 	out, err := a.tree.Snapshot(r.Context(), s, visualtree.Caller{TokenID: tok.ID, Agent: tok.Name}, in)

@@ -49,21 +49,7 @@ func (m *Manager) CaptureStream(ctx context.Context, profile string, handover bo
 	if handover {
 		u += "?handover=1"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	// The host is the profile's Unix socket; the path is fixed.
-	resp, err := controlClient(m.layout.ControlSocket(profile)).Do(req) //nolint:gosec // Unix socket and fixed path
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		// The status alone: the container's words don't go to the log.
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("capture stream: %d", resp.StatusCode)
-	}
-	return resp.Body, nil
+	return m.openControlStream(ctx, profile, u, "capture stream")
 }
 
 // CaptureVideoStream opens the profile's browser's video+audio capture stream
@@ -84,7 +70,11 @@ func (m *Manager) CaptureVideoStream(ctx context.Context, profile string, region
 	if enc := q.Encode(); enc != "" {
 		u += "?" + enc
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	return m.openControlStream(ctx, profile, u, "capture video stream")
+}
+
+func (m *Manager) openControlStream(ctx context.Context, profile, rawURL, errPrefix string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +86,7 @@ func (m *Manager) CaptureVideoStream(ctx context.Context, profile string, region
 	if resp.StatusCode != http.StatusOK {
 		// The status alone: the container's words don't go to the log.
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("capture video stream: %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s: %d", errPrefix, resp.StatusCode)
 	}
 	return resp.Body, nil
 }

@@ -322,6 +322,7 @@ func (b *browser) checkLeaks(r *http.Request) {
 
 type fixture struct {
 	t        *testing.T
+	mux      http.Handler
 	srv      *httptest.Server
 	m        *sessions.Manager
 	rt       *sessionstest.FakeRuntime
@@ -336,14 +337,14 @@ type fixture struct {
 	db       *sql.DB
 }
 
-func newFixture(t *testing.T) *fixture {
+func newHandlerFixture(t *testing.T) *fixture {
 	t.Helper()
-	return newFixtureLogging(t, slog.New(slog.DiscardHandler))
+	return newHandlerFixtureLogging(t, slog.New(slog.DiscardHandler))
 }
 
-// newFixtureLogging is newFixture, with the manager and the API logging
-// to log.
-func newFixtureLogging(t *testing.T, log *slog.Logger) *fixture {
+// newHandlerFixtureLogging builds the API and its registered mux without
+// starting a loopback HTTP listener.
+func newHandlerFixtureLogging(t *testing.T, log *slog.Logger) *fixture {
 	t.Helper()
 	ctx := context.Background()
 	dir, err := os.MkdirTemp("", "bp")
@@ -389,30 +390,61 @@ func newFixtureLogging(t *testing.T, log *slog.Logger) *fixture {
 	a.SetHandoffs(f.handoffs)
 	a.Register(mux)
 	f.api = a
-	f.srv = httptest.NewServer(mux)
+	f.mux = mux
+	return f
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	return newFixtureLogging(t, slog.New(slog.DiscardHandler))
+}
+
+// newFixtureLogging is newFixture, with the manager and the API logging
+// to log.
+func newFixtureLogging(t *testing.T, log *slog.Logger) *fixture {
+	t.Helper()
+	f := newHandlerFixtureLogging(t, log)
+	f.srv = httptest.NewServer(f.mux)
 	t.Cleanup(f.srv.Close)
 	return f
 }
 
 // call makes an API request and decodes a JSON answer into out (if not nil).
+// On a handler-only fixture (f.srv == nil), it dispatches directly against
+// f.mux without opening a network listener.
 func (f *fixture) call(token, method, path, body string, out any) int {
 	f.t.Helper()
-	req, _ := http.NewRequest(method, f.srv.URL+path, strings.NewReader(body))
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	var (
+		code int
+		raw  []byte
+	)
+	if f.srv == nil {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		f.mux.ServeHTTP(rec, req)
+		code, raw = rec.Code, rec.Body.Bytes()
+	} else {
+		req, _ := http.NewRequest(method, f.srv.URL+path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ = io.ReadAll(resp.Body)
+		code = resp.StatusCode
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
-			f.t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, raw)
+			f.t.Fatalf("%s %s: %d %s", method, path, code, raw)
 		}
 	}
-	return resp.StatusCode
+	return code
 }
 
 func (f *fixture) start(token, profile, mode string) sessionJSON {
@@ -442,7 +474,10 @@ func (f *fixture) ticket(token, sessionID string) string {
 }
 
 func TestEveryRouteNeedsAToken(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
+	if f.srv != nil {
+		t.Fatal("handler fixture unexpectedly started an HTTP listener")
+	}
 	for _, r := range [][2]string{
 		{"GET", "/api/profiles"}, {"POST", "/api/profiles"}, {"POST", "/api/sessions"}, {"GET", "/api/sessions"},
 		{"GET", "/api/sessions/x"}, {"DELETE", "/api/sessions/x"}, {"GET", "/api/sessions/x/screenshot"},
@@ -455,7 +490,7 @@ func TestEveryRouteNeedsAToken(t *testing.T) {
 }
 
 func TestProfiles(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	var list struct{ Profiles []profileJSON }
 	f.call(f.all, http.MethodGet, "/api/profiles", "", &list)
 	if len(list.Profiles) != 2 || list.Profiles[0].Status != "stopped" {
@@ -1100,5 +1135,116 @@ func TestNoRoomMessageCountsAnonymousImportAsOther(t *testing.T) {
 	msg := noRoomMessage(err, auth.Token{AllProfiles: true})
 	if !strings.Contains(msg, "yours: google") || !strings.Contains(msg, "and 1 more") {
 		t.Fatalf("noRoomMessage = %q, want google in yours and anonymous import counted under others", msg)
+	}
+}
+
+// TestHandlerServeHTTPParityWithHTTPServer verifies that invoking the
+// registered API handler directly through ServeHTTP exercises the same
+// middleware and yields the same status and body as an HTTP round trip.
+func TestHandlerServeHTTPParityWithHTTPServer(t *testing.T) {
+	f := newFixture(t)
+	cases := []struct {
+		name    string
+		token   string
+		method  string
+		path    string
+		body    string
+		headers map[string]string
+	}{
+		{
+			name:   "missing token refused",
+			method: http.MethodGet,
+			path:   "/api/profiles",
+		},
+		{
+			name:   "list profiles",
+			token:  f.all,
+			method: http.MethodGet,
+			path:   "/api/profiles",
+		},
+		{
+			name:    "call id refused on non-covered route",
+			token:   f.all,
+			method:  http.MethodPost,
+			path:    "/api/sessions/nope/snapshot",
+			body:    `{}`,
+			headers: map[string]string{IdempotencyHeader: "buy-1"},
+		},
+		{
+			name:    "invalid call id refused",
+			token:   f.all,
+			method:  http.MethodPost,
+			path:    "/api/sessions/nope/click",
+			body:    `{"x": 1, "y": 2}`,
+			headers: map[string]string{IdempotencyHeader: "a/b"},
+		},
+		{
+			name:   "optional json missing session before oversized body",
+			token:  f.all,
+			method: http.MethodPost,
+			path:   "/api/sessions/nope/snapshot",
+			body:   strings.Repeat(" ", (64<<10)+1),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recReq := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.token != "" {
+				recReq.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			for k, v := range tc.headers {
+				recReq.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			f.mux.ServeHTTP(rec, recReq)
+
+			httpReq, err := http.NewRequest(tc.method, f.srv.URL+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.token != "" {
+				httpReq.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			for k, v := range tc.headers {
+				httpReq.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(httpReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if rec.Code != resp.StatusCode {
+				t.Fatalf("ServeHTTP status = %d, HTTP status = %d (ServeHTTP=%q, HTTP=%q)", rec.Code, resp.StatusCode, rec.Body.String(), string(raw))
+			}
+			if rec.Body.String() != string(raw) {
+				t.Fatalf("ServeHTTP body = %q, HTTP body = %q", rec.Body.String(), string(raw))
+			}
+			if got, want := rec.Header().Get("Content-Type"), resp.Header.Get("Content-Type"); got != want {
+				t.Fatalf("ServeHTTP Content-Type = %q, HTTP Content-Type = %q", got, want)
+			}
+			if got, want := rec.Header().Get("Cache-Control"), resp.Header.Get("Cache-Control"); got != want {
+				t.Fatalf("ServeHTTP Cache-Control = %q, HTTP Cache-Control = %q", got, want)
+			}
+		})
+	}
+}
+
+func TestHandlerFixtureDoesNotBindListener(t *testing.T) {
+	f := newHandlerFixture(t)
+	if f.srv != nil {
+		t.Fatal("newHandlerFixture started an HTTP listener")
+	}
+	if f.mux == nil {
+		t.Fatal("newHandlerFixture left mux nil")
+	}
+	var list struct{ Profiles []profileJSON }
+	if code := f.call(f.all, http.MethodGet, "/api/profiles", "", &list); code != http.StatusOK || len(list.Profiles) != 2 {
+		t.Fatalf("GET /api/profiles via handler fixture: %d %+v", code, list.Profiles)
 	}
 }

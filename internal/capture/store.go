@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -16,8 +15,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/Oni-giri/browser-pier/internal/diskspace"
 )
 
 // Default limits and bounds for capture storage.
@@ -190,7 +190,7 @@ func NewStore(dir string, log *slog.Logger) *Store {
 		seq:         map[string]int{},
 	}
 	s.SetLimits(DefaultLimits)
-	s.Free = func() (int64, error) { return diskFree(dir) }
+	s.Free = func() (int64, error) { return diskspace.Free(dir) }
 	return s
 }
 
@@ -226,21 +226,6 @@ func (s *Store) Run(ctx context.Context, interval time.Duration) {
 		case <-t.C:
 			s.Sweep()
 		}
-	}
-}
-
-func diskFree(dir string) (int64, error) {
-	for {
-		var st syscall.Statfs_t
-		err := syscall.Statfs(dir, &st)
-		if err == nil {
-			return int64(st.Bavail) * int64(st.Bsize), nil //nolint:gosec,unconvert // block counts fit in int64
-		}
-		parent := path.Dir(dir)
-		if !errors.Is(err, syscall.ENOENT) || parent == dir {
-			return 0, err
-		}
-		dir = parent
 	}
 }
 

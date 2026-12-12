@@ -29,7 +29,7 @@ func TestAnInputWaitsForALookToLetGo(t *testing.T) {
 			"the caller goes": {http.StatusConflict, "the caller went away before the input began"},
 		} {
 			t.Run(route+"/"+how, func(t *testing.T) {
-				f := newFixture(t)
+				f := newHandlerFixture(t)
 				ctx := context.Background()
 				s := f.start(f.all, "google", "visual")
 				tok, secret, err := f.tokens.Create(ctx, "agent", true, nil)
@@ -49,7 +49,7 @@ func TestAnInputWaitsForALookToLetGo(t *testing.T) {
 				answered := make(chan struct{})
 				go func() {
 					defer close(answered)
-					f.srv.Config.Handler.ServeHTTP(rec, req)
+					f.mux.ServeHTTP(rec, req)
 				}()
 				select {
 				case <-p.Ctx.Done():
@@ -117,7 +117,7 @@ func TestAnInputWaitsForALookToLetGo(t *testing.T) {
 // What each reason that an input couldn't start answers.
 func TestWhatARefusedInputAnswers(t *testing.T) {
 	const person = "a person has this browser (live view or a handoff); wait until they hand it back"
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	for _, c := range []struct {
 		err   error
 		code  int

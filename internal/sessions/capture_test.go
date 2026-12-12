@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1401,4 +1402,424 @@ func TestCaptureVideoStreamQueryParams(t *testing.T) {
 	if gotQuery != "" {
 		t.Fatalf("whole-screen GET /video query = %q, want empty", gotQuery)
 	}
+}
+
+func TestCaptureControlStreamLifecycle(t *testing.T) {
+	type streamOp struct {
+		name      string
+		errPrefix string
+		open      func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error)
+	}
+	signal := func(ch chan struct{}) {
+		if ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	t.Run("success streams payload and caller close terminates server stream", func(t *testing.T) {
+		f, _, _, _, _ := captureFixture(t, true)
+
+		var (
+			mu          sync.Mutex
+			gotMethod   string
+			gotURI      string
+			closedCh    chan struct{}
+			sendPayload []byte
+		)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		streamHandler := func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotMethod = r.Method
+			gotURI = r.URL.RequestURI()
+			doneCh := closedCh
+			payload := sendPayload
+			mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Hold the stream open until the client closes its ReadCloser.
+			<-r.Context().Done()
+			signal(doneCh)
+		}
+		mux.HandleFunc("GET /audio", streamHandler)
+		mux.HandleFunc("GET /video", streamHandler)
+		f.rt.Control = mux
+		s := f.start(f.m)
+		t.Cleanup(func() { _, _ = f.m.Stop(context.Background(), s.ID) })
+
+		cases := []struct {
+			name    string
+			payload string
+			wantURI string
+			open    func(ctx context.Context) (io.ReadCloser, error)
+		}{
+			{
+				name:    "audio handover=false",
+				payload: "audio-chunk-1",
+				wantURI: "/audio",
+				open: func(ctx context.Context) (io.ReadCloser, error) {
+					return f.m.CaptureStream(ctx, "google", false)
+				},
+			},
+			{
+				name:    "audio handover=true",
+				payload: "audio-chunk-2",
+				wantURI: "/audio?handover=1",
+				open: func(ctx context.Context) (io.ReadCloser, error) {
+					return f.m.CaptureStream(ctx, "google", true)
+				},
+			},
+			{
+				name:    "video handover=false region=nil",
+				payload: "video-chunk-1",
+				wantURI: "/video",
+				open: func(ctx context.Context) (io.ReadCloser, error) {
+					return f.m.CaptureVideoStream(ctx, "google", nil, false)
+				},
+			},
+			{
+				name:    "video handover=true region=nil",
+				payload: "video-chunk-2",
+				wantURI: "/video?handover=1",
+				open: func(ctx context.Context) (io.ReadCloser, error) {
+					return f.m.CaptureVideoStream(ctx, "google", nil, true)
+				},
+			},
+			{
+				name:    "video handover=false with region",
+				payload: "video-chunk-3",
+				wantURI: "/video?h=200&w=300&x=10&y=20",
+				open: func(ctx context.Context) (io.ReadCloser, error) {
+					return f.m.CaptureVideoStream(ctx, "google", &capture.Region{X: 10, Y: 20, W: 300, H: 200}, false)
+				},
+			},
+			{
+				name:    "video handover=true with region",
+				payload: "video-chunk-4",
+				wantURI: "/video?h=200&handover=1&w=300&x=10&y=20",
+				open: func(ctx context.Context) (io.ReadCloser, error) {
+					return f.m.CaptureVideoStream(ctx, "google", &capture.Region{X: 10, Y: 20, W: 300, H: 200}, true)
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doneCh := make(chan struct{}, 1)
+				mu.Lock()
+				closedCh = doneCh
+				sendPayload = []byte(tc.payload)
+				gotMethod = ""
+				gotURI = ""
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					closedCh = nil
+					mu.Unlock()
+				}()
+
+				rc, err := tc.open(context.Background())
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				if rc == nil {
+					t.Fatal("open returned nil ReadCloser on 200")
+				}
+
+				buf := make([]byte, len(tc.payload))
+				if _, err := io.ReadFull(rc, buf); err != nil {
+					_ = rc.Close()
+					t.Fatalf("ReadFull: %v", err)
+				}
+				if string(buf) != tc.payload {
+					_ = rc.Close()
+					t.Fatalf("payload = %q, want %q", buf, tc.payload)
+				}
+
+				if err := rc.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				select {
+				case <-doneCh:
+				case <-time.After(3 * time.Second):
+					t.Fatal("server did not observe stream close after caller closed ReadCloser")
+				}
+
+				mu.Lock()
+				method, uri := gotMethod, gotURI
+				mu.Unlock()
+				if method != http.MethodGet {
+					t.Fatalf("method = %q, want GET", method)
+				}
+				if uri != tc.wantURI {
+					t.Fatalf("request URI = %q, want %q", uri, tc.wantURI)
+				}
+			})
+		}
+	})
+
+	t.Run("non-200 returns status-only error without leaking body and closes body promptly", func(t *testing.T) {
+		f, _, _, _, _ := captureFixture(t, true)
+
+		const secretBody = "container-internal-secret-error-payload"
+
+		var (
+			mu         sync.Mutex
+			statusCode int
+			closedCh   chan struct{}
+		)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		errHandler := func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			code := statusCode
+			doneCh := closedCh
+			mu.Unlock()
+
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(secretBody))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Wait for the client to close the failed response body (and socket).
+			<-r.Context().Done()
+			signal(doneCh)
+		}
+		mux.HandleFunc("GET /audio", errHandler)
+		mux.HandleFunc("GET /video", errHandler)
+		f.rt.Control = mux
+		s := f.start(f.m)
+		t.Cleanup(func() { _, _ = f.m.Stop(context.Background(), s.ID) })
+
+		ops := []streamOp{
+			{
+				name:      "audio",
+				errPrefix: "capture stream",
+				open: func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error) {
+					return m.CaptureStream(ctx, profile, false)
+				},
+			},
+			{
+				name:      "video",
+				errPrefix: "capture video stream",
+				open: func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error) {
+					return m.CaptureVideoStream(ctx, profile, &capture.Region{X: 0, Y: 0, W: 100, H: 100}, true)
+				},
+			},
+		}
+
+		for _, op := range ops {
+			for _, code := range []int{http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+				t.Run(fmt.Sprintf("%s/%d", op.name, code), func(t *testing.T) {
+					doneCh := make(chan struct{}, 1)
+					mu.Lock()
+					statusCode = code
+					closedCh = doneCh
+					mu.Unlock()
+					defer func() {
+						mu.Lock()
+						closedCh = nil
+						mu.Unlock()
+					}()
+
+					rc, err := op.open(context.Background(), f.m, "google")
+					if rc != nil {
+						_ = rc.Close()
+						t.Fatalf("expected nil ReadCloser on status %d", code)
+					}
+					wantErr := fmt.Sprintf("%s: %d", op.errPrefix, code)
+					if err == nil || err.Error() != wantErr {
+						t.Fatalf("err = %v, want %q", err, wantErr)
+					}
+					if strings.Contains(err.Error(), secretBody) {
+						t.Fatalf("error leaked container response body: %q", err.Error())
+					}
+
+					select {
+					case <-doneCh:
+					case <-time.After(3 * time.Second):
+						t.Fatalf("server did not observe response body closure on status %d", code)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("transport failure on missing or closed control socket", func(t *testing.T) {
+		f, _, _, _, _ := captureFixture(t, true)
+
+		ops := []streamOp{
+			{
+				name: "audio",
+				open: func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error) {
+					return m.CaptureStream(ctx, profile, false)
+				},
+			},
+			{
+				name: "video",
+				open: func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error) {
+					return m.CaptureVideoStream(ctx, profile, nil, false)
+				},
+			},
+		}
+
+		// Missing socket (session never started).
+		for _, op := range ops {
+			rc, err := op.open(context.Background(), f.m, "google")
+			if rc != nil {
+				_ = rc.Close()
+				t.Fatalf("%s missing socket: expected nil ReadCloser", op.name)
+			}
+			if err == nil {
+				t.Fatalf("%s missing socket: expected transport error", op.name)
+			}
+		}
+
+		// Closed socket after session stops.
+		s := f.start(f.m)
+		if _, err := f.m.Stop(context.Background(), s.ID); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		for _, op := range ops {
+			rc, err := op.open(context.Background(), f.m, "google")
+			if rc != nil {
+				_ = rc.Close()
+				t.Fatalf("%s closed socket: expected nil ReadCloser", op.name)
+			}
+			if err == nil {
+				t.Fatalf("%s closed socket: expected transport error", op.name)
+			}
+		}
+	})
+
+	t.Run("context cancellation before dial and while waiting for headers", func(t *testing.T) {
+		f, _, _, _, _ := captureFixture(t, true)
+
+		var (
+			mu        sync.Mutex
+			enteredCh chan struct{}
+			leftCh    chan struct{}
+			hits      atomic.Int32
+		)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+		blockHandler := func(_ http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			mu.Lock()
+			entered := enteredCh
+			left := leftCh
+			mu.Unlock()
+			signal(entered)
+			<-r.Context().Done()
+			signal(left)
+		}
+		mux.HandleFunc("GET /audio", blockHandler)
+		mux.HandleFunc("GET /video", blockHandler)
+		f.rt.Control = mux
+		s := f.start(f.m)
+		t.Cleanup(func() { _, _ = f.m.Stop(context.Background(), s.ID) })
+
+		ops := []streamOp{
+			{
+				name: "audio",
+				open: func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error) {
+					return m.CaptureStream(ctx, profile, false)
+				},
+			},
+			{
+				name: "video",
+				open: func(ctx context.Context, m *Manager, profile string) (io.ReadCloser, error) {
+					return m.CaptureVideoStream(ctx, profile, nil, true)
+				},
+			},
+		}
+
+		for _, op := range ops {
+			t.Run(op.name+"/pre-cancelled", func(t *testing.T) {
+				hits.Store(0)
+				mu.Lock()
+				enteredCh = nil
+				leftCh = nil
+				mu.Unlock()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				rc, err := op.open(ctx, f.m, "google")
+				if rc != nil {
+					_ = rc.Close()
+					t.Fatal("expected nil ReadCloser for pre-cancelled context")
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v, want context.Canceled", err)
+				}
+				if got := hits.Load(); got != 0 {
+					t.Fatalf("handler hits = %d for pre-cancelled context, want 0", got)
+				}
+			})
+
+			t.Run(op.name+"/cancelled-waiting-for-headers", func(t *testing.T) {
+				entered := make(chan struct{}, 1)
+				left := make(chan struct{}, 1)
+				mu.Lock()
+				enteredCh = entered
+				leftCh = left
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					enteredCh = nil
+					leftCh = nil
+					mu.Unlock()
+				}()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				type result struct {
+					rc  io.ReadCloser
+					err error
+				}
+				resCh := make(chan result, 1)
+				go func() {
+					rc, err := op.open(ctx, f.m, "google")
+					resCh <- result{rc: rc, err: err}
+				}()
+
+				select {
+				case <-entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("handler was not entered")
+				}
+
+				cancel()
+
+				select {
+				case res := <-resCh:
+					if res.rc != nil {
+						_ = res.rc.Close()
+						t.Fatal("expected nil ReadCloser after cancellation")
+					}
+					if !errors.Is(res.err, context.Canceled) {
+						t.Fatalf("err = %v, want context.Canceled", res.err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("call did not return promptly after context cancellation")
+				}
+
+				select {
+				case <-left:
+				case <-time.After(3 * time.Second):
+					t.Fatal("server handler did not observe request cancellation")
+				}
+			})
+		}
+	})
 }

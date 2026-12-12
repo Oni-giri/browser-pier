@@ -150,7 +150,7 @@ func TestTheAgentsHostNeverReachesTheWebhook(t *testing.T) {
 // tool is about it. A watch may ask to ring it, and is told only whether
 // the admin's switch for watches is on (webhook_active).
 func TestNoAgentRouteTouchesTheWebhook(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	routes := routeRecorder{}
 	f.api.Register(routes)
 	for p := range routes {

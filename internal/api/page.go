@@ -1,12 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net/http"
-	"strings"
 
 	"github.com/Oni-giri/browser-pier/internal/auth"
 	"github.com/Oni-giri/browser-pier/internal/pagetools"
@@ -52,16 +49,8 @@ func pageToolWith[In any](a *API, f pageFunc[In], notice bool) http.HandlerFunc 
 			return
 		}
 		var in In
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "body too large")
+		if !readOptionalJSON(w, r, &in) {
 			return
-		}
-		if strings.TrimSpace(string(body)) != "" {
-			if err := decodeOne(bytes.NewReader(body), &in); err != nil {
-				writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
-				return
-			}
 		}
 		tok, _ := auth.TokenFromContext(r.Context())
 		out, err := f(a.tools, r.Context(), s, pagetools.Caller{TokenID: tok.ID, Agent: tok.Name}, in)

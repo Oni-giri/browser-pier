@@ -1032,6 +1032,25 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
+// readOptionalJSON reads an optional JSON request body of at most 64 KiB
+// into v, leaving v unchanged when the body is absent, empty, or white
+// space only.
+func readOptionalJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "body too large")
+		return false
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return true
+	}
+	if err := decodeOne(bytes.NewReader(body), v); err != nil {
+		writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
+		return false
+	}
+	return true
+}
+
 // decodeOne reads exactly one JSON value into v, refusing unknown fields
 // and anything after the value but white space: a valid action followed
 // by a stray "}" is refused, not run (PROJ-156: running it would take its

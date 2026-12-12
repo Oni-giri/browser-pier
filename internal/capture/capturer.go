@@ -1198,10 +1198,254 @@ func (c *Capturer) finalize(ac *activeCapture) {
 	close(ac.done)
 }
 
+type streamLimits struct {
+	videoDial      VideoDialer
+	maxPage        int
+	maxPerMin      int64
+	maxSegBytes    int64
+	maxCapBytes    int64
+	maxMP4PerMin   int64
+	maxMP4SegBytes int64
+	maxMP4CapBytes int64
+	maxSegs        int
+	segsPerMin     int
+	retryAfter     time.Duration
+}
+
+func (c *Capturer) snapshotStreamLimits() streamLimits {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return streamLimits{
+		videoDial:      c.videoDial,
+		maxPage:        c.maxPageBytes,
+		maxPerMin:      c.maxPerMinute,
+		maxSegBytes:    c.maxSegmentBytes,
+		maxCapBytes:    c.maxCaptureBytes,
+		maxMP4PerMin:   c.maxMP4PerMinute,
+		maxMP4SegBytes: c.maxMP4SegmentBytes,
+		maxMP4CapBytes: c.maxMP4CaptureBytes,
+		maxSegs:        c.maxSegments,
+		segsPerMin:     c.segsPerMinute,
+		retryAfter:     c.retryAfter,
+	}
+}
+
+type streamPhase int
+
+const (
+	streamPhaseDial streamPhase = iota
+	streamPhaseHeader
+	streamPhaseRead
+)
+
+// streamSignals captures the gate, cancellation, and rollover state observed
+// when a stream operation fails or yields a frame.
+type streamSignals struct {
+	gateOpen     bool
+	jobCanceled  bool
+	rolledOver   bool
+	peerCanceled bool
+}
+
+// captureStreamSignals reads cancellation flags before rollover and gate state
+// so any write-then-cancel pair (SetGate/requestStop, overlap/hard-end timers,
+// checkClockRollover) is observed consistently under Go's memory model.
+func captureStreamSignals(ac *activeCapture, job *streamJob, jobCtx, segCtx context.Context) streamSignals {
+	jobCanceled := jobCtx.Err() != nil
+	peerCanceled := segCtx != nil && segCtx.Err() != nil
+	rolledOver := job.rolledOver.Load()
+	gateOpen := ac.accept(job.epoch)
+	return streamSignals{
+		gateOpen:     gateOpen,
+		jobCanceled:  jobCanceled,
+		rolledOver:   rolledOver,
+		peerCanceled: peerCanceled,
+	}
+}
+
+type streamErrAction struct {
+	res        trackResult
+	cancelPeer bool
+	warn       bool
+	gapWhy     Reason
+}
+
+// classifyStreamError maps a dial, header, or read error together with
+// concurrent gate, rollover, and cancellation signals to its stream outcome,
+// retry backoff, warning flag, gap reason, and peer-cancellation decision.
+func classifyStreamError(phase streamPhase, sig streamSignals, err error, retryAfter time.Duration) streamErrAction {
+	switch phase {
+	case streamPhaseDial:
+		switch {
+		case !sig.gateOpen || sig.jobCanceled:
+			return streamErrAction{res: trackResult{outcome: outGateClosed}}
+		case sig.rolledOver:
+			return streamErrAction{res: trackResult{outcome: outRolledOver}}
+		case sig.peerCanceled:
+			return streamErrAction{res: trackResult{outcome: outGateClosed}}
+		default:
+			return streamErrAction{
+				res:        trackResult{outcome: outDialFailed, err: err},
+				cancelPeer: true,
+			}
+		}
+	case streamPhaseHeader:
+		switch {
+		case !sig.gateOpen || sig.jobCanceled:
+			return streamErrAction{res: trackResult{outcome: outGateClosed}}
+		case sig.rolledOver:
+			return streamErrAction{res: trackResult{outcome: outRolledOver}}
+		case sig.peerCanceled:
+			return streamErrAction{res: trackResult{outcome: outGateClosed}}
+		default:
+			return streamErrAction{
+				res:        trackResult{outcome: outBadStream, err: err, backoff: retryAfter},
+				cancelPeer: true,
+				warn:       true,
+			}
+		}
+	default: // streamPhaseRead
+		switch {
+		case !sig.gateOpen:
+			return streamErrAction{res: trackResult{outcome: outGateClosed}}
+		case sig.rolledOver:
+			return streamErrAction{res: trackResult{outcome: outRolledOver}}
+		case sig.jobCanceled || sig.peerCanceled:
+			return streamErrAction{res: trackResult{outcome: outGateClosed}}
+		case errors.Is(err, io.EOF):
+			return streamErrAction{
+				res:        trackResult{outcome: outEOF, backoff: retryAfter},
+				cancelPeer: true,
+				gapWhy:     Lost,
+			}
+		default:
+			return streamErrAction{
+				res:        trackResult{outcome: outBadStream, err: err, backoff: retryAfter},
+				cancelPeer: true,
+				warn:       true,
+				gapWhy:     Lost,
+			}
+		}
+	}
+}
+
+// classifyPostReadStop reports whether a newly read media unit must be dropped
+// without writing because the gate closed, rollover completed, or the paired
+// worker canceled the segment.
+func classifyPostReadStop(sig streamSignals) (streamOutcome, bool) {
+	switch {
+	case !sig.gateOpen:
+		return outGateClosed, true
+	case sig.rolledOver:
+		return outRolledOver, true
+	case sig.peerCanceled:
+		return outGateClosed, true
+	default:
+		return 0, false
+	}
+}
+
+// segmentRollover owns a single segment's planned-rollover and hard-end timers.
+// Callers synchronize startLocked and stopLocked (single goroutine in runStream,
+// pairedSegmentState.mu in runVideoStream); trigger is lock-free.
+type segmentRollover struct {
+	segLen        time.Duration
+	overlap       time.Duration
+	sent          atomic.Bool
+	rolloverTimer Timer
+	hardEndTimer  Timer
+}
+
+func (r *segmentRollover) trigger(ac *activeCapture, job *streamJob) {
+	if r.sent.CompareAndSwap(false, true) {
+		if ac.accept(job.epoch) {
+			select {
+			case ac.events <- streamEvent{kind: evRollover, streamID: job.id, epoch: job.epoch}:
+			default:
+			}
+		}
+	}
+}
+
+func (r *segmentRollover) startLocked(c *Capturer, ac *activeCapture, job *streamJob) {
+	hardEnd := func() {
+		job.rolledOver.Store(true)
+		job.cancel()
+	}
+	if r.overlap > 0 {
+		r.rolloverTimer = c.afterFunc(r.segLen-r.overlap, func() {
+			r.trigger(ac, job)
+		})
+		r.hardEndTimer = c.afterFunc(r.segLen+r.overlap, hardEnd)
+	} else {
+		r.hardEndTimer = c.afterFunc(r.segLen, hardEnd)
+	}
+}
+
+func (r *segmentRollover) stopLocked() {
+	if r.rolloverTimer != nil {
+		r.rolloverTimer.Stop()
+		r.rolloverTimer = nil
+	}
+	if r.hardEndTimer != nil {
+		r.hardEndTimer.Stop()
+		r.hardEndTimer = nil
+	}
+}
+
+func (r *segmentRollover) checkElapsed(elapsed time.Duration, ac *activeCapture, job *streamJob) bool {
+	if r.overlap > 0 && elapsed >= r.segLen-r.overlap {
+		r.trigger(ac, job)
+	}
+	return elapsed >= r.segLen+r.overlap || (r.overlap == 0 && elapsed >= r.segLen)
+}
+
+func (c *Capturer) checkAudioCaps(ac *activeCapture, lim streamLimits, existingBytes, addBytes int64, at time.Time, firstPage, checkMaxSegs bool) (trackResult, Reason, bool) {
+	if existingBytes+addBytes > lim.maxSegBytes {
+		if firstPage {
+			c.warnOnce(ac, "segment-cap", "audio page exceeds segment cap")
+		} else {
+			c.warnOnce(ac, "segment-cap", "capture segment reached max byte cap")
+		}
+		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, Lost, false
+	}
+	ac.mu.Lock()
+	okCap := ac.checkCaptureCapsLocked(addBytes, lim.maxCapBytes, checkMaxSegs, lim.maxSegs)
+	ac.mu.Unlock()
+	if !okCap {
+		return trackResult{outcome: outLimit}, "", false
+	}
+	if !ac.countMinute(at, addBytes, lim.maxPerMin, firstPage, lim.segsPerMin) {
+		c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
+		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, Lost, false
+	}
+	return trackResult{}, "", true
+}
+
+func (c *Capturer) checkVideoCaps(ac *activeCapture, lim streamLimits, existingBytes, addBytes int64, at time.Time, firstFrag bool) (trackResult, bool) {
+	if existingBytes+addBytes > lim.maxMP4SegBytes {
+		if firstFrag {
+			c.warnOnce(ac, "video-segment-cap", "video fragment exceeds segment cap")
+		} else {
+			c.warnOnce(ac, "video-segment-cap", "video capture segment reached max byte cap")
+		}
+		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, false
+	}
+	ac.mu.Lock()
+	okCap := ac.checkVideoCaptureCapsLocked(addBytes, lim.maxMP4CapBytes, false, lim.maxSegs)
+	ac.mu.Unlock()
+	if !okCap {
+		return trackResult{outcome: outLimit}, false
+	}
+	if !ac.countVideoMinute(at, addBytes, lim.maxMP4PerMin) {
+		c.warnOnce(ac, "video-minute-cap", "video stream exceeded per-minute rate cap")
+		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, false
+	}
+	return trackResult{}, true
+}
+
 func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *streamJob) {
-	outcome := outGateClosed
-	var retErr error
-	var retBackoff time.Duration
+	res := trackResult{outcome: outGateClosed}
 	hadDraft := false
 
 	defer func() {
@@ -1213,71 +1457,42 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 			kind:     evDone,
 			streamID: job.id,
 			epoch:    job.epoch,
-			outcome:  outcome,
-			err:      retErr,
+			outcome:  res.outcome,
+			err:      res.err,
 			hadDraft: hadDraft,
-			backoff:  retBackoff,
+			backoff:  res.backoff,
 		}
 	}()
 
 	body, err := c.dial(ctx, ac.profile, job.handover)
 	if err != nil {
-		if ctx.Err() != nil {
-			outcome = outGateClosed
-			return
-		}
-		outcome = outDialFailed
-		retErr = err
+		res = classifyStreamError(streamPhaseDial, captureStreamSignals(ac, job, ctx, nil), err, 0).res
 		return
 	}
 	defer func() { _ = body.Close() }()
 	stopClose := context.AfterFunc(ctx, func() { _ = body.Close() })
 	defer stopClose()
 
-	c.mu.Lock()
-	maxPage := c.maxPageBytes
-	maxPerMin := c.maxPerMinute
-	maxSegBytes := c.maxSegmentBytes
-	maxCapBytes := c.maxCaptureBytes
-	maxSegs := c.maxSegments
-	segsPerMin := c.segsPerMinute
-	retryAfter := c.retryAfter
-	c.mu.Unlock()
-
+	lim := c.snapshotStreamLimits()
 	segLen, overlap := c.effectiveTiming()
 
-	reader := NewOggReader(body, maxPage)
+	reader := NewOggReader(body, lim.maxPage)
 	headers, err := reader.ReadHeaders()
 	if err != nil {
-		if ctx.Err() != nil || !ac.accept(job.epoch) {
-			outcome = outGateClosed
-			return
+		act := classifyStreamError(streamPhaseHeader, captureStreamSignals(ac, job, ctx, nil), err, lim.retryAfter)
+		if act.warn {
+			c.warnOnce(ac, "stream", "browser audio stream failed Ogg/Opus header check", "err", err)
 		}
-		c.warnOnce(ac, "stream", "browser audio stream failed Ogg/Opus header check", "err", err)
-		outcome = outBadStream
-		retErr = err
-		retBackoff = retryAfter
+		res = act.res
 		return
 	}
 
 	var (
-		draft         *segmentDraft
-		start, last   time.Time
-		rolloverSent  atomic.Bool
-		rolloverTimer Timer
-		hardEndTimer  Timer
+		draft       *segmentDraft
+		start, last time.Time
+		rollover    = segmentRollover{segLen: segLen, overlap: overlap}
 	)
-	stopTimers := func() {
-		if rolloverTimer != nil {
-			rolloverTimer.Stop()
-			rolloverTimer = nil
-		}
-		if hardEndTimer != nil {
-			hardEndTimer.Stop()
-			hardEndTimer = nil
-		}
-	}
-	defer stopTimers()
+	defer rollover.stopLocked()
 
 	commitDraft := func(why Reason) {
 		if draft == nil {
@@ -1297,83 +1512,31 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 		ac.onDraftCommitted(d.bytes, last, why)
 	}
 
-	triggerRollover := func() {
-		if rolloverSent.CompareAndSwap(false, true) {
-			if ac.accept(job.epoch) {
-				select {
-				case ac.events <- streamEvent{kind: evRollover, streamID: job.id, epoch: job.epoch}:
-				default:
-				}
-			}
-		}
-	}
-
 	for {
 		page, err := reader.ReadPage()
 		at := c.now()
 		if err != nil {
-			switch {
-			case !ac.accept(job.epoch):
-				commitDraft("")
-				outcome = outGateClosed
-				return
-			case job.rolledOver.Load():
-				commitDraft("")
-				outcome = outRolledOver
-				return
-			case ctx.Err() != nil:
-				commitDraft("")
-				outcome = outGateClosed
-				return
-			case errors.Is(err, io.EOF):
-				commitDraft(Lost)
-				outcome = outEOF
-				retBackoff = retryAfter
-				return
-			default:
-				commitDraft(Lost)
+			act := classifyStreamError(streamPhaseRead, captureStreamSignals(ac, job, ctx, nil), err, lim.retryAfter)
+			commitDraft(act.gapWhy)
+			if act.warn {
 				c.warnOnce(ac, "stream", "browser audio stream framing or cap error", "err", err)
-				outcome = outBadStream
-				retErr = err
-				retBackoff = retryAfter
-				return
 			}
+			res = act.res
+			return
 		}
 
 		// Gate check AFTER reading the complete page: any page arriving after
 		// SetGate(false) or Stop is dropped immediately and never written.
-		if !ac.accept(job.epoch) {
+		if out, stop := classifyPostReadStop(captureStreamSignals(ac, job, ctx, nil)); stop {
 			commitDraft("")
-			outcome = outGateClosed
-			return
-		}
-		if job.rolledOver.Load() {
-			commitDraft("")
-			outcome = outRolledOver
+			res = trackResult{outcome: out}
 			return
 		}
 
 		if draft == nil {
 			firstLen := int64(len(headers) + len(page.Raw))
-			if firstLen > maxSegBytes {
-				c.warnOnce(ac, "segment-cap", "audio page exceeds segment cap")
-				outcome = outBadStream
-				retErr = ErrOverCap
-				retBackoff = retryAfter
-				return
-			}
-			ac.mu.Lock()
-			okCap := ac.checkCaptureCapsLocked(firstLen, maxCapBytes, true, maxSegs)
-			ac.mu.Unlock()
-			if !okCap {
-				outcome = outLimit
-				return
-			}
-			if !ac.countMinute(at, firstLen, maxPerMin, true, segsPerMin) {
-				c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
-				outcome = outBadStream
-				retErr = ErrOverCap
-				retBackoff = retryAfter
+			if capRes, _, ok := c.checkAudioCaps(ac, lim, 0, firstLen, at, true, true); !ok {
+				res = capRes
 				return
 			}
 
@@ -1383,86 +1546,45 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 			draft, err = c.store.createSegment(ac.profile, ac.sessionID, ac.id, buf)
 			if err != nil {
 				if errors.Is(err, ErrNoRoom) {
-					outcome = outNoRoom
-					retErr = err
+					res = trackResult{outcome: outNoRoom, err: err}
 					return
 				}
 				c.warnOnce(ac, "create", "creating capture segment", "err", err)
-				outcome = outBadStream
-				retErr = err
-				retBackoff = retryAfter
+				res = trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 				return
 			}
 			hadDraft = true
 			start, last = at, at
 			ac.onDraftOpened(start, firstLen)
 			ac.events <- streamEvent{kind: evOpened, streamID: job.id, epoch: job.epoch, at: start}
-
-			if overlap > 0 {
-				rollAfter := segLen - overlap
-				rolloverTimer = c.afterFunc(rollAfter, triggerRollover)
-				hardEndTimer = c.afterFunc(segLen+overlap, func() {
-					job.rolledOver.Store(true)
-					job.cancel()
-				})
-			} else {
-				hardEndTimer = c.afterFunc(segLen, func() {
-					job.rolledOver.Store(true)
-					job.cancel()
-				})
-			}
+			rollover.startLocked(c, ac, job)
 			continue
 		}
 
 		pageLen := int64(len(page.Raw))
 
 		// Trigger rollover if wall/fake clock reached rollover point even before timer callback.
-		if overlap > 0 && at.Sub(start) >= segLen-overlap {
-			triggerRollover()
-		}
-		if at.Sub(start) >= segLen+overlap || (overlap == 0 && at.Sub(start) >= segLen) {
+		if rollover.checkElapsed(at.Sub(start), ac, job) {
 			commitDraft("")
-			outcome = outRolledOver
+			res = trackResult{outcome: outRolledOver}
 			return
 		}
 
-		if draft.bytes+pageLen > maxSegBytes {
-			commitDraft(Lost)
-			c.warnOnce(ac, "segment-cap", "capture segment reached max byte cap")
-			outcome = outBadStream
-			retErr = ErrOverCap
-			retBackoff = retryAfter
-			return
-		}
-		ac.mu.Lock()
-		okCap := ac.checkCaptureCapsLocked(pageLen, maxCapBytes, false, maxSegs)
-		ac.mu.Unlock()
-		if !okCap {
-			commitDraft("")
-			outcome = outLimit
-			return
-		}
-		if !ac.countMinute(at, pageLen, maxPerMin, false, segsPerMin) {
-			commitDraft(Lost)
-			c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
-			outcome = outBadStream
-			retErr = ErrOverCap
-			retBackoff = retryAfter
+		if capRes, gapWhy, ok := c.checkAudioCaps(ac, lim, draft.bytes, pageLen, at, false, false); !ok {
+			commitDraft(gapWhy)
+			res = capRes
 			return
 		}
 
 		if err := draft.write(page.Raw); err != nil {
 			if errors.Is(err, ErrNoRoom) {
 				commitDraft("")
-				outcome = outNoRoom
-				retErr = err
+				res = trackResult{outcome: outNoRoom, err: err}
 				return
 			}
 			c.warnOnce(ac, "write", "writing capture segment", "err", err)
 			commitDraft(Lost)
-			outcome = outBadStream
-			retErr = err
-			retBackoff = retryAfter
+			res = trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 			return
 		}
 		last = at
@@ -1502,6 +1624,347 @@ func combineTrackOutcomes(a, v trackResult) trackResult {
 	return a
 }
 
+// finalizePairedOutcome merges the audio and video track outcomes and applies
+// capture-wide gate-closure and planned-rollover precedence.
+func finalizePairedOutcome(audioRes, videoRes trackResult, gateOpen, rolledOver bool) trackResult {
+	res := combineTrackOutcomes(audioRes, videoRes)
+	if !gateOpen && res.outcome != outNoRoom && res.outcome != outLimit {
+		return trackResult{outcome: outGateClosed}
+	}
+	if rolledOver && res.outcome != outNoRoom && res.outcome != outLimit && res.outcome != outBadStream {
+		return trackResult{outcome: outRolledOver}
+	}
+	return res
+}
+
+// pairedSegmentState coordinates open state, timestamps, rollover timers, and
+// final commit/abort accounting across the paired audio and video goroutines
+// of one logical segment.
+//
+// Lock ordering: mu may acquire c.mu (via afterFunc) and ac.mu (via
+// addInFlight/onPairedDraftOpened); ac.mu never acquires mu, and sends on
+// ac.events always happen after releasing mu.
+type pairedSegmentState struct {
+	c         *Capturer
+	ac        *activeCapture
+	job       *streamJob
+	segCancel context.CancelFunc
+
+	mu           sync.Mutex
+	opened       bool
+	audioOpened  bool
+	videoOpened  bool
+	evOpenedSent bool
+	hadDraft     bool
+	start        time.Time
+	last         time.Time
+	rollover     segmentRollover
+}
+
+func (s *pairedSegmentState) stopTimers() {
+	s.mu.Lock()
+	s.rollover.stopLocked()
+	s.mu.Unlock()
+}
+
+func (s *pairedSegmentState) recordOpen(isVideo bool, at time.Time, initialBytes int64) {
+	var sendOpened bool
+	var openedAt time.Time
+	s.mu.Lock()
+	if !s.opened {
+		s.opened = true
+		s.start, s.last = at, at
+		s.rollover.startLocked(s.c, s.ac, s.job)
+	} else if at.After(s.last) {
+		s.last = at
+	}
+	s.ac.addInFlight(isVideo, initialBytes)
+	if isVideo {
+		s.videoOpened = true
+	} else {
+		s.audioOpened = true
+	}
+	if s.audioOpened && s.videoOpened && !s.evOpenedSent {
+		s.evOpenedSent = true
+		s.hadDraft = true
+		sendOpened = true
+		openedAt = s.start
+		s.ac.onPairedDraftOpened(s.start, s.last)
+	}
+	s.mu.Unlock()
+
+	if sendOpened {
+		s.ac.events <- streamEvent{kind: evOpened, streamID: s.job.id, epoch: s.job.epoch, at: openedAt}
+	}
+}
+
+func (s *pairedSegmentState) checkClockRollover(at time.Time) bool {
+	s.mu.Lock()
+	isOpen := s.opened
+	start := s.start
+	s.mu.Unlock()
+	if !isOpen {
+		return false
+	}
+	if s.rollover.checkElapsed(at.Sub(start), s.ac, s.job) {
+		s.job.rolledOver.Store(true)
+		s.segCancel()
+		return true
+	}
+	return false
+}
+
+func (s *pairedSegmentState) recordBytes(isVideo bool, at time.Time, n int64) {
+	s.mu.Lock()
+	if at.After(s.last) {
+		s.last = at
+	}
+	bothOpen := s.audioOpened && s.videoOpened
+	s.mu.Unlock()
+	if bothOpen {
+		if isVideo {
+			s.ac.onVideoDraftBytes(n, at)
+		} else {
+			s.ac.onDraftBytes(n, at)
+		}
+	} else {
+		s.ac.addInFlight(isVideo, n)
+	}
+}
+
+// finalize commits the paired segment when both tracks opened and wrote data,
+// or aborts it and rolls back reservations/segment slot otherwise. Must be
+// called after both paired track goroutines have exited.
+func (s *pairedSegmentState) finalize(draft *pairedSegmentDraft, res trackResult) {
+	hasBoth, audioBytes, videoBytes := draft.stats()
+	if s.audioOpened && s.videoOpened && hasBoth {
+		var gapWhy Reason
+		if res.outcome == outBadStream || res.outcome == outEOF {
+			gapWhy = Lost
+		}
+		dur := s.last.Sub(s.ac.startedAt).Seconds()
+		if dur < 0 {
+			dur = 0
+		}
+		if _, err := draft.commit(s.start, s.last, s.ac.takeGaps(), dur); err != nil {
+			s.c.warnOnce(s.ac, "commit", "saving capture segment", "err", err)
+			s.ac.onPairedDraftAborted(audioBytes, videoBytes, s.last, gapWhy, true)
+			return
+		}
+		s.ac.onPairedDraftCommitted(audioBytes, videoBytes, s.last, gapWhy)
+		return
+	}
+
+	draft.abort()
+	var gapWhy Reason
+	if s.opened && (res.outcome == outBadStream || res.outcome == outEOF || res.outcome == outDialFailed) {
+		gapWhy = Lost
+	}
+	gapAt := s.start
+	if gapAt.IsZero() {
+		gapAt = s.c.now()
+	}
+	s.ac.onPairedDraftAborted(audioBytes, videoBytes, gapAt, gapWhy, false)
+}
+
+func (c *Capturer) runPairedAudioTrack(
+	ctx, segCtx context.Context,
+	ac *activeCapture,
+	job *streamJob,
+	lim streamLimits,
+	draft *pairedSegmentDraft,
+	state *pairedSegmentState,
+) trackResult {
+	body, err := c.dial(segCtx, ac.profile, job.handover)
+	if err != nil {
+		act := classifyStreamError(streamPhaseDial, captureStreamSignals(ac, job, ctx, segCtx), err, 0)
+		if act.cancelPeer {
+			state.segCancel()
+		}
+		return act.res
+	}
+	defer func() { _ = body.Close() }()
+	stopClose := context.AfterFunc(segCtx, func() { _ = body.Close() })
+	defer stopClose()
+
+	reader := NewOggReader(body, lim.maxPage)
+	headers, err := reader.ReadHeaders()
+	if err != nil {
+		act := classifyStreamError(streamPhaseHeader, captureStreamSignals(ac, job, ctx, segCtx), err, lim.retryAfter)
+		if act.warn {
+			c.warnOnce(ac, "stream", "browser audio stream failed Ogg/Opus header check", "err", err)
+		}
+		if act.cancelPeer {
+			state.segCancel()
+		}
+		return act.res
+	}
+
+	var (
+		openedSelf   bool
+		audioWritten int64
+	)
+	for {
+		page, err := reader.ReadPage()
+		at := c.now()
+		if err != nil {
+			act := classifyStreamError(streamPhaseRead, captureStreamSignals(ac, job, ctx, segCtx), err, lim.retryAfter)
+			if act.warn {
+				c.warnOnce(ac, "stream", "browser audio stream framing or cap error", "err", err)
+			}
+			if act.cancelPeer {
+				state.segCancel()
+			}
+			return act.res
+		}
+
+		if out, stop := classifyPostReadStop(captureStreamSignals(ac, job, ctx, segCtx)); stop {
+			return trackResult{outcome: out}
+		}
+
+		if !openedSelf {
+			firstLen := int64(len(headers) + len(page.Raw))
+			if capRes, _, ok := c.checkAudioCaps(ac, lim, 0, firstLen, at, true, false); !ok {
+				state.segCancel()
+				return capRes
+			}
+			buf := make([]byte, 0, len(headers)+len(page.Raw))
+			buf = append(buf, headers...)
+			buf = append(buf, page.Raw...)
+			if err := draft.openAudio(buf); err != nil {
+				state.segCancel()
+				if errors.Is(err, ErrNoRoom) {
+					return trackResult{outcome: outNoRoom, err: err}
+				}
+				c.warnOnce(ac, "create", "creating capture segment", "err", err)
+				return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
+			}
+			openedSelf = true
+			audioWritten = firstLen
+			state.recordOpen(false, at, firstLen)
+			continue
+		}
+
+		if state.checkClockRollover(at) {
+			return trackResult{outcome: outRolledOver}
+		}
+		pageLen := int64(len(page.Raw))
+		if capRes, _, ok := c.checkAudioCaps(ac, lim, audioWritten, pageLen, at, false, false); !ok {
+			state.segCancel()
+			return capRes
+		}
+		if err := draft.writeAudio(page.Raw); err != nil {
+			state.segCancel()
+			if errors.Is(err, ErrNoRoom) {
+				return trackResult{outcome: outNoRoom, err: err}
+			}
+			c.warnOnce(ac, "write", "writing capture segment", "err", err)
+			return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
+		}
+		audioWritten += pageLen
+		state.recordBytes(false, at, pageLen)
+	}
+}
+
+func (c *Capturer) runPairedVideoTrack(
+	ctx, segCtx context.Context,
+	ac *activeCapture,
+	job *streamJob,
+	lim streamLimits,
+	draft *pairedSegmentDraft,
+	state *pairedSegmentState,
+) trackResult {
+	body, err := lim.videoDial(segCtx, ac.profile, copyRegion(ac.region), job.handover)
+	if err != nil {
+		act := classifyStreamError(streamPhaseDial, captureStreamSignals(ac, job, ctx, segCtx), err, 0)
+		if act.cancelPeer {
+			state.segCancel()
+		}
+		return act.res
+	}
+	defer func() { _ = body.Close() }()
+	stopClose := context.AfterFunc(segCtx, func() { _ = body.Close() })
+	defer stopClose()
+
+	reader := NewMP4Reader(body)
+	initBytes, err := reader.ReadInit()
+	if err != nil {
+		act := classifyStreamError(streamPhaseHeader, captureStreamSignals(ac, job, ctx, segCtx), err, lim.retryAfter)
+		if act.warn {
+			c.warnOnce(ac, "video-stream", "browser video stream failed fMP4 init check", "err", err)
+		}
+		if act.cancelPeer {
+			state.segCancel()
+		}
+		return act.res
+	}
+
+	var (
+		openedSelf   bool
+		videoWritten int64
+	)
+	for {
+		frag, err := reader.ReadFragment()
+		at := c.now()
+		if err != nil {
+			act := classifyStreamError(streamPhaseRead, captureStreamSignals(ac, job, ctx, segCtx), err, lim.retryAfter)
+			if act.warn {
+				c.warnOnce(ac, "video-stream", "browser video stream framing or cap error", "err", err)
+			}
+			if act.cancelPeer {
+				state.segCancel()
+			}
+			return act.res
+		}
+
+		if out, stop := classifyPostReadStop(captureStreamSignals(ac, job, ctx, segCtx)); stop {
+			return trackResult{outcome: out}
+		}
+
+		if !openedSelf {
+			firstLen := int64(len(initBytes) + len(frag))
+			if capRes, ok := c.checkVideoCaps(ac, lim, 0, firstLen, at, true); !ok {
+				state.segCancel()
+				return capRes
+			}
+			buf := make([]byte, 0, len(initBytes)+len(frag))
+			buf = append(buf, initBytes...)
+			buf = append(buf, frag...)
+			if err := draft.openVideo(buf); err != nil {
+				state.segCancel()
+				if errors.Is(err, ErrNoRoom) {
+					return trackResult{outcome: outNoRoom, err: err}
+				}
+				c.warnOnce(ac, "create-video", "creating video capture segment", "err", err)
+				return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
+			}
+			openedSelf = true
+			videoWritten = firstLen
+			state.recordOpen(true, at, firstLen)
+			continue
+		}
+
+		if state.checkClockRollover(at) {
+			return trackResult{outcome: outRolledOver}
+		}
+		fragLen := int64(len(frag))
+		if capRes, ok := c.checkVideoCaps(ac, lim, videoWritten, fragLen, at, false); !ok {
+			state.segCancel()
+			return capRes
+		}
+		if err := draft.writeVideo(frag); err != nil {
+			state.segCancel()
+			if errors.Is(err, ErrNoRoom) {
+				return trackResult{outcome: outNoRoom, err: err}
+			}
+			c.warnOnce(ac, "write-video", "writing video capture segment", "err", err)
+			return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
+		}
+		videoWritten += fragLen
+		state.recordBytes(true, at, fragLen)
+	}
+}
+
 // runVideoStream runs paired GET /audio (.ogg) and GET /video (.mp4) streams
 // for one logical segment NNNN under the same gate, epoch, and rollover lifecycle.
 func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *streamJob) {
@@ -1524,26 +1987,13 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		}
 	}()
 
-	c.mu.Lock()
-	videoDial := c.videoDial
-	maxPage := c.maxPageBytes
-	maxPerMin := c.maxPerMinute
-	maxSegBytes := c.maxSegmentBytes
-	maxCapBytes := c.maxCaptureBytes
-	maxMP4PerMin := c.maxMP4PerMinute
-	maxMP4SegBytes := c.maxMP4SegmentBytes
-	maxMP4CapBytes := c.maxMP4CaptureBytes
-	maxSegs := c.maxSegments
-	segsPerMin := c.segsPerMinute
-	retryAfter := c.retryAfter
-	c.mu.Unlock()
-
-	if videoDial == nil {
+	lim := c.snapshotStreamLimits()
+	if lim.videoDial == nil {
 		res = trackResult{outcome: outDialFailed, err: ErrDisabled}
 		return
 	}
 
-	if !ac.claimSegmentSlot(maxSegs) {
+	if !ac.claimSegmentSlot(lim.maxSegs) {
 		res = trackResult{outcome: outLimit}
 		return
 	}
@@ -1551,7 +2001,7 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 	draft, err := c.store.newPairedSegment(ac.profile, ac.sessionID, ac.id)
 	if err != nil {
 		ac.releaseSegmentSlot()
-		res = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
+		res = trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 		return
 	}
 
@@ -1559,120 +2009,14 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 	segCtx, segCancel := context.WithCancel(ctx)
 	defer segCancel()
 
-	var (
-		segMu         sync.Mutex
-		opened        bool
-		audioOpened   bool
-		videoOpened   bool
-		evOpenedSent  bool
-		start, last   time.Time
-		rolloverSent  atomic.Bool
-		rolloverTimer Timer
-		hardEndTimer  Timer
-	)
-	stopTimers := func() {
-		segMu.Lock()
-		if rolloverTimer != nil {
-			rolloverTimer.Stop()
-			rolloverTimer = nil
-		}
-		if hardEndTimer != nil {
-			hardEndTimer.Stop()
-			hardEndTimer = nil
-		}
-		segMu.Unlock()
+	state := &pairedSegmentState{
+		c:         c,
+		ac:        ac,
+		job:       job,
+		segCancel: segCancel,
+		rollover:  segmentRollover{segLen: segLen, overlap: overlap},
 	}
-	defer stopTimers()
-
-	triggerRollover := func() {
-		if rolloverSent.CompareAndSwap(false, true) {
-			if ac.accept(job.epoch) {
-				select {
-				case ac.events <- streamEvent{kind: evRollover, streamID: job.id, epoch: job.epoch}:
-				default:
-				}
-			}
-		}
-	}
-
-	recordOpen := func(isVideo bool, at time.Time, initialBytes int64) {
-		var sendOpened bool
-		var openedAt time.Time
-		segMu.Lock()
-		if !opened {
-			opened = true
-			start, last = at, at
-			if overlap > 0 {
-				rolloverTimer = c.afterFunc(segLen-overlap, triggerRollover)
-				hardEndTimer = c.afterFunc(segLen+overlap, func() {
-					job.rolledOver.Store(true)
-					job.cancel()
-				})
-			} else {
-				hardEndTimer = c.afterFunc(segLen, func() {
-					job.rolledOver.Store(true)
-					job.cancel()
-				})
-			}
-		} else if at.After(last) {
-			last = at
-		}
-		ac.addInFlight(isVideo, initialBytes)
-		if isVideo {
-			videoOpened = true
-		} else {
-			audioOpened = true
-		}
-		if audioOpened && videoOpened && !evOpenedSent {
-			evOpenedSent = true
-			hadDraft = true
-			sendOpened = true
-			openedAt = start
-			ac.onPairedDraftOpened(start, last)
-		}
-		segMu.Unlock()
-
-		if sendOpened {
-			ac.events <- streamEvent{kind: evOpened, streamID: job.id, epoch: job.epoch, at: openedAt}
-		}
-	}
-
-	checkClockRollover := func(at time.Time) bool {
-		segMu.Lock()
-		isOpen := opened
-		s := start
-		segMu.Unlock()
-		if !isOpen {
-			return false
-		}
-		if overlap > 0 && at.Sub(s) >= segLen-overlap {
-			triggerRollover()
-		}
-		if at.Sub(s) >= segLen+overlap || (overlap == 0 && at.Sub(s) >= segLen) {
-			job.rolledOver.Store(true)
-			segCancel()
-			return true
-		}
-		return false
-	}
-
-	recordBytes := func(isVideo bool, at time.Time, n int64) {
-		segMu.Lock()
-		if at.After(last) {
-			last = at
-		}
-		bothOpen := audioOpened && videoOpened
-		segMu.Unlock()
-		if bothOpen {
-			if isVideo {
-				ac.onVideoDraftBytes(n, at)
-			} else {
-				ac.onDraftBytes(n, at)
-			}
-		} else {
-			ac.addInFlight(isVideo, n)
-		}
-	}
+	defer state.stopTimers()
 
 	var (
 		audioRes trackResult
@@ -1680,365 +2024,19 @@ func (c *Capturer) runVideoStream(ctx context.Context, ac *activeCapture, job *s
 		wg       sync.WaitGroup
 	)
 	wg.Add(2)
-
-	// Audio (.ogg) track goroutine.
 	go func() {
 		defer wg.Done()
-		body, err := c.dial(segCtx, ac.profile, job.handover)
-		if err != nil {
-			switch {
-			case !ac.accept(job.epoch) || ctx.Err() != nil:
-				audioRes = trackResult{outcome: outGateClosed}
-			case job.rolledOver.Load():
-				audioRes = trackResult{outcome: outRolledOver}
-			case segCtx.Err() != nil:
-				audioRes = trackResult{outcome: outGateClosed}
-			default:
-				audioRes = trackResult{outcome: outDialFailed, err: err}
-				segCancel()
-			}
-			return
-		}
-		defer func() { _ = body.Close() }()
-		stopClose := context.AfterFunc(segCtx, func() { _ = body.Close() })
-		defer stopClose()
-
-		reader := NewOggReader(body, maxPage)
-		headers, err := reader.ReadHeaders()
-		if err != nil {
-			switch {
-			case !ac.accept(job.epoch) || ctx.Err() != nil:
-				audioRes = trackResult{outcome: outGateClosed}
-			case job.rolledOver.Load():
-				audioRes = trackResult{outcome: outRolledOver}
-			case segCtx.Err() != nil:
-				audioRes = trackResult{outcome: outGateClosed}
-			default:
-				c.warnOnce(ac, "stream", "browser audio stream failed Ogg/Opus header check", "err", err)
-				audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-				segCancel()
-			}
-			return
-		}
-
-		var (
-			openedSelf   bool
-			audioWritten int64
-		)
-		for {
-			page, err := reader.ReadPage()
-			at := c.now()
-			if err != nil {
-				switch {
-				case !ac.accept(job.epoch):
-					audioRes = trackResult{outcome: outGateClosed}
-				case job.rolledOver.Load():
-					audioRes = trackResult{outcome: outRolledOver}
-				case ctx.Err() != nil || segCtx.Err() != nil:
-					audioRes = trackResult{outcome: outGateClosed}
-				case errors.Is(err, io.EOF):
-					audioRes = trackResult{outcome: outEOF, backoff: retryAfter}
-					segCancel()
-				default:
-					c.warnOnce(ac, "stream", "browser audio stream framing or cap error", "err", err)
-					audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-					segCancel()
-				}
-				return
-			}
-
-			if !ac.accept(job.epoch) {
-				audioRes = trackResult{outcome: outGateClosed}
-				return
-			}
-			if job.rolledOver.Load() {
-				audioRes = trackResult{outcome: outRolledOver}
-				return
-			}
-			if segCtx.Err() != nil {
-				audioRes = trackResult{outcome: outGateClosed}
-				return
-			}
-
-			if !openedSelf {
-				firstLen := int64(len(headers) + len(page.Raw))
-				if firstLen > maxSegBytes {
-					c.warnOnce(ac, "segment-cap", "audio page exceeds segment cap")
-					audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-					segCancel()
-					return
-				}
-				ac.mu.Lock()
-				okCap := ac.checkCaptureCapsLocked(firstLen, maxCapBytes, false, maxSegs)
-				ac.mu.Unlock()
-				if !okCap {
-					audioRes = trackResult{outcome: outLimit}
-					segCancel()
-					return
-				}
-				if !ac.countMinute(at, firstLen, maxPerMin, true, segsPerMin) {
-					c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
-					audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-					segCancel()
-					return
-				}
-
-				buf := make([]byte, 0, len(headers)+len(page.Raw))
-				buf = append(buf, headers...)
-				buf = append(buf, page.Raw...)
-				if err := draft.openAudio(buf); err != nil {
-					if errors.Is(err, ErrNoRoom) {
-						audioRes = trackResult{outcome: outNoRoom, err: err}
-					} else {
-						c.warnOnce(ac, "create", "creating capture segment", "err", err)
-						audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-					}
-					segCancel()
-					return
-				}
-				openedSelf = true
-				audioWritten = firstLen
-				recordOpen(false, at, firstLen)
-				continue
-			}
-
-			if checkClockRollover(at) {
-				audioRes = trackResult{outcome: outRolledOver}
-				return
-			}
-			pageLen := int64(len(page.Raw))
-			if audioWritten+pageLen > maxSegBytes {
-				c.warnOnce(ac, "segment-cap", "capture segment reached max byte cap")
-				audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-				segCancel()
-				return
-			}
-			ac.mu.Lock()
-			okCap := ac.checkCaptureCapsLocked(pageLen, maxCapBytes, false, maxSegs)
-			ac.mu.Unlock()
-			if !okCap {
-				audioRes = trackResult{outcome: outLimit}
-				segCancel()
-				return
-			}
-			if !ac.countMinute(at, pageLen, maxPerMin, false, segsPerMin) {
-				c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
-				audioRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-				segCancel()
-				return
-			}
-			if err := draft.writeAudio(page.Raw); err != nil {
-				if errors.Is(err, ErrNoRoom) {
-					audioRes = trackResult{outcome: outNoRoom, err: err}
-				} else {
-					c.warnOnce(ac, "write", "writing capture segment", "err", err)
-					audioRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-				}
-				segCancel()
-				return
-			}
-			audioWritten += pageLen
-			recordBytes(false, at, pageLen)
-		}
+		audioRes = c.runPairedAudioTrack(ctx, segCtx, ac, job, lim, draft, state)
 	}()
-
-	// Video+audio (.mp4) track goroutine.
 	go func() {
 		defer wg.Done()
-		body, err := videoDial(segCtx, ac.profile, copyRegion(ac.region), job.handover)
-		if err != nil {
-			switch {
-			case !ac.accept(job.epoch) || ctx.Err() != nil:
-				videoRes = trackResult{outcome: outGateClosed}
-			case job.rolledOver.Load():
-				videoRes = trackResult{outcome: outRolledOver}
-			case segCtx.Err() != nil:
-				videoRes = trackResult{outcome: outGateClosed}
-			default:
-				videoRes = trackResult{outcome: outDialFailed, err: err}
-				segCancel()
-			}
-			return
-		}
-		defer func() { _ = body.Close() }()
-		stopClose := context.AfterFunc(segCtx, func() { _ = body.Close() })
-		defer stopClose()
-
-		reader := NewMP4Reader(body)
-		initBytes, err := reader.ReadInit()
-		if err != nil {
-			switch {
-			case !ac.accept(job.epoch) || ctx.Err() != nil:
-				videoRes = trackResult{outcome: outGateClosed}
-			case job.rolledOver.Load():
-				videoRes = trackResult{outcome: outRolledOver}
-			case segCtx.Err() != nil:
-				videoRes = trackResult{outcome: outGateClosed}
-			default:
-				c.warnOnce(ac, "video-stream", "browser video stream failed fMP4 init check", "err", err)
-				videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-				segCancel()
-			}
-			return
-		}
-
-		var (
-			openedSelf   bool
-			videoWritten int64
-		)
-		for {
-			frag, err := reader.ReadFragment()
-			at := c.now()
-			if err != nil {
-				switch {
-				case !ac.accept(job.epoch):
-					videoRes = trackResult{outcome: outGateClosed}
-				case job.rolledOver.Load():
-					videoRes = trackResult{outcome: outRolledOver}
-				case ctx.Err() != nil || segCtx.Err() != nil:
-					videoRes = trackResult{outcome: outGateClosed}
-				case errors.Is(err, io.EOF):
-					videoRes = trackResult{outcome: outEOF, backoff: retryAfter}
-					segCancel()
-				default:
-					c.warnOnce(ac, "video-stream", "browser video stream framing or cap error", "err", err)
-					videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-					segCancel()
-				}
-				return
-			}
-
-			if !ac.accept(job.epoch) {
-				videoRes = trackResult{outcome: outGateClosed}
-				return
-			}
-			if job.rolledOver.Load() {
-				videoRes = trackResult{outcome: outRolledOver}
-				return
-			}
-			if segCtx.Err() != nil {
-				videoRes = trackResult{outcome: outGateClosed}
-				return
-			}
-
-			if !openedSelf {
-				firstLen := int64(len(initBytes) + len(frag))
-				if firstLen > maxMP4SegBytes {
-					c.warnOnce(ac, "video-segment-cap", "video fragment exceeds segment cap")
-					videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-					segCancel()
-					return
-				}
-				ac.mu.Lock()
-				okCap := ac.checkVideoCaptureCapsLocked(firstLen, maxMP4CapBytes, false, maxSegs)
-				ac.mu.Unlock()
-				if !okCap {
-					videoRes = trackResult{outcome: outLimit}
-					segCancel()
-					return
-				}
-				if !ac.countVideoMinute(at, firstLen, maxMP4PerMin) {
-					c.warnOnce(ac, "video-minute-cap", "video stream exceeded per-minute rate cap")
-					videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-					segCancel()
-					return
-				}
-
-				buf := make([]byte, 0, len(initBytes)+len(frag))
-				buf = append(buf, initBytes...)
-				buf = append(buf, frag...)
-				if err := draft.openVideo(buf); err != nil {
-					if errors.Is(err, ErrNoRoom) {
-						videoRes = trackResult{outcome: outNoRoom, err: err}
-					} else {
-						c.warnOnce(ac, "create-video", "creating video capture segment", "err", err)
-						videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-					}
-					segCancel()
-					return
-				}
-				openedSelf = true
-				videoWritten = firstLen
-				recordOpen(true, at, firstLen)
-				continue
-			}
-
-			if checkClockRollover(at) {
-				videoRes = trackResult{outcome: outRolledOver}
-				return
-			}
-			fragLen := int64(len(frag))
-			if videoWritten+fragLen > maxMP4SegBytes {
-				c.warnOnce(ac, "video-segment-cap", "video capture segment reached max byte cap")
-				videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-				segCancel()
-				return
-			}
-			ac.mu.Lock()
-			okCap := ac.checkVideoCaptureCapsLocked(fragLen, maxMP4CapBytes, false, maxSegs)
-			ac.mu.Unlock()
-			if !okCap {
-				videoRes = trackResult{outcome: outLimit}
-				segCancel()
-				return
-			}
-			if !ac.countVideoMinute(at, fragLen, maxMP4PerMin) {
-				c.warnOnce(ac, "video-minute-cap", "video stream exceeded per-minute rate cap")
-				videoRes = trackResult{outcome: outBadStream, err: ErrOverCap, backoff: retryAfter}
-				segCancel()
-				return
-			}
-			if err := draft.writeVideo(frag); err != nil {
-				if errors.Is(err, ErrNoRoom) {
-					videoRes = trackResult{outcome: outNoRoom, err: err}
-				} else {
-					c.warnOnce(ac, "write-video", "writing video capture segment", "err", err)
-					videoRes = trackResult{outcome: outBadStream, err: err, backoff: retryAfter}
-				}
-				segCancel()
-				return
-			}
-			videoWritten += fragLen
-			recordBytes(true, at, fragLen)
-		}
+		videoRes = c.runPairedVideoTrack(ctx, segCtx, ac, job, lim, draft, state)
 	}()
 
 	wg.Wait()
-	stopTimers()
+	state.stopTimers()
+	hadDraft = state.hadDraft
 
-	res = combineTrackOutcomes(audioRes, videoRes)
-	if !ac.accept(job.epoch) && res.outcome != outNoRoom && res.outcome != outLimit {
-		res = trackResult{outcome: outGateClosed}
-	} else if job.rolledOver.Load() && res.outcome != outNoRoom && res.outcome != outLimit && res.outcome != outBadStream {
-		res = trackResult{outcome: outRolledOver}
-	}
-
-	hasBoth, audioBytes, videoBytes := draft.stats()
-	if audioOpened && videoOpened && hasBoth {
-		var gapWhy Reason
-		if res.outcome == outBadStream || res.outcome == outEOF {
-			gapWhy = Lost
-		}
-		dur := last.Sub(ac.startedAt).Seconds()
-		if dur < 0 {
-			dur = 0
-		}
-		if _, err := draft.commit(start, last, ac.takeGaps(), dur); err != nil {
-			c.warnOnce(ac, "commit", "saving capture segment", "err", err)
-			ac.onPairedDraftAborted(audioBytes, videoBytes, last, gapWhy, true)
-			return
-		}
-		ac.onPairedDraftCommitted(audioBytes, videoBytes, last, gapWhy)
-	} else {
-		draft.abort()
-		var gapWhy Reason
-		if opened && (res.outcome == outBadStream || res.outcome == outEOF || res.outcome == outDialFailed) {
-			gapWhy = Lost
-		}
-		gapAt := start
-		if gapAt.IsZero() {
-			gapAt = c.now()
-		}
-		ac.onPairedDraftAborted(audioBytes, videoBytes, gapAt, gapWhy, false)
-	}
+	res = finalizePairedOutcome(audioRes, videoRes, ac.accept(job.epoch), job.rolledOver.Load())
+	state.finalize(draft, res)
 }
