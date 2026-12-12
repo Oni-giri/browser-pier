@@ -20,7 +20,7 @@ DOCKER_TEST_NAMES   = $(shell printf '%s\n' $(DOCKER_TEST_ALL) | \
 empty :=
 space := $(empty) $(empty)
 
-.PHONY: all build docs run test test-docker test-docker-only vet lint fmt release-files image image-chromium push push-chromium clean
+.PHONY: all build docs run test test-docker test-docker-only vet lint fmt maintainability-report release-files image image-chromium push push-chromium clean
 
 all: lint test build
 
@@ -74,6 +74,14 @@ lint:
 
 fmt:
 	golangci-lint fmt ./...
+
+# Advisory maintainability report (non-blocking; always exits 0).
+# Pass BASE=<git-ref> for changed-code deltas and MAINTAINABILITY_FLAGS="-cover"
+# to include changed-package test coverage.
+BASE                  ?=
+MAINTAINABILITY_FLAGS ?=
+maintainability-report:
+	@$(GO) run ./tools/maintainability $(if $(BASE),-base '$(BASE)',) $(MAINTAINABILITY_FLAGS) || true
 
 image:
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) .
