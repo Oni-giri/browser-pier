@@ -19,7 +19,7 @@ import (
 // and no route of the agent API or tool of MCP touches the links but
 // that listing.
 func TestAgentsCantLinkALogin(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	ctx := context.Background()
 	for _, body := range []string{
 		`{"name": "mail", "logins": [{"item_id": "aaaaaaaa-0000-4000-8000-000000000001", "label": "login 1"}]}`,

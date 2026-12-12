@@ -42,6 +42,13 @@ type reply struct {
 	raw string
 }
 
+func parseReply(code int, h http.Header, raw []byte) reply {
+	var r reply
+	r.code, r.replayed, r.raw = code, h.Get(ReplayedHeader) == "true", string(raw)
+	_ = json.Unmarshal(raw, &r.body)
+	return r
+}
+
 // send posts body to a session's tool with a call id ("" for none).
 func (f *fixture) send(srv *httptest.Server, token, sessionID, tool, callID, body string) reply {
 	f.t.Helper()
@@ -56,10 +63,20 @@ func (f *fixture) send(srv *httptest.Server, token, sessionID, tool, callID, bod
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
-	var r reply
-	r.code, r.replayed, r.raw = resp.StatusCode, resp.Header.Get(ReplayedHeader) == "true", string(raw)
-	_ = json.Unmarshal(raw, &r.body)
-	return r
+	return parseReply(resp.StatusCode, resp.Header, raw)
+}
+
+// sendHandler dispatches send directly through h without a network listener.
+func (f *fixture) sendHandler(h http.Handler, token, sessionID, tool, callID, body string) reply {
+	f.t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/"+tool, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	if callID != "" {
+		req.Header.Set(IdempotencyHeader, callID)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return parseReply(rec.Code, rec.Header(), rec.Body.Bytes())
 }
 
 // receipt reads a call's receipt: its state, or "" for 404.
@@ -105,7 +122,10 @@ func checkReplay(t *testing.T, what string, r reply, state string) {
 // id, and is one of the routes that change the page, or refuses the
 // header, so an agent never believes it is protected when it isn't.
 func TestEveryRouteChoosesOnCallIDs(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
+	if f.srv != nil {
+		t.Fatal("handler fixture unexpectedly started an HTTP listener")
+	}
 	routes := routeRecorder{}
 	f.api.Register(routes)
 	for pattern, tool := range coveredRoutes {
@@ -138,7 +158,7 @@ func TestEveryRouteChoosesOnCallIDs(t *testing.T) {
 }
 
 func TestTheHeaderIsRefusedWhereNoCallIDIsTaken(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	s := f.start(f.all, "google", "api")
 	for _, r := range [][3]string{
 		{"POST", "/api/sessions/" + s.ID + "/snapshot", `{}`},
@@ -148,23 +168,19 @@ func TestTheHeaderIsRefusedWhereNoCallIDIsTaken(t *testing.T) {
 		{"GET", "/api/sessions/" + s.ID + "/tabs", ``},
 		{"GET", "/api/sessions/" + s.ID, ``},
 	} {
-		req, _ := http.NewRequest(r[0], f.srv.URL+r[1], strings.NewReader(r[2]))
+		req := httptest.NewRequest(r[0], r[1], strings.NewReader(r[2]))
 		req.Header.Set("Authorization", "Bearer "+f.all)
 		req.Header.Set(IdempotencyHeader, "buy-1")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "no call id is taken here") {
-			t.Errorf("%s %s: %d %s", r[0], r[1], resp.StatusCode, raw)
+		rec := httptest.NewRecorder()
+		f.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "no call id is taken here") {
+			t.Errorf("%s %s: %d %s", r[0], r[1], rec.Code, rec.Body.String())
 		}
 	}
 	// A bad id is refused before anything runs.
 	v := f.start(f.all, "github", "visual")
 	for _, id := range []string{strings.Repeat("x", 65), "a b", "é", "a/b"} {
-		if r := f.send(f.srv, f.all, v.ID, "click", id, `{"x": 1, "y": 2}`); r.code != http.StatusBadRequest || !strings.Contains(r.body.Error, IdempotencyHeader) {
+		if r := f.sendHandler(f.mux, f.all, v.ID, "click", id, `{"x": 1, "y": 2}`); r.code != http.StatusBadRequest || !strings.Contains(r.body.Error, IdempotencyHeader) {
 			t.Errorf("id %q: %d %s", id, r.code, r.raw)
 		}
 	}

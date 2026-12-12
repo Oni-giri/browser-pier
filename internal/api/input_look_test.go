@@ -117,7 +117,7 @@ func TestAnInputWaitsForALookToLetGo(t *testing.T) {
 // What each reason that an input couldn't start answers.
 func TestWhatARefusedInputAnswers(t *testing.T) {
 	const person = "a person has this browser (live view or a handoff); wait until they hand it back"
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	for _, c := range []struct {
 		err   error
 		code  int

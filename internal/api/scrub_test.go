@@ -52,7 +52,7 @@ func unscrubbed(routes routeRecorder) []string {
 // so its answer is scrubbed; MCP tools call these routes, and scrub again
 // (internal/mcp).
 func TestEveryRouteIsScrubbed(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	routes := routeRecorder{}
 	f.api.Register(routes)
 	if len(routes) < 25 { // 28 on 2026-11-15
@@ -77,7 +77,7 @@ func TestEveryRouteIsScrubbed(t *testing.T) {
 // TestUnscrubbedRoutesAreCaught is the test of the test: a route that
 // skips agent, even behind the token check, is reported.
 func TestUnscrubbedRoutesAreCaught(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	routes := routeRecorder{}
 	f.api.Register(routes)
 	plain := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})

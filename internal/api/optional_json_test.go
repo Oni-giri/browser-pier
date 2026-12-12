@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -24,27 +25,18 @@ func (f *fixture) postOptional(token, path string, body *string) (int, map[strin
 	if body != nil {
 		rd = strings.NewReader(*body)
 	}
-	req, err := http.NewRequest(http.MethodPost, f.srv.URL+path, rd)
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	req := httptest.NewRequest(http.MethodPost, path, rd)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	rec := httptest.NewRecorder()
+	f.mux.ServeHTTP(rec, req)
+	raw := rec.Body.Bytes()
 	var out map[string]string
 	if err := json.Unmarshal(raw, &out); err != nil {
-		f.t.Fatalf("POST %s: %d %s", path, resp.StatusCode, raw)
+		f.t.Fatalf("POST %s: %d %s", path, rec.Code, raw)
 	}
-	return resp.StatusCode, out
+	return rec.Code, out
 }
 
 func (f *fixture) methodCount() int {
@@ -60,7 +52,7 @@ func (f *fixture) treeGetCount() int {
 }
 
 func TestOptionalJSONDecodingPageTools(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	apiSess := f.start(f.all, "google", "api")
 
 	t.Run("snapshot", func(t *testing.T) {
@@ -341,7 +333,7 @@ func TestOptionalJSONDecodingPageTools(t *testing.T) {
 }
 
 func TestOptionalJSONDecodingVisualSnapshot(t *testing.T) {
-	f := newFixture(t)
+	f := newHandlerFixture(t)
 	visSess := f.start(f.all, "google", "visual")
 	f.setTree(loginTree(onScreen), nil)
 	path := "/api/sessions/" + visSess.ID + "/visual-snapshot"
