@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -140,6 +141,11 @@ func trimModulePrefix(importPath, modPath string) string {
 	return strings.TrimPrefix(importPath, modPath+"/")
 }
 
+// isModuleImportPath reports whether importPath belongs to modPath (any path when modPath is unknown).
+func isModuleImportPath(importPath, modPath string) bool {
+	return modPath == "" || importPath == modPath || strings.HasPrefix(importPath, modPath+"/")
+}
+
 func collectModulePath(rootDir string) (string, error) {
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Path}}") //nolint:gosec // fixed go list invocation
 	cmd.Dir = rootDir
@@ -202,7 +208,8 @@ func parseGoTestCover(output, modPath string) map[string]PackageCoverage {
 	res := make(map[string]PackageCoverage)
 	sc := bufio.NewScanner(strings.NewReader(output))
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		raw := sc.Text()
+		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
@@ -212,6 +219,23 @@ func parseGoTestCover(output, modPath string) map[string]PackageCoverage {
 		}
 		status := fields[0]
 		if status != "ok" && status != "FAIL" && status != "?" {
+			// Since Go 1.22, packages without test files report a statusless line:
+			// "\texample.com/mod/pkg\t\tcoverage: 0.0% of statements".
+			// Test log output is indented with spaces and prefixed "file_test.go:N:",
+			// so require the leading tab and reject ':' in the package token.
+			if !strings.HasPrefix(raw, "\t") || strings.Contains(fields[0], ":") {
+				continue
+			}
+			cov, ok := coverageSummary(fields[1:])
+			if !ok || !isModuleImportPath(fields[0], modPath) {
+				continue
+			}
+			pkg := trimModulePrefix(fields[0], modPath)
+			res[pkg] = PackageCoverage{
+				Package:  pkg,
+				Status:   "?",
+				Coverage: cov + " (no test files)",
+			}
 			continue
 		}
 		pkg := trimModulePrefix(fields[1], modPath)
@@ -238,4 +262,32 @@ func parseGoTestCover(output, modPath string) map[string]PackageCoverage {
 		}
 	}
 	return res
+}
+
+// coverageSummary matches a genuine go test coverage summary, "coverage: N% of
+// statements" (optionally followed by " in <pkgs>") or "coverage: [no statements]",
+// and returns the coverage value. N must be a plain decimal in [0, 100]. Test log
+// lines that merely mention "coverage:" or append other text do not match.
+func coverageSummary(fields []string) (string, bool) {
+	if len(fields) < 3 || fields[0] != "coverage:" {
+		return "", false
+	}
+	if len(fields) == 3 && fields[1] == "[no" && fields[2] == "statements]" {
+		return "[no statements]", true
+	}
+	pct, isPct := strings.CutSuffix(fields[1], "%")
+	if !isPct || len(fields) < 4 || fields[2] != "of" || fields[3] != "statements" {
+		return "", false
+	}
+	if len(fields) != 4 && (len(fields) < 6 || fields[4] != "in") {
+		return "", false
+	}
+	// Digits and '.' only: rejects signs, NaN, Inf and hex floats before parsing.
+	if strings.Trim(pct, "0123456789.") != "" {
+		return "", false
+	}
+	if v, err := strconv.ParseFloat(pct, 64); err != nil || v > 100 {
+		return "", false
+	}
+	return fields[1], true
 }

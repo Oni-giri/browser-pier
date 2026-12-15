@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -821,6 +822,318 @@ func TestAdvisoryFailOnErrorAndHelp(t *testing.T) {
 	fail, err = run([]string{"-fail-on-error", "-h"}, &out, &errOut)
 	if !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("help flag: got fail=%v err=%v, want flag.ErrHelp", fail, err)
+	}
+}
+
+func TestChangedPackagesIncludeDeletedAndRenameSource(t *testing.T) {
+	for _, tool := range []string{"git", "go"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available in PATH", tool)
+		}
+	}
+
+	dir := initTempGitRepo(t)
+	writeTestFile(t, dir, "go.mod", "module example.com/rmdemo\n\ngo 1.24\n")
+	writeTestFile(t, dir, "keep/a.go", "package keep\n\nfunc A() int { return 1 }\n")
+	writeTestFile(t, dir, "keep/moved.go", "package keep\n\nfunc Moved() int { return 2 }\n")
+	writeTestFile(t, dir, "gone/x.go", "package gone\n\nfunc X() int { return 3 }\n")
+	writeTestFile(t, dir, "gone/x_test.go", "package gone\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {\n\tif X() != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	baseSHA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+
+	// Delete package gone/ entirely and move keep/moved.go into a new package.
+	runGit(t, dir, "rm", "-r", "-q", "gone")
+	if err := os.MkdirAll(filepath.Join(dir, "dest"), 0o755); err != nil {
+		t.Fatalf("mkdir dest: %v", err)
+	}
+	runGit(t, dir, "mv", "keep/moved.go", "dest/moved.go")
+	runGit(t, dir, "commit", "-m", "delete and move")
+
+	var out, errOut bytes.Buffer
+	if _, err := run([]string{"-root", dir, "-base", baseSHA, "-deps=false", "-cover", "-format=json"}, &out, &errOut); err != nil {
+		t.Fatalf("run: %v (stderr: %s)", err, errOut.String())
+	}
+	var rep Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "coverage collection warning") {
+			t.Fatalf("unexpected coverage warning (removed package must not be passed to go test): %s", w)
+		}
+	}
+
+	got := make(map[string]PackageDiff)
+	for _, p := range rep.Diff.ChangedPackages {
+		got[p.Package] = p
+	}
+	if len(got) != 3 {
+		t.Fatalf("ChangedPackages = %+v, want dest, gone, keep", rep.Diff.ChangedPackages)
+	}
+	if p := got["gone"]; !p.Removed || p.ChangedProd != 1 || p.ChangedTest != 1 || p.Coverage != "" {
+		t.Errorf("gone = %+v, want removed with 1/1 changes and no coverage", p)
+	}
+	for _, name := range []string{"keep", "dest"} {
+		p := got[name]
+		if p.Removed || p.ChangedProd != 1 || p.ChangedTest != 0 {
+			t.Errorf("%s = %+v, want present with 1/0 changes", name, p)
+		}
+		// Packages without tests must still get a coverage entry (statusless go test line).
+		if p.Coverage == "" || p.CoverageState != "?" {
+			t.Errorf("%s coverage = %q (%q), want a no-test-files entry", name, p.Coverage, p.CoverageState)
+		}
+	}
+
+	var md bytes.Buffer
+	if _, err := run([]string{"-root", dir, "-base", baseSHA, "-deps=false"}, &md, &errOut); err != nil {
+		t.Fatalf("run md: %v", err)
+	}
+	if !strings.Contains(md.String(), "| `gone` (removed) |") {
+		t.Errorf("markdown missing removed package marker:\n%s", md.String())
+	}
+}
+
+func TestCoverSkippedWhenAllChangedPackagesRemoved(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+	// No go.mod and no workspace: if the removed-package guard regressed,
+	// go list -m and go test would run here and fail with warnings.
+	t.Setenv("GOWORK", "off")
+
+	dir := initTempGitRepo(t)
+	writeTestFile(t, dir, "README.md", "fixture\n")
+	writeTestFile(t, dir, "gone/x.go", "package gone\n\nfunc X() int { return 3 }\n")
+	writeTestFile(t, dir, "gone/x_test.go", "package gone\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {\n\tif X() != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	baseSHA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+
+	runGit(t, dir, "rm", "-r", "-q", "gone")
+	runGit(t, dir, "commit", "-m", "delete only package")
+
+	var out, errOut bytes.Buffer
+	if _, err := run([]string{"-root", dir, "-base", baseSHA, "-deps=false", "-cover", "-format=json"}, &out, &errOut); err != nil {
+		t.Fatalf("run: %v (stderr: %s)", err, errOut.String())
+	}
+	var rep Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "module path") || strings.Contains(w, "coverage") {
+			t.Errorf("unexpected warning (removed packages must not trigger module or coverage collection): %s", w)
+		}
+	}
+	if rep.Diff == nil || len(rep.Diff.ChangedPackages) != 1 {
+		t.Fatalf("expected 1 changed package, got %+v", rep.Diff)
+	}
+	if p := rep.Diff.ChangedPackages[0]; p.Package != "gone" || !p.Removed || p.Coverage != "" || p.CoverageState != "" {
+		t.Fatalf("ChangedPackages[0] = %+v, want gone removed with no coverage", p)
+	}
+}
+
+func TestParseGoTestCoverStatusless(t *testing.T) {
+	out := `
+	github.com/example/mod/internal/notests		coverage: 0.0% of statements
+ok  	github.com/example/mod/internal/api	0.120s	coverage: 50.0% of statements
+    helper_test.go:12: coverage: unrelated log line
+	github.com/other/mod/pkg		coverage: 0.0% of statements
+`
+	got := parseGoTestCover(out, "github.com/example/mod")
+	if c := got["internal/notests"]; c.Status != "?" || c.Coverage != "0.0% (no test files)" {
+		t.Fatalf("internal/notests = %+v, want status ? with 0.0%% (no test files)", c)
+	}
+	if c := got["internal/api"]; c.Status != "ok" || c.Coverage != "50.0%" {
+		t.Fatalf("internal/api = %+v", c)
+	}
+	if len(got) != 2 {
+		t.Fatalf("parsed %d packages (%+v), want 2 (log and foreign-module lines ignored)", len(got), got)
+	}
+}
+
+func TestParseGoTestCoverStatuslessUnknownModule(t *testing.T) {
+	// With no module path every import path is accepted, so only the line shape
+	// and coverage summary format can distinguish package lines from test logs.
+	out := strings.Join([]string{
+		"\texample.com/mod/notests\t\tcoverage: 0.0% of statements",
+		"\texample.com/mod/full\t\tcoverage: 100.0% of statements",
+		"\texample.com/mod/types\t\tcoverage: [no statements]",
+		"\texample.com/mod/scoped\t\tcoverage: 12.5% of statements in ./...",
+		// Test log output (space-indented, file:line prefix).
+		"    helper_test.go:12: coverage: unrelated log line",
+		"    helper_test.go:12: coverage: 0.0% of statements",
+		"    helper_test.go:13: coverage: [no statements]",
+		"    spaceled/pkg coverage: 0.0% of statements",
+		"\thelper_test.go:14:\t\tcoverage: 0.0% of statements",
+		// Unwanted trailing tokens.
+		"\texample.com/mod/wanted\t\tcoverage: 90% of statements wanted",
+		"\texample.com/mod/extra\t\tcoverage: [no statements] extra",
+		"\texample.com/mod/inonly\t\tcoverage: 90% of statements in",
+		// Invalid percentages.
+		"\texample.com/mod/nan\t\tcoverage: NaN% of statements",
+		"\texample.com/mod/inf\t\tcoverage: Inf% of statements",
+		"\texample.com/mod/neg\t\tcoverage: -1.0% of statements",
+		"\texample.com/mod/over\t\tcoverage: 100.1% of statements",
+		"\texample.com/mod/hex\t\tcoverage: 0x1p0% of statements",
+		"\texample.com/mod/empty\t\tcoverage: % of statements",
+	}, "\n")
+	got := parseGoTestCover(out, "")
+	want := map[string]string{
+		"example.com/mod/notests": "0.0% (no test files)",
+		"example.com/mod/full":    "100.0% (no test files)",
+		"example.com/mod/types":   "[no statements] (no test files)",
+		"example.com/mod/scoped":  "12.5% (no test files)",
+	}
+	for pkg, cov := range want {
+		if c := got[pkg]; c.Status != "?" || c.Coverage != cov {
+			t.Errorf("%s = %+v, want status ? with %q", pkg, c, cov)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parsed %d packages (%+v), want %d (log and malformed lines ignored)", len(got), got, len(want))
+	}
+}
+
+func TestTestMainHarnessNotCounted(t *testing.T) {
+	sources := []SourceFile{
+		{Path: "harness/main_test.go", Content: []byte(`package harness
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) { os.Exit(m.Run()) }
+
+func TestReal(t *testing.T) {}
+`)},
+		{Path: "plain/main_test.go", Content: []byte(`package plain
+
+import "testing"
+
+func TestMain(t *testing.T) {}
+`)},
+	}
+	a := AnalyzeFiles(sources, DefaultOptions())
+	if got := a.PkgTests["harness"].TestFuncs; got != 1 {
+		t.Errorf("harness TestFuncs = %d, want 1 (TestMain(*testing.M) is not a test)", got)
+	}
+	if got := a.PkgTests["plain"].TestFuncs; got != 1 {
+		t.Errorf("plain TestFuncs = %d, want 1 (TestMain(*testing.T) is a test)", got)
+	}
+}
+
+func TestWorkingTreeScanMatchesGitFileSet(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in PATH")
+	}
+
+	dir := initTempGitRepo(t)
+	writeTestFile(t, dir, ".gitignore", "ignored/\n")
+	writeTestFile(t, dir, "pkg/a.go", "package pkg\n\nfunc A() int { return 1 }\n")
+	writeTestFile(t, dir, "pkg/deleted.go", "package pkg\n\nfunc D() int { return 2 }\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+
+	if err := os.Remove(filepath.Join(dir, "pkg", "deleted.go")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	writeTestFile(t, dir, "pkg/untracked.go", "package pkg\n\nfunc U() int { return 3 }\n")
+	writeTestFile(t, dir, "ignored/build.go", "package ignored\n\nfunc I() int { return 4 }\n")
+
+	const want = "pkg/a.go,pkg/untracked.go"
+	got, err := LoadWorkingTreeGoFiles(dir)
+	if err != nil {
+		t.Fatalf("LoadWorkingTreeGoFiles: %v", err)
+	}
+	if paths := strings.Join(filePaths(got), ","); paths != want {
+		t.Fatalf("working-tree files = %s, want tracked + untracked non-ignored regular files only", paths)
+	}
+
+	t.Run("untracked symlink skipped", func(t *testing.T) {
+		// git lists untracked symlinks, but readGoFiles must skip them rather than follow them.
+		if err := os.Symlink("a.go", filepath.Join(dir, "pkg", "link.go")); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		got, err := LoadWorkingTreeGoFiles(dir)
+		if err != nil {
+			t.Fatalf("LoadWorkingTreeGoFiles: %v", err)
+		}
+		if paths := strings.Join(filePaths(got), ","); paths != want {
+			t.Fatalf("working-tree files = %s, want %s (symlink skipped)", paths, want)
+		}
+	})
+}
+
+func TestWorkingTreeScanPlainDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	writeTestFile(t, dir, "pkg/a.go", "package pkg\n\nfunc A() int { return 1 }\n")
+	writeTestFile(t, dir, "ignored/build.go", "package ignored\n\nfunc I() int { return 4 }\n")
+
+	got, err := LoadWorkingTreeGoFiles(dir)
+	if err != nil {
+		t.Fatalf("LoadWorkingTreeGoFiles: %v", err)
+	}
+	if paths := strings.Join(filePaths(got), ","); paths != "ignored/build.go,pkg/a.go" {
+		t.Fatalf("plain directory files = %s, want full walk", paths)
+	}
+
+	// Listing failures (here: not a git work tree) must be surfaced, not swallowed.
+	if _, err := gitLsGoFiles(dir, "--others", "--exclude-standard"); err == nil {
+		t.Fatal("gitLsGoFiles outside a git work tree: want error, got nil")
+	}
+}
+
+func TestDuplicateBucketSamplingDisclosed(t *testing.T) {
+	dupBody := `
+	total := 0
+	for i := 0; i < len(items); i++ {
+		v := items[i]
+		if v > 10 {
+			total += v * 2
+		} else {
+			total += v + 1
+		}
+	}
+	return total
+`
+	clones := func(n int) string {
+		var b strings.Builder
+		b.WriteString("package pkg\n")
+		for i := range n {
+			fmt.Fprintf(&b, "\nfunc Clone%d(items []int) int {%s}\n", i, dupBody)
+		}
+		return b.String()
+	}
+	opts := DefaultOptions()
+	opts.MinDupTokens = 20
+	opts.MinDupLines = 4
+
+	small := AnalyzeFiles([]SourceFile{{Path: "pkg/clones.go", Content: []byte(clones(2))}}, opts)
+	if small.SampledDupBuckets != 0 || len(small.Duplicates) == 0 {
+		t.Fatalf("small: sampled=%d dups=%d, want 0 sampled and >0 dups", small.SampledDupBuckets, len(small.Duplicates))
+	}
+
+	dir := t.TempDir()
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	writeTestFile(t, dir, "pkg/clones.go", clones(maxFullDupBucket+1))
+
+	var out, errOut bytes.Buffer
+	if _, err := run([]string{"-root", dir, "-deps=false", "-min-dup-tokens=20", "-min-dup-lines=4", "-format=json"}, &out, &errOut); err != nil {
+		t.Fatalf("run: %v (stderr: %s)", err, errOut.String())
+	}
+	var rep Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if rep.Analysis.SampledDupBuckets == 0 {
+		t.Fatalf("SampledDupBuckets = 0, want > 0 with %d identical clones", maxFullDupBucket+1)
+	}
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "duplicate detection sampled") {
+		t.Fatalf("expected duplicate sampling warning, got %v", rep.Warnings)
 	}
 }
 
