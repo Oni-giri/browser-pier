@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -210,6 +212,10 @@ func BenchmarkStoreUsageLocked(b *testing.B) {
 	}
 }
 
+// BenchmarkStoreDiskFree measures diskspace.Free directly: the statfs probe
+// that NewStore installs as the default Store.Free and that reserve and
+// trimLocked call once per loop iteration. No Store is involved; the name
+// groups it with the other Store benchmarks it feeds into.
 func BenchmarkStoreDiskFree(b *testing.B) {
 	b.Run("existing_dir", func(b *testing.B) {
 		dir := b.TempDir()
@@ -356,18 +362,49 @@ func BenchmarkStoreReserveRealFree(b *testing.B) {
 	}
 }
 
+var benchFreeModes = []struct {
+	name     string
+	realFree bool
+}{
+	{name: "stubFree", realFree: false},
+	{name: "realFree", realFree: true},
+}
+
+// checkBenchReservationsDrained asserts that every reservation was released
+// (pending and pendingProf are empty) and that the catalogue still holds
+// exactly wantCount captures totalling wantTotal committed bytes.
+func checkBenchReservationsDrained(b *testing.B, st *Store, wantCount int, wantTotal int64) {
+	b.Helper()
+	st.mu.Lock()
+	pending, pendingProf, captures := len(st.pending), len(st.pendingProf), len(st.byID)
+	total, _ := st.usageLocked()
+	st.mu.Unlock()
+
+	if pending != 0 || pendingProf != 0 {
+		b.Fatalf("reservations not drained: len(pending)=%d len(pendingProf)=%d", pending, pendingProf)
+	}
+	if captures != wantCount {
+		b.Fatalf("catalogue size changed: got %d captures, want %d", captures, wantCount)
+	}
+	if total != wantTotal {
+		b.Fatalf("committed bytes changed: got %d, want %d", total, wantTotal)
+	}
+}
+
+// BenchmarkStoreReserveConcurrent is a lock-contention microbenchmark. Its
+// workers are synthetic: each RunParallel goroutine reserves against a made-up
+// capture ID ("a…") that is not in the catalogue, under a profile picked by
+// worker number rather than by any capture. reserve never checks either, so
+// this isolates the cost of contending on st.mu around sweepLocked,
+// usageLocked and Free. The worker count is GOMAXPROCS and has no relation to
+// the catalogue size. See BenchmarkStoreReserveConcurrentRegistered for the
+// variant where workers are registered running captures.
 func BenchmarkStoreReserveConcurrent(b *testing.B) {
-	for _, mode := range []struct {
-		name     string
-		realFree bool
-	}{
-		{name: "stubFree", realFree: false},
-		{name: "realFree", realFree: true},
-	} {
+	for _, mode := range benchFreeModes {
 		b.Run(mode.name, func(b *testing.B) {
 			for _, count := range benchCaptureCounts {
 				b.Run(fmt.Sprintf("captures=%d", count), func(b *testing.B) {
-					st, _, _, _ := newBenchStore(b, count, mode.realFree)
+					st, expectedTotal, _, _ := newBenchStore(b, count, mode.realFree)
 					if mode.realFree {
 						if free, err := st.Free(); err != nil || free < 64*benchChunkBytes {
 							b.Skipf("insufficient disk space for real Free benchmark: free=%d err=%v", free, err)
@@ -393,11 +430,119 @@ func BenchmarkStoreReserveConcurrent(b *testing.B) {
 					})
 					b.StopTimer()
 
+					checkBenchReservationsDrained(b, st, count, expectedTotal)
+				})
+			}
+		})
+	}
+}
+
+// benchWorker is a capture that a realistic concurrent worker writes to: the
+// ID of a registered running capture and the profile it is catalogued under.
+type benchWorker struct {
+	prof, capID string
+}
+
+// markBenchRunning sets the first n catalogue entries to StateRunning (entry 0
+// already is) and returns them as workers, one distinct capture each. Only the
+// lifecycle state changes, so the catalogue keeps its exact size and committed
+// bytes. n must not exceed the catalogue size.
+func markBenchRunning(b *testing.B, st *Store, n int) []benchWorker {
+	b.Helper()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	workers := make([]benchWorker, n)
+	for i := range workers {
+		ix := st.byID[benchCaptureID(i)]
+		if ix == nil {
+			b.Fatalf("capture %s missing from bench catalogue", benchCaptureID(i))
+		}
+		ix.State = StateRunning
+		ix.EndedAt = nil
+		ix.StopReason = ""
+		workers[i] = benchWorker{prof: ix.Profile, capID: ix.ID}
+	}
+	return workers
+}
+
+// BenchmarkStoreReserveConcurrentRegistered complements
+// BenchmarkStoreReserveConcurrent with realistic workers: each worker is a
+// distinct registered running capture and reserves under that capture's own
+// profile, as concurrent segment writers do in production.
+//
+// The catalogue keeps exactly count captures. Since each worker needs its own
+// capture, the worker count is min(GOMAXPROCS, count); with captures=10 on a
+// machine with more CPUs, only 10 workers run. This is why the benchmark
+// starts its own goroutines instead of using RunParallel, which always starts
+// at least GOMAXPROCS of them. b.N iterations are split exactly across
+// workers. The workers metric reports how many ran.
+//
+// Worker setup (choosing captures, starting goroutines) is done before the
+// timer starts; the goroutines block until the timer is running.
+func BenchmarkStoreReserveConcurrentRegistered(b *testing.B) {
+	for _, mode := range benchFreeModes {
+		b.Run(mode.name, func(b *testing.B) {
+			for _, count := range benchCaptureCounts {
+				b.Run(fmt.Sprintf("captures=%d", count), func(b *testing.B) {
+					st, expectedTotal, _, _ := newBenchStore(b, count, mode.realFree)
+					workers := markBenchRunning(b, st, min(runtime.GOMAXPROCS(0), count))
+					if mode.realFree {
+						if free, err := st.Free(); err != nil || free < int64(len(workers))*benchChunkBytes {
+							b.Skipf("insufficient disk space for real Free benchmark: free=%d err=%v", free, err)
+						}
+					}
+
+					start := make(chan struct{})
+					done := make([]int, len(workers))
+					var wg sync.WaitGroup
+					for w, wk := range workers {
+						iters := b.N / len(workers)
+						if w < b.N%len(workers) {
+							iters++
+						}
+						wg.Go(func() {
+							<-start
+							n := 0
+							for range iters {
+								if !st.reserve(wk.prof, wk.capID, benchChunkBytes) {
+									b.Error("reserve failed unexpectedly")
+									break
+								}
+								st.mu.Lock()
+								st.unreserveLocked(wk.prof, wk.capID, benchChunkBytes)
+								st.mu.Unlock()
+								n++
+							}
+							done[w] = n
+						})
+					}
+
+					b.ReportAllocs()
+					b.ResetTimer()
+					close(start)
+					wg.Wait()
+					b.StopTimer()
+					b.ReportMetric(float64(len(workers)), "workers")
+
+					if b.Failed() {
+						return
+					}
+					total := 0
+					for _, n := range done {
+						total += n
+					}
+					if total != b.N {
+						b.Fatalf("completed %d reservations, want b.N=%d", total, b.N)
+					}
+					checkBenchReservationsDrained(b, st, count, expectedTotal)
+
 					st.mu.Lock()
-					pending := len(st.pending)
-					st.mu.Unlock()
-					if pending != 0 {
-						b.Fatalf("pending map not drained: len=%d", pending)
+					defer st.mu.Unlock()
+					for _, wk := range workers {
+						if ix := st.byID[wk.capID]; ix == nil || ix.State != StateRunning || ix.Profile != wk.prof {
+							b.Fatalf("worker capture %s/%s not a registered running capture after benchmark", wk.prof, wk.capID)
+						}
 					}
 				})
 			}
