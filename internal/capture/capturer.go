@@ -1400,26 +1400,37 @@ func (r *segmentRollover) checkElapsed(elapsed time.Duration, ac *activeCapture,
 	return elapsed >= r.segLen+r.overlap || (r.overlap == 0 && elapsed >= r.segLen)
 }
 
-func (c *Capturer) checkAudioCaps(ac *activeCapture, lim streamLimits, existingBytes, addBytes int64, at time.Time, firstPage, checkMaxSegs bool) (trackResult, Reason, bool) {
+// checkAudioCaps enforces audio segment, capture, and per-minute caps. When
+// onFail is non-nil it is invoked with the failure's gap reason before any
+// warning is logged.
+func (c *Capturer) checkAudioCaps(ac *activeCapture, lim streamLimits, existingBytes, addBytes int64, at time.Time, firstPage, checkMaxSegs bool, onFail func(Reason)) (trackResult, bool) {
+	fail := func(why Reason) {
+		if onFail != nil {
+			onFail(why)
+		}
+	}
 	if existingBytes+addBytes > lim.maxSegBytes {
+		fail(Lost)
 		if firstPage {
 			c.warnOnce(ac, "segment-cap", "audio page exceeds segment cap")
 		} else {
 			c.warnOnce(ac, "segment-cap", "capture segment reached max byte cap")
 		}
-		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, Lost, false
+		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, false
 	}
 	ac.mu.Lock()
 	okCap := ac.checkCaptureCapsLocked(addBytes, lim.maxCapBytes, checkMaxSegs, lim.maxSegs)
 	ac.mu.Unlock()
 	if !okCap {
-		return trackResult{outcome: outLimit}, "", false
+		fail("")
+		return trackResult{outcome: outLimit}, false
 	}
 	if !ac.countMinute(at, addBytes, lim.maxPerMin, firstPage, lim.segsPerMin) {
+		fail(Lost)
 		c.warnOnce(ac, "minute-cap", "capture stream exceeded per-minute rate cap")
-		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, Lost, false
+		return trackResult{outcome: outBadStream, err: ErrOverCap, backoff: lim.retryAfter}, false
 	}
-	return trackResult{}, "", true
+	return trackResult{}, true
 }
 
 func (c *Capturer) checkVideoCaps(ac *activeCapture, lim streamLimits, existingBytes, addBytes int64, at time.Time, firstFrag bool) (trackResult, bool) {
@@ -1466,7 +1477,13 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 
 	body, err := c.dial(ctx, ac.profile, job.handover)
 	if err != nil {
-		res = classifyStreamError(streamPhaseDial, captureStreamSignals(ac, job, ctx, nil), err, 0).res
+		// Audio-only dial failures depend solely on job cancellation, not on
+		// gate or rollover state (unlike the paired classifier).
+		if ctx.Err() != nil {
+			res = trackResult{outcome: outGateClosed}
+		} else {
+			res = trackResult{outcome: outDialFailed, err: err}
+		}
 		return
 	}
 	defer func() { _ = body.Close() }()
@@ -1535,7 +1552,7 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 
 		if draft == nil {
 			firstLen := int64(len(headers) + len(page.Raw))
-			if capRes, _, ok := c.checkAudioCaps(ac, lim, 0, firstLen, at, true, true); !ok {
+			if capRes, ok := c.checkAudioCaps(ac, lim, 0, firstLen, at, true, true, nil); !ok {
 				res = capRes
 				return
 			}
@@ -1570,8 +1587,8 @@ func (c *Capturer) runStream(ctx context.Context, ac *activeCapture, job *stream
 			return
 		}
 
-		if capRes, gapWhy, ok := c.checkAudioCaps(ac, lim, draft.bytes, pageLen, at, false, false); !ok {
-			commitDraft(gapWhy)
+		// commitDraft runs before any cap warning is logged.
+		if capRes, ok := c.checkAudioCaps(ac, lim, draft.bytes, pageLen, at, false, false, commitDraft); !ok {
 			res = capRes
 			return
 		}
@@ -1824,7 +1841,7 @@ func (c *Capturer) runPairedAudioTrack(
 
 		if !openedSelf {
 			firstLen := int64(len(headers) + len(page.Raw))
-			if capRes, _, ok := c.checkAudioCaps(ac, lim, 0, firstLen, at, true, false); !ok {
+			if capRes, ok := c.checkAudioCaps(ac, lim, 0, firstLen, at, true, false, nil); !ok {
 				state.segCancel()
 				return capRes
 			}
@@ -1832,11 +1849,12 @@ func (c *Capturer) runPairedAudioTrack(
 			buf = append(buf, headers...)
 			buf = append(buf, page.Raw...)
 			if err := draft.openAudio(buf); err != nil {
-				state.segCancel()
 				if errors.Is(err, ErrNoRoom) {
+					state.segCancel()
 					return trackResult{outcome: outNoRoom, err: err}
 				}
 				c.warnOnce(ac, "create", "creating capture segment", "err", err)
+				state.segCancel()
 				return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 			}
 			openedSelf = true
@@ -1849,16 +1867,17 @@ func (c *Capturer) runPairedAudioTrack(
 			return trackResult{outcome: outRolledOver}
 		}
 		pageLen := int64(len(page.Raw))
-		if capRes, _, ok := c.checkAudioCaps(ac, lim, audioWritten, pageLen, at, false, false); !ok {
+		if capRes, ok := c.checkAudioCaps(ac, lim, audioWritten, pageLen, at, false, false, nil); !ok {
 			state.segCancel()
 			return capRes
 		}
 		if err := draft.writeAudio(page.Raw); err != nil {
-			state.segCancel()
 			if errors.Is(err, ErrNoRoom) {
+				state.segCancel()
 				return trackResult{outcome: outNoRoom, err: err}
 			}
 			c.warnOnce(ac, "write", "writing capture segment", "err", err)
+			state.segCancel()
 			return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 		}
 		audioWritten += pageLen
@@ -1931,11 +1950,12 @@ func (c *Capturer) runPairedVideoTrack(
 			buf = append(buf, initBytes...)
 			buf = append(buf, frag...)
 			if err := draft.openVideo(buf); err != nil {
-				state.segCancel()
 				if errors.Is(err, ErrNoRoom) {
+					state.segCancel()
 					return trackResult{outcome: outNoRoom, err: err}
 				}
 				c.warnOnce(ac, "create-video", "creating video capture segment", "err", err)
+				state.segCancel()
 				return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 			}
 			openedSelf = true
@@ -1953,11 +1973,12 @@ func (c *Capturer) runPairedVideoTrack(
 			return capRes
 		}
 		if err := draft.writeVideo(frag); err != nil {
-			state.segCancel()
 			if errors.Is(err, ErrNoRoom) {
+				state.segCancel()
 				return trackResult{outcome: outNoRoom, err: err}
 			}
 			c.warnOnce(ac, "write-video", "writing video capture segment", "err", err)
+			state.segCancel()
 			return trackResult{outcome: outBadStream, err: err, backoff: lim.retryAfter}
 		}
 		videoWritten += fragLen

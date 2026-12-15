@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -119,14 +120,22 @@ type PkgTestInfo struct {
 
 // Analysis contains the full maintainability snapshot for a tree of Go files.
 type Analysis struct {
-	ProdStats         CodeStats              `json:"prod_stats"`
-	TestStats         CodeStats              `json:"test_stats"`
-	ExcludedGenerated []string               `json:"excluded_generated,omitempty"`
-	ParseErrors       []string               `json:"parse_errors,omitempty"`
-	Files             []FileMetric           `json:"files"`
-	Funcs             []FuncMetric           `json:"funcs"`
-	Duplicates        []DuplicatePair        `json:"duplicates,omitempty"`
+	ProdStats         CodeStats       `json:"prod_stats"`
+	TestStats         CodeStats       `json:"test_stats"`
+	ExcludedGenerated []string        `json:"excluded_generated,omitempty"`
+	ParseErrors       []string        `json:"parse_errors,omitempty"`
+	Files             []FileMetric    `json:"files"`
+	Funcs             []FuncMetric    `json:"funcs"`
+	Duplicates        []DuplicatePair `json:"duplicates,omitempty"`
+	// SampledDupBuckets counts token-window buckets larger than maxFullDupBucket
+	// whose occurrences were only compared against the first one, so duplicate
+	// pairs among the remaining occurrences may be missing.
+	SampledDupBuckets int                    `json:"sampled_dup_buckets,omitempty"`
 	PkgTests          map[string]PkgTestInfo `json:"pkg_tests,omitempty"`
+
+	// sourceDirs records every directory holding a non-skipped .go source,
+	// including generated and unparsable files.
+	sourceDirs map[string]struct{}
 }
 
 // shouldSkipDir reports whether a directory segment should be excluded.
@@ -194,10 +203,43 @@ func WalkGoFiles(rootDir string) ([]SourceFile, error) {
 	return files, nil
 }
 
+// readGoFiles loads the given slash-separated paths relative to rootDir.
+// Paths that no longer exist (e.g. tracked but deleted in the working tree)
+// and non-regular files are skipped, so symlinks are never followed.
+func readGoFiles(rootDir string, relPaths []string) ([]SourceFile, error) {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("open root %s: %w", rootDir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	files := make([]SourceFile, 0, len(relPaths))
+	for _, rel := range relPaths {
+		info, err := root.Lstat(rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", rel, err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		content, err := root.ReadFile(rel)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", rel, err)
+		}
+		files = append(files, SourceFile{Path: rel, Content: content})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
 // AnalyzeFiles parses and measures a collection of Go source files.
 func AnalyzeFiles(sources []SourceFile, opts Options) *Analysis {
 	out := &Analysis{
-		PkgTests: make(map[string]PkgTestInfo),
+		PkgTests:   make(map[string]PkgTestInfo),
+		sourceDirs: make(map[string]struct{}),
 	}
 
 	sorted := make([]SourceFile, len(sources))
@@ -211,6 +253,7 @@ func AnalyzeFiles(sources []SourceFile, opts Options) *Analysis {
 		if shouldSkipGoPath(relPath) {
 			continue
 		}
+		out.sourceDirs[path.Dir(relPath)] = struct{}{}
 
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, relPath, sf.Content, parser.ParseComments)
@@ -296,7 +339,7 @@ func AnalyzeFiles(sources []SourceFile, opts Options) *Analysis {
 			}
 
 			if isTest && fn.Recv == nil {
-				if isTestFuncName(fn.Name.Name) {
+				if isTestFuncDecl(fn) {
 					fm.TestFuncs++
 				}
 				if isBenchFuncName(fn.Name.Name) {
@@ -327,7 +370,7 @@ func AnalyzeFiles(sources []SourceFile, opts Options) *Analysis {
 		out.Files = append(out.Files, fm)
 	}
 
-	out.Duplicates = detectDuplicates(prodTokens, opts.MinDupTokens, opts.MinDupLines)
+	out.Duplicates, out.SampledDupBuckets = detectDuplicates(prodTokens, opts.MinDupTokens, opts.MinDupLines)
 	return out
 }
 
@@ -348,6 +391,43 @@ func isTestFuncName(name string) bool {
 	}
 	next := name[len("Test")]
 	return next < 'a' || next > 'z'
+}
+
+// isTestFuncDecl mirrors go test discovery: TestMain(*testing.M) is the
+// package test harness rather than a test, while TestMain(*testing.T) is an
+// ordinary test.
+func isTestFuncDecl(fn *ast.FuncDecl) bool {
+	name := fn.Name.Name
+	if !isTestFuncName(name) {
+		return false
+	}
+	if name == "TestMain" {
+		return hasSinglePtrParam(fn, "T")
+	}
+	return true
+}
+
+// hasSinglePtrParam reports whether fn has no results and exactly one
+// parameter of type *typeName or *pkg.typeName (matching go test's check).
+func hasSinglePtrParam(fn *ast.FuncDecl, typeName string) bool {
+	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+		return false
+	}
+	params := fn.Type.Params
+	if params == nil || len(params.List) != 1 || len(params.List[0].Names) > 1 {
+		return false
+	}
+	ptr, ok := params.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := ptr.X.(type) {
+	case *ast.Ident:
+		return x.Name == typeName
+	case *ast.SelectorExpr:
+		return x.Sel.Name == typeName
+	}
+	return false
 }
 
 func isBenchFuncName(name string) bool {
@@ -700,9 +780,14 @@ type rawDuplicate struct {
 	length       int
 }
 
+// maxFullDupBucket is the largest token-window bucket compared pairwise; larger
+// buckets only compare their first occurrence against the rest.
+const maxFullDupBucket = 16
+
 // detectDuplicates finds statement-aligned normalized AST token blocks shared
-// across production functions.
-func detectDuplicates(streams []funcTokenStream, minTokens, minLines int) []DuplicatePair {
+// across production functions. It also returns how many buckets were sampled
+// because they exceeded maxFullDupBucket occurrences.
+func detectDuplicates(streams []funcTokenStream, minTokens, minLines int) ([]DuplicatePair, int) {
 	if minTokens < 1 {
 		minTokens = 1
 	}
@@ -725,17 +810,18 @@ func detectDuplicates(streams []funcTokenStream, minTokens, minLines int) []Dupl
 		}
 	}
 
-	const maxFullBucket = 16
 	var candidates []rawDuplicate
 	seenStarts := make(map[[4]int]struct{})
+	sampled := 0
 
 	for _, occs := range buckets {
 		if len(occs) < 2 {
 			continue
 		}
 		limitI := len(occs)
-		if len(occs) > maxFullBucket {
+		if len(occs) > maxFullDupBucket {
 			limitI = 1
+			sampled++
 		}
 		for i := 0; i < limitI; i++ {
 			for j := i + 1; j < len(occs); j++ {
@@ -854,7 +940,7 @@ func detectDuplicates(streams []funcTokenStream, minTokens, minLines int) []Dupl
 		return pairs[i].StartLineB < pairs[j].StartLineB
 	})
 
-	return pairs
+	return pairs, sampled
 }
 
 func hashTokens(toks []normTok) uint64 {

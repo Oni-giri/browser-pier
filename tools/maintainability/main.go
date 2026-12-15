@@ -111,13 +111,16 @@ func run(args []string, stdout, stderr io.Writer) (bool, error) {
 			headSHA = sha
 			rep.Target = fmt.Sprintf("working tree (HEAD %s)", headSHA)
 		}
-		currSources, err = WalkGoFiles(absRoot)
+		currSources, err = LoadWorkingTreeGoFiles(absRoot)
 		if err != nil {
 			return *failOnError, err
 		}
 	}
 
 	rep.Analysis = AnalyzeFiles(currSources, opts)
+	if n := rep.Analysis.SampledDupBuckets; n > 0 {
+		rep.Warnings = append(rep.Warnings, dupSamplingWarning("current", n))
+	}
 
 	if *includeDeps {
 		if *headRef != "" {
@@ -146,6 +149,9 @@ func run(args []string, stdout, stderr io.Writer) (bool, error) {
 			return *failOnError, err
 		}
 		baseAnalysis := AnalyzeFiles(baseSources, opts)
+		if n := baseAnalysis.SampledDupBuckets; n > 0 {
+			rep.Warnings = append(rep.Warnings, dupSamplingWarning("baseline", n))
+		}
 		diff := ComputeDiff(baseAnalysis, rep.Analysis, changed, opts, rep.Deps)
 		diff.BaseRef = *baseRef
 		diff.BaseSHA = baseSHA
@@ -155,7 +161,7 @@ func run(args []string, stdout, stderr io.Writer) (bool, error) {
 		if *includeCover {
 			if *headRef != "" {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("coverage collection skipped when -head %q is set (go test -cover runs against the working tree, not that git ref)", *headRef))
-			} else if len(diff.ChangedPackages) > 0 {
+			} else if pkgDirs := testablePackageDirs(diff.ChangedPackages); len(pkgDirs) > 0 {
 				modPath := ""
 				if rep.Deps != nil {
 					modPath = rep.Deps.ModulePath
@@ -166,10 +172,6 @@ func run(args []string, stdout, stderr io.Writer) (bool, error) {
 					} else {
 						modPath = mp
 					}
-				}
-				pkgDirs := make([]string, len(diff.ChangedPackages))
-				for i, pd := range diff.ChangedPackages {
-					pkgDirs[i] = pd.Package
 				}
 				covMap, covErr := collectPackageCoverage(absRoot, modPath, pkgDirs)
 				if covErr != nil {
@@ -195,6 +197,23 @@ func run(args []string, stdout, stderr io.Writer) (bool, error) {
 	}
 	renderMarkdown(stdout, rep)
 	return *failOnError, nil
+}
+
+// testablePackageDirs returns the changed packages that still exist. Entirely
+// removed packages have nothing to test; go test would fail on them.
+func testablePackageDirs(pkgs []PackageDiff) []string {
+	dirs := make([]string, 0, len(pkgs))
+	for _, pd := range pkgs {
+		if !pd.Removed {
+			dirs = append(dirs, pd.Package)
+		}
+	}
+	return dirs
+}
+
+func dupSamplingWarning(snapshot string, buckets int) string {
+	return fmt.Sprintf("duplicate detection sampled %d token-window bucket(s) with more than %d occurrences in the %s snapshot: only the first occurrence in each was compared against the others, so some duplicate pairs may be missing",
+		buckets, maxFullDupBucket, snapshot)
 }
 
 func detectToolVersions() ToolVersions {
@@ -231,7 +250,7 @@ func renderMarkdown(w io.Writer, rep *Report) {
 	writef(w, "- **Toolchain:** `%s` | `golangci-lint`: `%s`\n", rep.Tools.Go, rep.Tools.GolangciLint)
 	writef(w, "- **Thresholds:** large function >= `%d` lines, complex function >= `%d`, duplicate block >= `%d` normalized AST tokens and >= `%d` lines\n",
 		opts.MaxFuncLines, opts.MaxComplexity, opts.MinDupTokens, opts.MinDupLines)
-	writef(w, "- **Exclusions:** generated Go files (`// Code generated ... DO NOT EDIT.`, excluded: `%d`), `vendor/`, dot-directories, `node_modules/`\n\n",
+	writef(w, "- **Exclusions:** generated Go files (`// Code generated ... DO NOT EDIT.`, excluded: `%d`), `vendor/`, dot-directories, `node_modules/`, git-ignored files (working tree inside git)\n\n",
 		len(a.ExcludedGenerated))
 
 	if len(rep.Warnings) > 0 {
@@ -372,16 +391,20 @@ func renderDiffSection(w io.Writer, d *DiffReport, opts Options) {
 				fanIn = fmt.Sprintf("%d", p.FanIn)
 				fanOut = fmt.Sprintf("%d", p.FanOut)
 			}
+			label := "`" + p.Package + "`"
+			if p.Removed {
+				label += " (removed)"
+			}
 			if hasCov {
 				cov := p.Coverage
 				if cov == "" {
 					cov = "n/a"
 				}
-				writef(w, "| `%s` | %d / %d | %d | %d | %d | %s | %s | `%s` |\n",
-					p.Package, p.ChangedProd, p.ChangedTest, p.TestFiles, p.TestFuncs, p.BenchFuncs, fanIn, fanOut, cov)
+				writef(w, "| %s | %d / %d | %d | %d | %d | %s | %s | `%s` |\n",
+					label, p.ChangedProd, p.ChangedTest, p.TestFiles, p.TestFuncs, p.BenchFuncs, fanIn, fanOut, cov)
 			} else {
-				writef(w, "| `%s` | %d / %d | %d | %d | %d | %s | %s |\n",
-					p.Package, p.ChangedProd, p.ChangedTest, p.TestFiles, p.TestFuncs, p.BenchFuncs, fanIn, fanOut)
+				writef(w, "| %s | %d / %d | %d | %d | %d | %s | %s |\n",
+					label, p.ChangedProd, p.ChangedTest, p.TestFiles, p.TestFuncs, p.BenchFuncs, fanIn, fanOut)
 			}
 		}
 		writef(w, "\n")

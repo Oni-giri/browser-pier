@@ -60,6 +60,7 @@ type PackageDiff struct {
 	FanIn         int    `json:"fan_in"`
 	FanOut        int    `json:"fan_out"`
 	HasDepInfo    bool   `json:"has_dep_info"`
+	Removed       bool   `json:"removed,omitempty"` // no Go sources remain in the current snapshot
 	Coverage      string `json:"coverage,omitempty"`
 	CoverageState string `json:"coverage_status,omitempty"`
 }
@@ -240,26 +241,72 @@ func ListChangedGoFiles(rootDir, baseRef, headRef string) ([]ChangedFile, error)
 
 	// Include untracked .go files when comparing against the working tree.
 	if headRef == "" {
-		untrackedCmd := exec.Command("git", "-C", rootDir, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", "*.go") //nolint:gosec // fixed git invocation
-		uOut, uErr := untrackedCmd.Output()
-		if uErr == nil {
-			uSc := bufio.NewScanner(bytes.NewReader(uOut))
-			for uSc.Scan() {
-				p := path.Clean(filepath.ToSlash(strings.TrimSpace(uSc.Text())))
-				if p == "." || shouldSkipGoPath(p) {
-					continue
-				}
-				if _, ok := seen[p]; ok {
-					continue
-				}
-				seen[p] = struct{}{}
-				changed = append(changed, ChangedFile{Status: "A", Path: p})
+		untracked, err := gitLsGoFiles(rootDir, "--others", "--exclude-standard")
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range untracked {
+			if _, ok := seen[p]; ok {
+				continue
 			}
+			seen[p] = struct{}{}
+			changed = append(changed, ChangedFile{Status: "A", Path: p})
 		}
 	}
 
 	sort.Slice(changed, func(i, j int) bool { return changed[i].Path < changed[j].Path })
 	return changed, nil
+}
+
+// gitLsGoFiles runs `git ls-files -z <flags> -- *.go` in rootDir and returns
+// cleaned, deduplicated, non-excluded paths relative to rootDir.
+func gitLsGoFiles(rootDir string, flags ...string) ([]string, error) {
+	args := append([]string{"-C", rootDir, "ls-files", "-z"}, flags...)
+	args = append(args, "--", "*.go")
+	cmd := exec.Command("git", args...) //nolint:gosec // fixed git flags
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files %s: %w: %s", strings.Join(flags, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	seen := make(map[string]struct{})
+	var paths []string
+	for _, raw := range strings.Split(string(out), "\x00") {
+		if raw == "" {
+			continue
+		}
+		p := path.Clean(filepath.ToSlash(raw))
+		if p == "." || shouldSkipGoPath(p) {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	return paths, nil
+}
+
+// LoadWorkingTreeGoFiles loads the working-tree Go sources under rootDir. Inside a
+// git work tree it reads tracked plus untracked non-ignored files, matching the
+// file set ListChangedGoFiles diffs against; otherwise it walks rootDir as a
+// plain directory.
+func LoadWorkingTreeGoFiles(rootDir string) ([]SourceFile, error) {
+	if !isGitWorkTree(rootDir) {
+		return WalkGoFiles(rootDir)
+	}
+	paths, err := gitLsGoFiles(rootDir, "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	return readGoFiles(rootDir, paths)
+}
+
+func isGitWorkTree(rootDir string) bool {
+	out, err := exec.Command("git", "-C", rootDir, "rev-parse", "--is-inside-work-tree").Output() //nolint:gosec // fixed git invocation
+	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
 // ComputeDiff compares baseline and current Analysis snapshots across changed Go files.
@@ -276,7 +323,7 @@ func ComputeDiff(base, curr *Analysis, changed []ChangedFile, opts Options, deps
 	changedCurr, changedBase, renameFrom, pkgChanges := diffChangedFiles(base, curr, changed, dr)
 	dr.ChangedFuncs = diffProdFuncs(base, curr, changedCurr, changedBase, renameFrom, opts)
 	dr.AddedDuplicates, dr.ResolvedDuplicates = diffDuplicates(base.Duplicates, curr.Duplicates, changedCurr, changedBase, renameFrom)
-	dr.ChangedPackages = buildPackageDiffs(pkgChanges, curr.PkgTests, deps)
+	dr.ChangedPackages = buildPackageDiffs(pkgChanges, curr.PkgTests, deps, curr.sourceDirs)
 	return dr
 }
 
@@ -340,20 +387,29 @@ func diffChangedFiles(
 		})
 
 		if hasCurr {
-			pkgDir := path.Dir(cf.Path)
-			pc := pkgChanges[pkgDir]
-			if pc == nil {
-				pc = &pkgChangeCount{}
-				pkgChanges[pkgDir] = pc
-			}
-			if isTest {
-				pc.test++
-			} else {
-				pc.prod++
-			}
+			countPkgChange(pkgChanges, cf.Path)
+		}
+		// Also count the baseline package so deletion-only packages and the
+		// source side of cross-package renames are reported.
+		if hasBase && (!hasCurr || path.Dir(bfKey) != path.Dir(cf.Path)) {
+			countPkgChange(pkgChanges, bfKey)
 		}
 	}
 	return changedCurr, changedBase, renameFrom, pkgChanges
+}
+
+func countPkgChange(pkgChanges map[string]*pkgChangeCount, filePath string) {
+	pkgDir := path.Dir(filePath)
+	pc := pkgChanges[pkgDir]
+	if pc == nil {
+		pc = &pkgChangeCount{}
+		pkgChanges[pkgDir] = pc
+	}
+	if strings.HasSuffix(filePath, "_test.go") {
+		pc.test++
+	} else {
+		pc.prod++
+	}
 }
 
 func diffProdFuncs(
@@ -515,6 +571,7 @@ func buildPackageDiffs(
 	pkgChanges map[string]*pkgChangeCount,
 	pkgTests map[string]PkgTestInfo,
 	deps *DepReport,
+	currDirs map[string]struct{},
 ) []PackageDiff {
 	depMap := make(map[string]PackageDep)
 	if deps != nil {
@@ -545,6 +602,10 @@ func buildPackageDiffs(
 			pd.FanIn = d.FanIn
 			pd.FanOut = d.FanOut
 			pd.HasDepInfo = true
+		}
+		if currDirs != nil {
+			_, exists := currDirs[dir]
+			pd.Removed = !exists
 		}
 		out = append(out, pd)
 	}

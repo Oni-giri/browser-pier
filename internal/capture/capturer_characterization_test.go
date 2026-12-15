@@ -35,6 +35,19 @@ func (h *captureLogHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *captureLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *captureLogHandler) WithGroup(string) slog.Handler      { return h }
 
+// syncHookHandler invokes onRecord synchronously on the logging goroutine.
+type syncHookHandler struct {
+	onRecord func(slog.Record)
+}
+
+func (h *syncHookHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *syncHookHandler) Handle(_ context.Context, r slog.Record) error {
+	h.onRecord(r)
+	return nil
+}
+func (h *syncHookHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *syncHookHandler) WithGroup(string) slog.Handler      { return h }
+
 func (h *captureLogHandler) messages() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -72,11 +85,22 @@ func newRecordingClock(start time.Time) *recordingClock {
 	return &recordingClock{fakeClock: newFakeClock(start)}
 }
 
+// afterFunc registers the timer with the fake clock and records d while
+// holding recMu for both steps. Tests wait on scheduled() and then call
+// advance(); if d were visible before the timer was registered, advance could
+// run first and the timer would miss its deadline, stalling the test. Holding
+// recMu across both steps means scheduled() only reports timers that advance
+// can already fire.
+//
+// Lock order is recMu -> fakeClock.mu. Nothing acquires recMu while holding
+// fakeClock.mu: fakeClock.afterFunc releases mu before returning, and advance
+// runs callbacks (which may re-enter afterFunc) after releasing mu.
 func (rc *recordingClock) afterFunc(d time.Duration, fn func()) Timer {
 	rc.recMu.Lock()
+	defer rc.recMu.Unlock()
+	timer := rc.fakeClock.afterFunc(d, fn)
 	rc.durations = append(rc.durations, d)
-	rc.recMu.Unlock()
-	return rc.fakeClock.afterFunc(d, fn)
+	return timer
 }
 
 func (rc *recordingClock) scheduled() []time.Duration {
@@ -202,6 +226,23 @@ func TestCharacterizationAudioWorkerOutcomePrecedence(t *testing.T) {
 			cancelCtx:   true,
 			wantOutcome: outGateClosed,
 			wantBackoff: 0,
+		},
+		{
+			name:        "dial failure with gate closed and live ctx yields dial failed",
+			stage:       "dial",
+			gateOpen:    false,
+			wantOutcome: outDialFailed,
+			wantBackoff: 0,
+			wantErr:     true,
+		},
+		{
+			name:        "dial failure with rollover and live ctx yields dial failed",
+			stage:       "dial",
+			gateOpen:    true,
+			rolledOver:  true,
+			wantOutcome: outDialFailed,
+			wantBackoff: 0,
+			wantErr:     true,
 		},
 		{
 			name:        "dial failure with cancelled ctx and gate closed yields gate closed",
@@ -1396,6 +1437,104 @@ func TestCharacterizationCapsNoRoomAndCommitFailure(t *testing.T) {
 		}
 		assertStoreReservationsClean(t, st, testCap1)
 	})
+}
+
+// TestCharacterizationAudioCapCommitsBeforeWarning verifies that when a
+// subsequent audio-only page trips the segment or per-minute cap, the open
+// draft is committed before the cap warning is logged. runStream runs on the
+// test goroutine with an in-memory body and a fixed clock, and the log hook
+// runs synchronously, so no sleeps or background assertions are needed.
+func TestCharacterizationAudioCapCommitsBeforeWarning(t *testing.T) {
+	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		wantMsg string
+	}{
+		{name: "segment cap", mode: "seg-cap", wantMsg: "capture segment reached max byte cap"},
+		{name: "minute cap", mode: "minute-cap", wantMsg: "capture stream exceeded per-minute rate cap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, _ := newTestStore(t)
+			ac := newDirectActiveCapture(t, st, testCap1, false, baseNow)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			job := &streamJob{id: 1, epoch: 1, cancel: cancel}
+			ac.cancels[1] = cancel
+
+			var (
+				warned          int
+				segsAtWarn      int
+				draftsAtWarn    int
+				lookupErrAtWarn error
+				otherMsgs       []string
+			)
+			hook := &syncHookHandler{onRecord: func(r slog.Record) {
+				if r.Message != tc.wantMsg {
+					otherMsgs = append(otherMsgs, r.Message)
+					return
+				}
+				warned++
+				info, err := st.GetInSession(testProf, testSess, testCap1)
+				lookupErrAtWarn = err
+				segsAtWarn = len(info.Segments)
+				ac.mu.Lock()
+				draftsAtWarn = ac.draftsOpen
+				ac.mu.Unlock()
+			}}
+
+			var body []byte
+			body = append(body, testOggHeaders(1)...)
+			body = append(body, testAudioPage(1, 2, 'A', 40)...)
+			body = append(body, testAudioPage(1, 3, 'B', 200)...)
+			dial := func(context.Context, string, bool) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(body)), nil
+			}
+
+			c := NewCapturer(st, dial, slog.New(hook))
+			c.retryAfter = 10 * time.Millisecond
+			if tc.mode == "seg-cap" {
+				c.maxSegmentBytes = 250
+			} else {
+				c.maxPerMinute = 250
+			}
+			c.SetClock(func() time.Time { return baseNow }, nil)
+			defer c.Close()
+
+			c.runStream(ctx, ac, job)
+			ev := readDoneEvent(t, ac)
+
+			if ev.outcome != outBadStream || !errors.Is(ev.err, ErrOverCap) {
+				t.Fatalf("outcome = %v err = %v, want outBadStream ErrOverCap", ev.outcome, ev.err)
+			}
+			if len(otherMsgs) != 0 {
+				t.Fatalf("unexpected warnings = %v", otherMsgs)
+			}
+			if warned != 1 {
+				t.Fatalf("cap warning count = %d, want 1", warned)
+			}
+			if lookupErrAtWarn != nil {
+				t.Fatalf("GetInSession at warning: %v", lookupErrAtWarn)
+			}
+			if segsAtWarn != 1 || draftsAtWarn != 0 {
+				t.Fatalf("at warning: segments=%d draftsOpen=%d, want committed segment (1, 0)", segsAtWarn, draftsAtWarn)
+			}
+
+			ac.mu.Lock()
+			gapWhy := ac.gapWhy
+			inFlight := ac.inFlight
+			ac.mu.Unlock()
+			if gapWhy != Lost {
+				t.Fatalf("ac.gapWhy = %q, want %q", gapWhy, Lost)
+			}
+			if inFlight != 0 {
+				t.Fatalf("inFlight = %d, want 0", inFlight)
+			}
+			assertStoreReservationsClean(t, st, testCap1)
+		})
+	}
 }
 
 // TestClassifyStreamErrorTruthTable exhaustively verifies the shared stream

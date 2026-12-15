@@ -473,16 +473,21 @@ func (f *fixture) ticket(token, sessionID string) string {
 	return out.CDPURL
 }
 
+// unauthenticatedRoutes are the method and path pairs that must refuse a
+// request without a token, shared by TestEveryRouteNeedsAToken and
+// TestHandlerServeHTTPParityWithHTTPServer.
+var unauthenticatedRoutes = [][2]string{
+	{"GET", "/api/profiles"}, {"POST", "/api/profiles"}, {"POST", "/api/sessions"}, {"GET", "/api/sessions"},
+	{"GET", "/api/sessions/x"}, {"DELETE", "/api/sessions/x"}, {"GET", "/api/sessions/x/screenshot"},
+	{"POST", "/api/sessions/x/click"}, {"POST", "/api/sessions/x/type"}, {"POST", "/api/sessions/x/computer"}, {"GET", "/cdp/google"}, {"GET", "/cdp/google/json/version"},
+}
+
 func TestEveryRouteNeedsAToken(t *testing.T) {
 	f := newHandlerFixture(t)
 	if f.srv != nil {
 		t.Fatal("handler fixture unexpectedly started an HTTP listener")
 	}
-	for _, r := range [][2]string{
-		{"GET", "/api/profiles"}, {"POST", "/api/profiles"}, {"POST", "/api/sessions"}, {"GET", "/api/sessions"},
-		{"GET", "/api/sessions/x"}, {"DELETE", "/api/sessions/x"}, {"GET", "/api/sessions/x/screenshot"},
-		{"POST", "/api/sessions/x/click"}, {"POST", "/api/sessions/x/type"}, {"POST", "/api/sessions/x/computer"}, {"GET", "/cdp/google"}, {"GET", "/cdp/google/json/version"},
-	} {
+	for _, r := range unauthenticatedRoutes {
 		if code := f.call("", r[0], r[1], "{}", nil); code != http.StatusUnauthorized {
 			t.Errorf("%s %s without a token: %d", r[0], r[1], code)
 		}
@@ -1143,14 +1148,15 @@ func TestNoRoomMessageCountsAnonymousImportAsOther(t *testing.T) {
 // middleware and yields the same status and body as an HTTP round trip.
 func TestHandlerServeHTTPParityWithHTTPServer(t *testing.T) {
 	f := newFixture(t)
-	cases := []struct {
+	type parityCase struct {
 		name    string
 		token   string
 		method  string
 		path    string
 		body    string
 		headers map[string]string
-	}{
+	}
+	cases := []parityCase{
 		{
 			name:   "missing token refused",
 			method: http.MethodGet,
@@ -1185,6 +1191,16 @@ func TestHandlerServeHTTPParityWithHTTPServer(t *testing.T) {
 			path:   "/api/sessions/nope/snapshot",
 			body:   strings.Repeat(" ", (64<<10)+1),
 		},
+	}
+	// Every route TestEveryRouteNeedsAToken refuses without a token, with
+	// the same body it sends.
+	for _, r := range unauthenticatedRoutes {
+		cases = append(cases, parityCase{
+			name:   "unauthenticated " + r[0] + " " + r[1],
+			method: r[0],
+			path:   r[1],
+			body:   "{}",
+		})
 	}
 
 	for _, tc := range cases {

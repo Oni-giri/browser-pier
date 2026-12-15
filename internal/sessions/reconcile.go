@@ -231,7 +231,7 @@ func (m *Manager) fencePickedUp(running []reconcilePickedUp) []reconcileStop {
 	var unfenced []reconcileStop
 	for _, p := range running {
 		emptied.Go(func() {
-			if stop, ok := m.fencePickedUpOne(p); ok {
+			if stop, mustStop := m.fencePickedUpOne(p); mustStop {
 				unfencedMu.Lock()
 				unfenced = append(unfenced, stop)
 				unfencedMu.Unlock()
