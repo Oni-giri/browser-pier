@@ -281,6 +281,8 @@ func TestOversizeAndOverRateStreamsAreCut(t *testing.T) {
 		if total := ix.Bytes(); total > 8<<10 {
 			t.Fatalf("%d bytes written in a minute, over the %d cap", total, 8<<10)
 		}
+		// The segment is committed before the recorder logs the warning.
+		waitFor(t, "the per-minute cap warning", func() bool { return lb.count("per-minute cap") > 0 })
 		if n := lb.count("per-minute cap"); n != 1 {
 			t.Fatalf("%d warnings, want 1", n)
 		}
