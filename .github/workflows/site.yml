@@ -47,7 +47,7 @@ jobs:
           mkdir -p ../_site
           cp -R dist ../_site/docs
           printf '<!doctype html><meta charset="utf-8"><title>BrowserPier</title><meta http-equiv="refresh" content="0; url=/docs/"><link rel="canonical" href="https://browserpier.com/docs/"><a href="/docs/">BrowserPier docs</a>\n' > ../_site/index.html
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name == 'workflow_dispatch'
         with:
           path: _site
