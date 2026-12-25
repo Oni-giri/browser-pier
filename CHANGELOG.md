@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0
+
+**Before you update**
+
+- Back up your data directory before starting 0.10.0. It adds profile settings to the database. To roll back to 0.9.0, restore the backup first.
+- DevTools diagnostics start off for every profile. To enable them, stop the browser, edit the profile and select **Enable DevTools diagnostics** under **Advanced**. This applies to every agent with access to that profile in API mode. Visual mode is unchanged.
+- Use a dedicated development profile. Sites can detect diagnostics, and recording can affect performance. Console messages and URL paths can contain sensitive data. After you hand back control, delayed page activity from your turn can still appear in diagnostics.
+
+**New**
+
+- Inspect an element with `browser_inspect` to see what covers it or prevents a click. With diagnostics enabled, inspect computed styles, winning CSS declarations and event listeners.
+- Read console errors and generated JavaScript locations, inspect resource timings and measure page responsiveness. Pass `debug: true` to `act` to trace a single action without repeating it.
+- Start a bounded, in-memory recording with `browser_debug`. Use `browser_diagnose` to follow an action through navigation, console messages and network failures. Taking control clears the recording. Start a new one after handing back.
+- Inspect individual requests, redirects, WebSocket frames and server-sent events. Sensitive details require a separate origin grant. Approve only development origins you trust. `browser_storage` shows web storage, cookie metadata and service workers for an approved origin.
+- Reproduce problems with a different viewport, slow or offline networking, disabled cache or service worker bypass. Reset the settings with `browser_simulate` or stop recording to request restoration.
+
 ## 0.9.0
 
 **Before you update:**
