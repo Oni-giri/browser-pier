@@ -250,6 +250,12 @@ var migrations = []string{
 	CREATE INDEX vault_fill_history_profile ON vault_fill_history(profile, created_at);
 	CREATE INDEX vault_fill_history_created ON vault_fill_history(created_at);
 	ALTER TABLE handoffs ADD COLUMN item_name TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE profiles ADD COLUMN devtools INTEGER NOT NULL DEFAULT 0;`,
+	// Trusted debugging origins (newline-separated canonical HTTP(S) origins)
+	// and explicit all-origins opt-in for isolated development. Empty/off by
+	// default so existing and new profiles grant metadata only.
+	`ALTER TABLE profiles ADD COLUMN devtools_origins TEXT NOT NULL DEFAULT '';
+	ALTER TABLE profiles ADD COLUMN devtools_all_origins INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it.

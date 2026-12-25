@@ -12,7 +12,9 @@ import (
 // a list that allows input or DOM writes is never handed to code that
 // shouldn't have them.
 //
-// Some methods are never allowed, whoever asks:
+// Generic calls cannot send these methods. ConsoleSummary, ObserveNetwork,
+// StartDebugStream, the inspect CSS helpers and the storage inspection helpers
+// have separate, explicit capabilities for their fixed domain commands.
 //   - any domain's enable (Runtime.enable, Page.enable, DOM.enable…): an
 //     enabled domain is what pages detect, and it streams events that
 //     would keep the connection busy;
@@ -23,8 +25,13 @@ import (
 //     globalThis, and Runtime.callFunctionOn only runs on objects from
 //     such a world, so code never runs in the page's own world.
 type AllowList struct {
-	name    string
-	methods map[string]bool
+	name         string
+	methods      map[string]bool
+	console      bool
+	network      bool
+	debugSession bool
+	inspectCSS   bool
+	storage      bool
 }
 
 // banned are methods no allow-list may name.

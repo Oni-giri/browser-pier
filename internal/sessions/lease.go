@@ -61,9 +61,10 @@ type Lease struct {
 	// Generation changes each time a person takes the browser (a handoff
 	// or the live view's Take control): whatever a call learnt about the
 	// page under an older generation is out of date.
-	Generation uint64
-	release    func()
-	breakable  func()
+	Generation       uint64
+	DiagnosticsSince time.Time
+	release          func()
+	breakable        func()
 }
 
 // Release ends the lease; it is safe to call more than once.
@@ -266,7 +267,7 @@ func (m *Manager) grantLease(ctx context.Context, id, tokenID string, read bool)
 		return nil
 	}
 	var once sync.Once
-	return &Lease{Ctx: cctx, Generation: l.generation, breakable: func() {
+	return &Lease{Ctx: cctx, Generation: l.generation, DiagnosticsSince: l.diagnosticsSince, breakable: func() {
 		m.mu.Lock()
 		ls.breakable = true
 		m.mu.Unlock()
@@ -371,9 +372,11 @@ func (m *Manager) HoldSession(id string) (release func(), err error) {
 	l.holds++
 	m.recapGateLocked(l)
 	l.cancelLeasesLocked(ErrSessionHeld)
+	debugDone := m.debugHoldLocked(id, false)
 	for len(l.leases) > 0 || len(l.probes) > 0 {
 		m.inputsDone.Wait()
 	}
+	m.waitDebugTeardownLocked(debugDone)
 	if m.findLocked(id) != l || !l.sess.State.Live() {
 		l.holds-- // it ended as the wait let go of the lock
 		m.recapGateLocked(l)

@@ -184,6 +184,8 @@ func (u *UI) Register(mux *http.ServeMux) {
 	mux.Handle("GET /profiles/{name}/icon", admin(u.icon))
 	mux.Handle("GET /profiles/{name}/edit", admin(u.editProfile))
 	mux.Handle("POST /profiles/{name}/edit", admin(u.saveProfile))
+	mux.Handle("GET /api/admin/profiles/{name}/devtools", u.requireAdminJSON(u.getProfileDevTools))
+	mux.Handle("PATCH /api/admin/profiles/{name}/devtools", u.requireAdminJSON(u.patchProfileDevTools))
 	mux.Handle("POST /profiles/{name}/start", admin(u.startProfile))
 	mux.Handle("POST /profiles/{name}/stop", admin(u.stopProfile))
 	mux.Handle("POST /profiles/{name}/delete", admin(u.deleteProfile))

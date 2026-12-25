@@ -10,7 +10,11 @@ func TestPageToolRoutes(t *testing.T) {
 	f := newFixture(t)
 	visual := f.start(f.all, "google", "visual")
 	other := f.start(f.all, "github", "api")
-	bodies := map[string]string{"snapshot": `{}`, "find": `{"text": "x"}`, "navigate": `{"url": "https://example.com"}`,
+	bodies := map[string]string{"snapshot": `{}`, "console": `{}`,
+		"network":     `{}`,
+		"diagnose":    `{}`,
+		"performance": `{}`,
+		"inspect":     `{"ref":"a7e1"}`, "find": `{"text": "x"}`, "navigate": `{"url": "https://example.com"}`,
 		"act": `{"steps": [{"action": "press", "keys": "Enter"}]}`, "wait": `{"text": "x"}`, "tabs": `{"action": "list"}`,
 		"extract": `{"schema": {"title": "h1"}}`}
 	for tool, body := range bodies {

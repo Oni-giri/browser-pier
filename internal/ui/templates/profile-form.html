@@ -123,6 +123,22 @@
           <span class="hint">Keep what agents do on screen, for you to replay from this profile's page. Only while an agent acts, never while a person has control. The recording shows the page as a screenshot would. Agents can't change this.</span>
         </div>
         <div class="field">
+          {{if not .Running}}<input type="hidden" name="devtools_field" value="1">{{end}}
+          <label class="check"><input type="checkbox" name="devtools" value="1"{{if .Profile.DevTools}} checked{{end}}{{if .Running}} disabled{{end}}> Enable DevTools diagnostics</label>
+          <span class="hint">For testing in API mode. Every agent with access to this profile can read console messages, URL paths and timings, including delayed activity from a person. These can contain sensitive data. Sites can detect diagnostics. Use a separate test profile.{{if .Running}} Stop the browser to change DevTools settings.{{end}}</span>
+        </div>
+        <div class="field">
+          {{if not .Running}}<input type="hidden" name="devtools_origins_field" value="1">{{end}}
+          <label class="label" for="{{if .New}}new{{else}}edit{{end}}-devtools-origins">Trusted debugging origins <span class="muted" style="font-weight:400">· optional</span></label>
+          <textarea class="input mono" id="{{if .New}}new{{else}}edit{{end}}-devtools-origins" name="devtools_origins" rows="3" placeholder="https://app.example.com&#10;http://localhost:3000" autocomplete="off" spellcheck="false"{{if .Running}} disabled{{end}}>{{.DevToolsOrigins}}</textarea>
+          <span class="hint">One exact <code>http://</code> or <code>https://</code> origin per line (up to 32). Empty grants metadata only so unrelated SSO and third-party traffic stays excluded. Default ports (<code>:80</code>, <code>:443</code>) are normalized.{{if .Running}} Stop the browser to change DevTools settings.{{end}}</span>
+        </div>
+        <div class="field">
+          {{if not .Running}}<input type="hidden" name="devtools_all_origins_field" value="1">{{end}}
+          <label class="check"><input type="checkbox" name="devtools_all_origins" value="1"{{if .Profile.DevToolsAllOrigins}} checked{{end}}{{if .Running}} disabled{{end}}> Allow all HTTP(S) origins for DevTools</label>
+          <p class="notice" style="margin:8px 0 0"><strong>Isolated development warning:</strong> Allowing all HTTP(S) origins lets DevTools inspect sanitized payloads from every site this profile visits, including third-party and SSO traffic. Use only in isolated development; leave off for profiles that touch real accounts.{{if .Running}} Stop the browser to change DevTools settings.{{end}}</p>
+        </div>
+        <div class="field">
           <input type="hidden" name="allow_sound_capture_field" value="1">
           <label class="check"><input type="checkbox" name="allow_sound_capture" value="1"{{if .Profile.AllowSoundCapture}} checked{{end}}> Agents may capture sound</label>
           <span class="hint">Let agents capture audio — and optional video of the screen or a region — played by pages in this profile, for example to transcribe a video without captions or inspect motion. On a logged-in account, an agent could capture calls, voicemails, or meetings, or what plays on screen. Never runs while a person has control or a handoff is open. Off by default; agents can't change this.</span>

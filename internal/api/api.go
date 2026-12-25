@@ -169,13 +169,16 @@ type profileJSON struct {
 	// Proxied says only whether the profile goes through a proxy, never
 	// which: a proxy's host, user name or {sticky} template is the admin's,
 	// and a page can talk an agent into repeating what it knows (SPEC §8).
-	Proxied       bool   `json:"proxied"`
-	HandoffPolicy string `json:"handoff_policy"`
-	TimeZone      string `json:"time_zone,omitempty"` // set by hand
-	Locale        string `json:"locale,omitempty"`    // set by hand
-	LocalNetwork  bool   `json:"local_network"`       // pages may reach private addresses
-	BlockAds      bool   `json:"block_ads"`           // the browser blocks ad and tracker domains
-	Pace          string `json:"pace"`                // input's pace when a call doesn't say: human or instant
+	Proxied            bool     `json:"proxied"`
+	HandoffPolicy      string   `json:"handoff_policy"`
+	TimeZone           string   `json:"time_zone,omitempty"` // set by hand
+	Locale             string   `json:"locale,omitempty"`    // set by hand
+	LocalNetwork       bool     `json:"local_network"`       // pages may reach private addresses
+	DevTools           bool     `json:"devtools"`
+	DevToolsOrigins    []string `json:"devtools_origins,omitempty"`
+	DevToolsAllOrigins bool     `json:"devtools_all_origins,omitempty"`
+	BlockAds           bool     `json:"block_ads"` // the browser blocks ad and tracker domains
+	Pace               string   `json:"pace"`      // input's pace when a call doesn't say: human or instant
 	// Site is the main site as set, whose favicon is the profile's icon in
 	// the web UI. The one BrowserPier infers from the history isn't shown:
 	// it is read from pages.
@@ -215,12 +218,17 @@ func (a *API) profileOut(p profiles.Profile) profileJSON {
 		TimeZone:        p.TimeZone,
 		Locale:          p.Locale,
 		LocalNetwork:    p.LocalNetwork,
+		DevTools:        p.DevTools,
 		BlockAds:        p.BlockAds,
 		Pace:            string(p.Pace),
 		Site:            p.Site,
 		IconGlyph:       p.IconGlyph,
 		IconColor:       p.IconColor,
 		Status:          string(sessions.Stopped),
+	}
+	if p.DevTools {
+		out.DevToolsOrigins = p.DevToolsOriginList()
+		out.DevToolsAllOrigins = p.DevToolsAllOrigins
 	}
 	if l := p.Location; !l.CheckedAt.IsZero() {
 		out.Location = &locationJSON{Country: l.Country, TimeZone: l.TimeZone, IP: l.IP, CheckedAt: l.CheckedAt}

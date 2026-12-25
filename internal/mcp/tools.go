@@ -62,11 +62,14 @@ type noArgs struct{}
 func (s *Server) listProfiles(ctx context.Context, req *sdk.CallToolRequest, _ noArgs) (*sdk.CallToolResult, any, error) {
 	var out struct {
 		Profiles []struct {
-			Name        string `json:"name"`
-			DefaultMode string `json:"default_mode"`
-			Status      string `json:"status"`
-			SessionID   string `json:"session_id"`
-			Proxied     bool   `json:"proxied"`
+			Name               string   `json:"name"`
+			DevTools           bool     `json:"devtools"`
+			DevToolsOrigins    []string `json:"devtools_origins"`
+			DevToolsAllOrigins bool     `json:"devtools_all_origins"`
+			DefaultMode        string   `json:"default_mode"`
+			Status             string   `json:"status"`
+			SessionID          string   `json:"session_id"`
+			Proxied            bool     `json:"proxied"`
 			// Login, for a token that may request logins: the label and
 			// which fields the profile's login has, never a value.
 			Login *[]struct {
@@ -87,6 +90,16 @@ func (s *Server) listProfiles(ctx context.Context, req *sdk.CallToolRequest, _ n
 	for _, p := range out.Profiles {
 		fmt.Fprintf(&b, "%s: %s, %s mode", p.Name, p.Status, p.DefaultMode)
 		// Whether it goes through a proxy, never which (SPEC §8).
+		if p.DevTools {
+			switch {
+			case p.DevToolsAllOrigins:
+				b.WriteString(", DevTools enabled (all HTTP(S) origins — isolated development)")
+			case len(p.DevToolsOrigins) > 0:
+				fmt.Fprintf(&b, ", DevTools enabled (trusted origins: %s)", strings.Join(p.DevToolsOrigins, ", "))
+			default:
+				b.WriteString(", DevTools enabled (metadata only)")
+			}
+		}
 		if p.Proxied {
 			b.WriteString(", through a proxy")
 		} else {

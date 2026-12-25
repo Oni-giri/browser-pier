@@ -1,15 +1,14 @@
 // Package pagetools is BrowserPier's API-mode page tools (PROJ-21):
-// snapshot, find, act, wait_for, navigate and tabs. They let an agent
+// snapshot, find, inspect, act, wait_for, extract, navigate and tabs. They let an agent
 // that speaks only MCP (or REST) read and act on a page in a few hundred
 // tokens, without pulling raw HTML or a screenshot into its context.
 //
 // Each call takes a page lease on the session (sessions.Manager.PageLease),
 // opens one short-lived CDP connection through the container's control
-// socket (internal/cdp) that sends only the methods in toolsAllowList,
-// and closes it before answering. Nothing is enabled, scripts run only in
-// an isolated world, and nothing is written into the page: the tools are
-// meant to be no easier to detect than a person using the browser (see
-// images/chromium/ANTI-BOT.md). They work in API mode only: in Visual
+// socket (internal/cdp) and closes it before answering. Only the optional
+// console and diagnosis tools enable Runtime, which a page may detect.
+// Scripts run only in an isolated world (see images/chromium/ANTI-BOT.md).
+// These tools work in API mode only: in Visual
 // mode no CDP client may attach to the page.
 //
 // Everything they return that comes from the page goes through the
@@ -150,16 +149,19 @@ type Tools struct {
 	// other.
 	newMotion func() *motion.Motion
 	pause     func(ctx context.Context, d time.Duration) error
+	// debug stores bounded debugging sessions across actions and navigations.
+	debug *debugStore
 }
 
 func New(m *sessions.Manager, log *slog.Logger) *Tools {
 	t := &Tools{m: m, log: log, pages: map[string]*state{}, bases: map[baseKey]*baseline{}, unkept: map[baseKey]baseDoc{}, quick: quickTimeout, slow: slowTimeout,
 		settle: 100 * time.Millisecond, coverWait: defaultCoverWait, coverPoll: 100 * time.Millisecond, poll: 250 * time.Millisecond, ambiguousFor: time.Second,
 		chainQuiet: chainQuiet, chainPoll: chainPoll, chainCap: chainCap, navWait: navigateTimeout, reads: make(chan struct{}, maxReads), readWait: 10 * time.Second, watchReads: make(chan struct{}, 1),
-		newMotion: motion.NewRandom, pause: sleep}
+		newMotion: motion.NewRandom, pause: sleep, debug: newDebugStore(m, log)}
 	if m != nil {
 		// A session's refs and kept lists go as it ends.
 		m.OnEnd(t.forgetSession)
+		m.SetDebugHook(t.debug)
 	}
 	return t
 }
@@ -444,9 +446,10 @@ func (c *call) frameTree(ctx context.Context, tgt *cdp.Target) (id, loader, url 
 
 // topFrame is a target's top frame, as Page.getFrameTree describes it.
 type topFrame struct {
-	ID       string `json:"id"`
-	LoaderID string `json:"loaderId"`
-	URL      string `json:"url"`
+	ID             string `json:"id"`
+	LoaderID       string `json:"loaderId"`
+	URL            string `json:"url"`
+	SecurityOrigin string `json:"securityOrigin"`
 	// UnreachableURL is set when the document is the browser's error
 	// page: the address that couldn't be loaded.
 	UnreachableURL string `json:"unreachableUrl"`
@@ -657,7 +660,11 @@ func (c *call) finish(out, trailer string) string {
 // run runs one tool call from start to end. Its result ends with the
 // many-tabs line when it is due.
 func (t *Tools) run(ctx context.Context, s sessions.Session, who Caller, f func(c *call) (string, error)) (string, error) {
-	return runWith(ctx, t, s, who, toolsAllowList, func(c *call) (string, error) {
+	return t.runPage(ctx, s, who, toolsAllowList, f)
+}
+
+func (t *Tools) runPage(ctx context.Context, s sessions.Session, who Caller, allow *cdp.AllowList, f func(*call) (string, error)) (string, error) {
+	return runWith(ctx, t, s, who, allow, func(c *call) (string, error) {
 		out, err := f(c)
 		if err != nil {
 			return out, err
@@ -695,4 +702,20 @@ func thousands[T ~int | ~int64](n T) string {
 		s = s[:i] + "," + s[i:]
 	}
 	return s
+}
+
+func (t *Tools) devToolsProfile(ctx context.Context, profile string) (profiles.Profile, bool) {
+	if t.m == nil || t.m.Profiles() == nil {
+		return profiles.Profile{}, false
+	}
+	p, err := t.m.Profiles().Get(ctx, profile)
+	if err != nil || !p.DevTools {
+		return profiles.Profile{}, false
+	}
+	return p, true
+}
+
+func (t *Tools) devToolsEnabled(ctx context.Context, profile string) bool {
+	_, ok := t.devToolsProfile(ctx, profile)
+	return ok
 }

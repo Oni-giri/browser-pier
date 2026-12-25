@@ -101,6 +101,10 @@ type ActIn struct {
 	// started to finish: 3,000 ms if unset, 0 not to wait, at most 30,000
 	// (PROJ-116). It waits only while a new partial download is there.
 	DownloadWaitMS *int `json:"download_wait_ms,omitempty"`
+	// Debug starts a short-lived network observer before the steps and
+	// appends a bounded fenced request timeline. Requires DevTools
+	// enabled on the profile.
+	Debug bool `json:"debug,omitempty"`
 }
 
 // checkStep says what's wrong with a step, before any runs.
@@ -270,6 +274,11 @@ func (t *Tools) actNoticed(ctx context.Context, s sessions.Session, who Caller, 
 	if err != nil {
 		return "", &Error{Status: 400, Msg: err.Error()}
 	}
+	if in.Debug {
+		if err := t.checkDebugAct(ctx, s); err != nil {
+			return "", err
+		}
+	}
 	// A step may start a download: the folder before the steps, to
 	// compare with after (PROJ-116). The comparison, and any wait for a
 	// download to finish, comes once the call has let go of the page, so
@@ -325,7 +334,7 @@ func (t *Tools) downloads(ctx context.Context, s sessions.Session, who Caller, m
 // begins, start gives the downloads folder's mark, if any, which act
 // tells when the steps have ended.
 func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActIn, start func() *files.Mark) (string, error) {
-	return t.run(ctx, s, who, func(c *call) (string, error) {
+	return t.runAct(ctx, s, who, in.Debug, func(c *call) (string, error) {
 		// Human-paced steps can run for minutes: the person in the live
 		// view may break them off once they have run a few seconds.
 		c.lease.Breakable()
@@ -346,9 +355,19 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 				unkept = c.t.tooLargeToKeep(c.sess.ID, c.tgt.ID, c.frame, c.loader)
 			}
 		}
-		// The steps begin: a failure before here (the baseline's refresh)
-		// ran nothing, and comes with no notice.
+		// The steps begin: a failure before here (the baseline's refresh
+		// or starting network observation) ran nothing, and comes with no
+		// notice.
+		var netObs *cdp.NetworkObserver
+		if in.Debug {
+			var err error
+			if netObs, err = c.startActNetwork(ctx); err != nil {
+				return "", err
+			}
+			defer netObs.Cancel()
+		}
 		mark := start()
+		c.t.noteDebugAction(c.sess.ID, c.who.TokenID, c.tgt.ID, "start", actStepSummary(in.Steps))
 		var done []string
 		for i, st := range in.Steps {
 			if i > 0 && c.t.settle > 0 {
@@ -361,13 +380,23 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 			c.instant = st.instant()
 			line, err := c.step(ctx, st)
 			if err != nil {
-				return "", c.stepFailed(done, i, len(in.Steps), st, err)
+				c.t.noteDebugAction(c.sess.ID, c.who.TokenID, c.tgt.ID, "end", fmt.Sprintf("failed at step %d (%s)", i+1, st.Action))
+				stepErr := c.stepFailed(done, i, len(in.Steps), st, err)
+				return "", c.finishActNetworkOnError(ctx, netObs, stepErr, err, len(done) > 0)
 			}
 			done = append(done, line)
 		}
+		c.t.noteDebugAction(c.sess.ID, c.who.TokenID, c.tgt.ID, "end", fmt.Sprintf("ok (%d/%d steps)", len(done), len(in.Steps)))
 		// The steps are done: the download notice's grace runs while the
 		// changes or the snapshot are read.
 		mark.Ended()
+		var netSection string
+		if netObs != nil {
+			var err error
+			if netSection, err = c.finishActNetwork(ctx, netObs); err != nil {
+				return "", err
+			}
+		}
 		// A step may have opened a tab.
 		_, _ = c.listTabs(ctx)
 		out := c.result("page actions", strings.Join(done, "\n"), "")
@@ -375,18 +404,19 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 		case in.Snapshot:
 			p, moved, err := c.readDoc(ctx)
 			if err != nil {
-				return out + "\nThe snapshot after it failed: " + c.fail(err).Error(), nil
-			}
-			c.st.refs.dropStale(c.tgt.ID, p.live...)
-			if moved {
-				c.t.dropBaseline(c.sess.ID, c.tgt.ID)
+				out += "\nThe snapshot after it failed: " + c.fail(err).Error()
 			} else {
-				c.t.setBaseline(c.lease.Ctx, c.sess.ID, c.tgt.ID, p.frame, p.loader, p.items)
+				c.st.refs.dropStale(c.tgt.ID, p.live...)
+				if moved {
+					c.t.dropBaseline(c.sess.ID, c.tgt.ID)
+				} else {
+					c.t.setBaseline(c.lease.Ctx, c.sess.ID, c.tgt.ID, p.frame, p.loader, p.items)
+				}
+				c.notices = nil
+				body, marker := c.render(p, DefaultMaxChars)
+				c.noteTitle(p.title)
+				out += "\n" + c.pageResult("page snapshot", p.url, p.title, "outline", body, marker, true)
 			}
-			c.notices = nil
-			body, marker := c.render(p, DefaultMaxChars)
-			c.noteTitle(p.title)
-			out += "\n" + c.pageResult("page snapshot", p.url, p.title, "outline", body, marker, true)
 		case unkept:
 			// Still that document (a step that navigated has nothing to
 			// say): no read, which would be too large to keep again.
@@ -408,23 +438,37 @@ func (t *Tools) act(ctx context.Context, s sessions.Session, who Caller, in ActI
 				// A step navigated: the new page isn't read only to say so.
 				c.t.dropBaseline(c.sess.ID, c.tgt.ID)
 				c.notices = nil
-				return out + c.result("page changes", "navigated to "+where, diffNavigated), nil
-			}
-			// The changes are extra: the read waits briefly for a slot,
-			// not holding the session for readWait.
-			c.slotWait = actChangesSlotWait
-			p, r, err := c.changes(ctx, false)
-			c.slotWait = 0
-			if err != nil {
-				return out + "The changes couldn't be read: " + c.fail(err).Error(), nil
-			}
-			c.notices = nil // given with the steps
-			if r.kind == diffDone {
-				// An outline diff: in the page envelope, as snapshot's.
-				out += c.pageResult("page changes", p.url, p.title, "outline-diff", r.body, r.trailer, false)
+				out += c.result("page changes", "navigated to "+where, diffNavigated)
 			} else {
-				// navigated to …: the new page isn't read, so it has no title.
-				out += c.result("page changes", r.body, r.trailer)
+				// The changes are extra: the read waits briefly for a slot,
+				// not holding the session for readWait.
+				c.slotWait = actChangesSlotWait
+				p, r, err := c.changes(ctx, false)
+				c.slotWait = 0
+				if err != nil {
+					out += "The changes couldn't be read: " + c.fail(err).Error()
+				} else {
+					c.notices = nil // given with the steps
+					if r.kind == diffDone {
+						// An outline diff: in the page envelope, as snapshot's.
+						out += c.pageResult("page changes", p.url, p.title, "outline-diff", r.body, r.trailer, false)
+					} else {
+						// navigated to …: the new page isn't read, so it has no title.
+						out += c.result("page changes", r.body, r.trailer)
+					}
+				}
+			}
+		}
+		if in.Debug {
+			enabled := netSection != "" && ctx.Err() == nil && c.t.devToolsEnabled(ctx, c.sess.Profile)
+			if err := c.ctx.Err(); err != nil {
+				return "", err
+			}
+			if errors.Is(context.Cause(ctx), sessions.ErrRevoked) {
+				return "", ctx.Err()
+			}
+			if enabled && ctx.Err() == nil {
+				out += "\n" + netSection
 			}
 		}
 		return out, nil
@@ -1146,22 +1190,35 @@ type hitResult struct {
 
 // aimOnce finds a node's point now, from its largest box, and hit-tests it.
 func (c *call) aimOnce(ctx context.Context, n *node) (x, y float64, hit hitResult, err error) {
+	quads, err := c.contentQuads(ctx, n)
+	if err != nil {
+		return 0, 0, hit, err
+	}
+	x, y, ok := pickQuad(quads)
+	if !ok {
+		return 0, 0, hit, &Error{Status: 422, Msg: n.ref + " has no box on the page (it may be hidden or empty)"}
+	}
+	hit, err = c.hitAt(ctx, n, x, y)
+	return x, y, hit, err
+}
+
+func (c *call) contentQuads(ctx context.Context, n *node) ([][]float64, error) {
 	var q struct {
 		Quads [][]float64 `json:"quads"`
 	}
 	if err := c.renderer(ctx, c.t.quick, "DOM.getContentQuads", map[string]any{"backendNodeId": n.backend}, &q); err != nil {
 		var ce *cdp.Error
 		if !errors.As(err, &ce) {
-			return 0, 0, hit, err
+			return nil, err
 		}
 	}
-	x, y, ok := pickQuad(q.Quads)
-	if !ok {
-		return 0, 0, hit, &Error{Status: 422, Msg: n.ref + " has no box on the page (it may be hidden or empty)"}
-	}
+	return q.Quads, nil
+}
+
+func (c *call) hitAt(ctx context.Context, n *node, x, y float64) (hit hitResult, err error) {
 	r, err := c.hitTest(ctx, n, x, y, false)
 	if err != nil {
-		return 0, 0, hit, err
+		return hit, err
 	}
 	switch {
 	case r.Type == "boolean" && string(r.Value) == "true":
@@ -1169,7 +1226,7 @@ func (c *call) aimOnce(ctx context.Context, n *node) (x, y float64, hit hitResul
 	case r.Type == "object" && r.ObjectID != "":
 		hit.cover = r.ObjectID
 	}
-	return x, y, hit, nil
+	return hit, nil
 }
 
 // hitTest runs jsHitTest for n at (x, y), a point in the top frame's
@@ -1234,6 +1291,7 @@ func (c *call) coveredError(ctx context.Context, n *node, cover string) error {
 		msg += coveredByFrame
 	}
 	if d := c.openDialog(ctx, n); d != "" {
+		c.t.debug.noteBoundary(c.sess.ID, c.who.TokenID, c.tgt.ID, "dialog", "open_during_refusal", "", "")
 		msg += "; " + fence.Wrap("page dialog", d)
 	}
 	return &Error{Status: http.StatusConflict, Msg: msg}

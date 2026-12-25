@@ -35,6 +35,9 @@ func TestPageToolsConsentFrame(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, snap)
 		}
 	}
+	if out := a.mustTool(s.ID, "inspect", map[string]string{"ref": refFor(t, snap, `button "Yes, I agree"`)}); !strings.Contains(out, "covered=true") || strings.Contains(out, other) {
+		t.Fatalf("iframe cover: %s", out)
+	}
 	// Clear of the banner, on top of an iframe with a negative z-index,
 	// under one that clicks go through: not marked.
 	for _, clear := range []string{`button "Menu"`, `button "Watch"`, `button "Behind the ad"`} {

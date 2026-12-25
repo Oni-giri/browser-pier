@@ -15,13 +15,20 @@ import (
 
 // pageTools are the API-mode page tools, which say so, with valid arguments.
 var pageTools = map[string]map[string]any{
-	"snapshot": {},
-	"find":     {"text": "x"},
-	"navigate": {"url": "https://example.com"},
-	"act":      {"steps": []any{map[string]any{"action": "press", "keys": "Enter"}}},
-	"wait_for": {"text": "x"},
-	"tabs":     {},
-	"extract":  {"schema": map[string]any{"title": "h1"}},
+	"snapshot":            {},
+	"browser_console":     {},
+	"browser_network":     {},
+	"browser_diagnose":    {},
+	"browser_performance": {},
+	"browser_simulate":    {"reset": true},
+	"browser_debug":       {"action": "status"},
+	"browser_inspect":     {"ref": "a7e1"},
+	"find":                {"text": "x"},
+	"navigate":            {"url": "https://example.com"},
+	"act":                 {"steps": []any{map[string]any{"action": "press", "keys": "Enter"}}},
+	"wait_for":            {"text": "x"},
+	"tabs":                {},
+	"extract":             {"schema": map[string]any{"title": "h1"}},
 }
 
 func TestPageToolsAreAPIModeOnly(t *testing.T) {

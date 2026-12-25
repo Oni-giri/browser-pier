@@ -256,6 +256,7 @@ func (m *Manager) DeleteProfile(ctx context.Context, name string) error {
 	}
 	delete(m.kept, name)
 	m.forgetKeptEndsLocked(func(_ keptKey, e *keptEnd) bool { return e.profile == name })
+	m.debugProfileDeletedLocked(name)
 	return nil
 }
 

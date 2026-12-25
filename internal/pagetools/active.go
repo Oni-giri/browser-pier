@@ -50,6 +50,9 @@ func (c *call) listTabs(ctx context.Context) ([]targetInfo, error) {
 		c.st.order = append(c.st.order, ti.TargetID)
 		if c.st.listed {
 			c.notices = append(c.notices, "a new tab opened: "+tb.id+" ("+quoteOdd(tabAddress(ti.URL))+")")
+			if ti.OpenerID != "" {
+				c.t.noteDebugPopup(c.sess.ID, c.who.TokenID, ti.OpenerID, tb.id, ti.URL)
+			}
 		}
 	}
 	for id := range c.st.tabs {

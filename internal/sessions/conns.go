@@ -102,8 +102,12 @@ func (m *Manager) DisconnectToken(tokenID string) {
 		m.dropQueueLocked(l, tokenID, ErrRevoked)
 	}
 	m.forgetKeptEndsLocked(func(k keptKey, _ *keptEnd) bool { return k.tokenID == tokenID })
+	debugDone := m.debugTokenRevokedLocked(tokenID)
 	m.mu.Unlock()
 
+	for _, done := range debugDone {
+		waitDebugDone(done)
+	}
 	for _, done := range capDone {
 		select {
 		case <-done:
@@ -152,6 +156,9 @@ func (m *Manager) ConnectedTokens() []string {
 	m.expireKeptEndsLocked(m.now())
 	for k := range m.keptEnds {
 		add(k.tokenID)
+	}
+	for _, id := range m.debugTokensLocked() {
+		add(id)
 	}
 	return out
 }

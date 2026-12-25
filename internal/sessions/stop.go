@@ -175,12 +175,14 @@ func (m *Manager) end(l *live, lastLog string, final func(*Session) StopReason) 
 	l.sess.UpdatedAt = m.now()
 	m.regateLocked(l)
 	m.recapGateLocked(l)
+	debugDone := m.debugEndLocked(l.sess.ID)
 	// No more calls on the control socket for this session: those under
 	// way break off (and are waited for below), and HumanInput and a
 	// hand-back admit no more, the session being final.
 	l.opCancel()
 	s := l.sess
 	m.mu.Unlock()
+	waitDebugDone(debugDone)
 	if m.cap != nil {
 		m.cap.WaitSession(s.ID)
 	}
@@ -312,6 +314,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, 
 		// Page calls under way stop first (an act lets go of what it
 		// pressed), then the browser closes.
 		l.cancelAllLocked(ErrStopping)
+		debugDone := m.debugEndLocked(id)
 		// The person's input under way breaks off too (a long Type,
 		// PROJ-195), and new input is refused while stopping; should the
 		// stop fail, runStop gives their takeover a new context.
@@ -321,6 +324,7 @@ func (m *Manager) stopIf(ctx context.Context, id string, cond func(*live) bool, 
 		for len(l.leases) > 0 || len(l.probes) > 0 {
 			m.inputsDone.Wait()
 		}
+		m.waitDebugTeardownLocked(debugDone)
 		// The wait let go of the lock: the browser may have exited and
 		// the session ended meanwhile, with nothing left to stop.
 		if m.findLocked(id) != l || l.sess.State != Stopping {

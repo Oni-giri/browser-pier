@@ -1,0 +1,211 @@
+# Agent diagnostics spike, 2026-12-16T00:54:03Z
+image: ghcr.io/oni-giri/browser-pier-chromium@sha256:337ca1d9bcf4881ec6a0e8a7415a9aaa6cb8d3cd437ed94d313559330a56c265
+browser: {"protocolVersion":"1.3","product":"Chrome/156.0.8078.129","revision":"@1a2e4e6fe632976b81792a677a258fff32de7c05","userAgent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36","jsVersion":"15.6.75.95"}
+
+## 1. Coverage of one failed action
+server: POST /api/order ran 1 time(s) for one click (before: 0)
+server: GET /cached.png served 0 more time(s) after the click (cache hits don't reach it)
+server: the CORS-blocked GET /api/xo reached the server 1 time(s); the refused connection 0 (no listener)
+server: POST /api/order arrived 9ms after the click was sent
+server: GET /api/late (delayed callback) arrived 1.513s after the click
+
+### A. Ordinary page calls (rendered text)
+before: "Download Human Burst Place order"
+after:  "Download Human Burst Place order" (changed: false)
+
+### B. Read after the action with permitted methods (Resource/Navigation Timing in the isolated world)
+entries before the click: 3; navigation: [{Type:navigate Status:200 Redirects:0 Transfer:3289 Delivery:}]
+read 19ms after the click (5 entries since the click):
+  fetch  status=0   transfer=0     body=0     delivery=""     redirect=false t=364→368 http://host.docker.internal:41041/x
+  fetch  status=0   transfer=0     body=0     delivery=""     redirect=false t=364→370 http://host.docker.internal:42297/api/xo
+  fetch  status=200 transfer=0     body=103   delivery="cache" redirect=false t=364→368 http://host.docker.internal:46223/cached.png
+  img    status=0   transfer=0     body=0     delivery=""     redirect=false t=365→370 http://host.docker.internal:42297/xo/pixel.png?click=1797382443520
+  img    status=0   transfer=300   body=0     delivery=""     redirect=false t=365→370 http://host.docker.internal:42297/xo/tao.png?click=1797382443520
+read 300 ms after the click (7 entries since the click; the delayed callback hasn't run)
+read 2.5 s after the click (8 entries since the click):
+  fetch  status=500 transfer=324   body=24    delivery=""     redirect=false t=364→367 http://host.docker.internal:46223/api/order
+  fetch  status=0   transfer=0     body=0     delivery=""     redirect=false t=364→368 http://host.docker.internal:41041/x
+  fetch  status=0   transfer=0     body=0     delivery=""     redirect=false t=364→370 http://host.docker.internal:42297/api/xo
+  fetch  status=404 transfer=304   body=4     delivery=""     redirect=true  t=364→372 http://host.docker.internal:46223/r
+  fetch  status=200 transfer=0     body=103   delivery="cache" redirect=false t=364→368 http://host.docker.internal:46223/cached.png
+  img    status=0   transfer=0     body=0     delivery=""     redirect=false t=365→370 http://host.docker.internal:42297/xo/pixel.png?click=1797382443520
+  img    status=0   transfer=300   body=0     delivery=""     redirect=false t=365→370 http://host.docker.internal:42297/xo/tao.png?click=1797382443520
+  fetch  status=404 transfer=304   body=4     delivery=""     redirect=false t=1868→1870 http://host.docker.internal:46223/api/late
+
+### C. Observer armed before the click (Runtime, Log, Network enabled): 58 post-arm events, 35109 bytes including setup
+  console.warning             +8 ms  CLICK-warn 1797382443519
+  net.request                 +8 ms  POST http://host.docker.internal:46223/api/order
+  net.request                 +8 ms  GET http://host.docker.internal:41041/x
+  net.request                 +8 ms  GET http://host.docker.internal:42297/api/xo
+  net.request                 +9 ms  GET http://host.docker.internal:46223/r
+  net.request                 +9 ms  GET http://host.docker.internal:46223/cached.png
+  net.request                 +9 ms  GET http://host.docker.internal:42297/xo/pixel.png?click=1797382443520
+  net.request                 +9 ms  GET http://host.docker.internal:42297/xo/tao.png?click=1797382443520
+  exception                  +11 ms  Uncaught (in promise) Error: CLICK-unhandled-rejection
+  net.response               +12 ms  500 POST http://host.docker.internal:46223/api/order
+  log.network.error          +12 ms  Failed to load resource: the server responded with a status of 500 (Internal Server Error) http://host.docker.internal:46223/api/order
+  console.error              +12 ms  CLICK-order-failed 500
+  net.response               +12 ms  200 GET http://host.docker.internal:46223/cached.png fromDiskCache
+  net.failed                 +15 ms  net::ERR_SOCKS_CONNECTION_FAILED GET http://host.docker.internal:41041/x
+  log.network.error          +15 ms  Failed to load resource: net::ERR_SOCKS_CONNECTION_FAILED http://host.docker.internal:41041/x
+  console.error              +15 ms  CLICK-transport TypeError: Failed to fetch
+  net.response               +15 ms  404 GET http://host.docker.internal:42297/xo/pixel.png?click=1797382443520
+  log.network.error          +15 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:42297/xo/pixel.png?click=17973824…
+  net.response               +15 ms  404 GET http://host.docker.internal:42297/xo/tao.png?click=1797382443520
+  log.network.error          +15 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:42297/xo/tao.png?click=1797382443…
+  net.redirect               +15 ms  302 http://host.docker.internal:46223/r
+  net.request                +15 ms  GET http://host.docker.internal:46223/api/after-redirect
+  log.javascript.error       +15 ms  Access to fetch at 'http://host.docker.internal:42297/api/xo' from origin 'http://host.docker.internal:46223' has been blocked by CORS polic…
+  net.failed                 +15 ms  net::ERR_FAILED cors=MissingAllowOriginHeader GET http://host.docker.internal:42297/api/xo
+  log.network.error          +15 ms  Failed to load resource: net::ERR_FAILED http://host.docker.internal:42297/api/xo
+  console.error              +15 ms  CLICK-cors TypeError: Failed to fetch
+  net.response               +17 ms  404 GET http://host.docker.internal:46223/api/after-redirect
+  log.network.error          +17 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/after-redirect
+  console.error              +17 ms  CLICK-redirected 404 http://host.docker.internal:46223/api/after-redirect
+  net.request              +1513 ms  GET http://host.docker.internal:46223/api/late
+  exception                +1513 ms  Uncaught Error: CLICK-late-exception
+  net.response             +1515 ms  404 GET http://host.docker.internal:46223/api/late
+  log.network.error        +1515 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/late
+  console.error            +1515 ms  CLICK-late-status 404
+
+### D. Observer started 2.5 s after the click
+  console.log               -333 ms  PRE-log 1797382443178
+  console.warning           -333 ms  PRE-warn
+  exception                 -318 ms  Uncaught Error: PRE-exception
+  console.error             -318 ms  PRE-status 503
+  console.warning             +8 ms  CLICK-warn 1797382443519
+  exception                  +11 ms  Uncaught (in promise) Error: CLICK-unhandled-rejection
+  console.error              +12 ms  CLICK-order-failed 500
+  console.error              +15 ms  CLICK-transport TypeError: Failed to fetch
+  console.error              +15 ms  CLICK-cors TypeError: Failed to fetch
+  console.error              +17 ms  CLICK-redirected 404 http://host.docker.internal:46223/api/after-redirect
+  exception                +1513 ms  Uncaught Error: CLICK-late-exception
+  console.error            +1515 ms  CLICK-late-status 404
+  log.network.error         -318 ms  Failed to load resource: the server responded with a status of 503 (Service Unavailable) http://host.docker.internal:46223/api/preload
+  log.network.error         -314 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/favicon.ico
+  log.network.error          +12 ms  Failed to load resource: the server responded with a status of 500 (Internal Server Error) http://host.docker.internal:46223/api/order
+  log.network.error          +15 ms  Failed to load resource: net::ERR_SOCKS_CONNECTION_FAILED http://host.docker.internal:41041/x
+  log.network.error          +15 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:42297/xo/pixel.png?click=17973824…
+  log.network.error          +15 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:42297/xo/tao.png?click=1797382443…
+  log.javascript.error       +15 ms  Access to fetch at 'http://host.docker.internal:42297/api/xo' from origin 'http://host.docker.internal:46223' has been blocked by CORS polic…
+  log.network.error          +15 ms  Failed to load resource: net::ERR_FAILED http://host.docker.internal:42297/api/xo
+  log.network.error          +17 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/after-redirect
+  log.network.error        +1515 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/late
+
+### E. After a reload and after a redirect
+timing after reload: 1 entries, navigation [{Type:reload Status:200 Redirects:0 Transfer:3289 Delivery:}] (the click's entries are gone: true)
+observer started after the reload replays 5 facts, 0 of them from the click's document:
+  console.log: PRE-log 1797382446354
+  console.warning: PRE-warn
+  exception: Uncaught Error: PRE-exception
+  console.error: PRE-status 503
+  log.network.error: Failed to load resource: the server responded with a status …
+navigation through a 302: navigation entry [{Type:navigate Status:200 Redirects:1 Transfer:3289 Delivery:}]
+server: after every approach, the reload and the redirect, POST /api/order ran 1 time(s) in all
+
+## 2. Replay of earlier messages, and a person's turn
+person's click reached the server: true
+person's turn: -816…-3 ms before the capture started
+replayed on enable: 24 facts
+  console.log "PRE-log 1797382446724" (ts -3137 ms vs capture start; arrived before its enable's reply: true)
+  console.warning "PRE-warn" (ts -3137 ms vs capture start; arrived before its enable's reply: true)
+  exception "Uncaught Error: PRE-exception" (ts -3135 ms vs capture start; arrived before its enable's reply: true)
+  console.error "PRE-status 503" (ts -3135 ms vs capture start; arrived before its enable's reply: true)
+  console.warning "CLICK-warn 1797382447039" (ts -2821 ms vs capture start; arrived before its enable's reply: true)
+  exception "Uncaught (in promise) Error: CLICK-unhandled-rejec…" (ts -2806 ms vs capture start; arrived before its enable's reply: true)
+  console.error "CLICK-order-failed 500" (ts -2806 ms vs capture start; arrived before its enable's reply: true)
+  console.error "CLICK-cors TypeError: Failed to fetch" (ts -2805 ms vs capture start; arrived before its enable's reply: true)
+  console.error "CLICK-transport TypeError: Failed to fetch" (ts -2805 ms vs capture start; arrived before its enable's reply: true)
+  console.error "CLICK-redirected 404 http://host.docker.internal:4…" (ts -2802 ms vs capture start; arrived before its enable's reply: true)
+  exception "Uncaught Error: CLICK-late-exception" (ts -1319 ms vs capture start; arrived before its enable's reply: true)
+  console.error "CLICK-late-status 404" (ts -1315 ms vs capture start; arrived before its enable's reply: true)
+  console.log "HUMAN-turn 1797382449052" (ts -808 ms vs capture start; arrived before its enable's reply: true)
+  exception "Uncaught Error: HUMAN-exception" (ts -807 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -3135 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -2807 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -2806 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -2806 ms vs capture start; arrived before its enable's reply: true)
+  log.javascript.error "Access to fetch at 'http://host.docker.internal:42…" (ts -2806 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: net::ERR_FAILED http://ho…" (ts -2805 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: net::ERR_SOCKS_CONNECTION…" (ts -2805 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -2802 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -1315 ms vs capture start; arrived before its enable's reply: true)
+  log.network.error "Failed to load resource: the server responded with…" (ts -806 ms vs capture start; arrived before its enable's reply: true)
+kept by 'arrived after the enable's reply': 0; kept by 'timestamp ≥ capture start': 0
+
+### A person's turn while a capture is running
+facts timestamped inside the person's turn: map[agent:5 person:7] (agent-caused ones are the 1.5 s delayed callback)
+
+### How much Runtime.enable and Log.enable replay
+after 1,500 console messages (plus the page's own 4), enabling replays 1000 FILL messages, the first "FILL 500", 319792 bytes in all
+
+## 3. Coexistence with another CDP client and the page tools
+after another client enabled and disabled Log, Runtime and Network, then left, the observer still got: map[console.error:5 console.warning:1 exception:2 log.javascript.error:1 log.network.error:7 net.failed:2 net.redirect:1 net.request:9 net.response:6]
+page-tool read (AX tree + isolated-world text), mean of 10: 3ms with the observer, 2.6ms without
+
+## 4. Page-visible effects of enabling each domain (continuous detector, a fresh page each time)
+nothing attached: []
+attached, enabled []: detector saw []; observer received 0 events, 0 bytes in 3 s:
+attached, enabled [Log.enable]: detector saw []; observer received 1644 events, 783410 bytes in 3 s: Log.entryAdded/worker/verbose/[object Object] ×1550, Log.entryAdded/worker/verbose/Error: x ×62, Log.entryAdded/worker/verbose/[object Proxy] ×31, Log.entryAdded/recommendation/verbose/[DOM] Password field is not contained in… ×1
+attached, enabled [Network.enable]: detector saw []; observer received 90 events, 59802 bytes in 3 s: Network.responseReceivedExtraInfo ×18, Network.responseReceived ×18, Network.loadingFailed ×18, Network.requestWillBeSent ×18, +1 more kinds
+attached, enabled [Runtime.enable]: detector saw [prepare-stack@main]; observer received 1645 events, 990815 bytes in 3 s: Runtime.consoleAPICalled ×1643, Runtime.executionContextCreated ×2
+attached, enabled [Runtime.enable Log.enable Network.enable]: detector saw [prepare-stack@main]; observer received 3384 events, 1837981 bytes in 3 s: Runtime.consoleAPICalled ×1643, Log.entryAdded/worker/verbose/[object Object] ×1550, Log.entryAdded/worker/verbose/Error: x ×62, Log.entryAdded/worker/verbose/[object Proxy] ×31, +7 more kinds
+positive control: [main-world-call@main:querySelector main-world-call@main:getBoundingClientRect main-world-call@main:focus input-without-key@main click-without-move@main prepare-stack@main automation-globals@main]
+
+## 5. Resource use: idle and a burst of 300 requests and 300 console messages
+nothing attached             burst ms over 16: median 142, p25 137, p75 149, max 204
+    container 277 MB idle → 283 MB after 8 bursts, renderers 391 MB over 4 renderers (144, 173, 72, 1)
+    container 300 MB idle → 300 MB after 8 bursts, renderers 393 MB over 4 renderers (141, 178, 1, 72)
+attached, nothing enabled    burst ms over 16: median 147, p25 142, p75 154, max 158
+    container 279 MB idle → 278 MB after 8 bursts, renderers 386 MB over 4 renderers (143, 169, 72, 1); observer: 0 events on enable/idle, 0 events over the bursts, 0.0 MB received in all
+    container 303 MB idle → 300 MB after 8 bursts, renderers 393 MB over 4 renderers (141, 1, 178, 72); observer: 0 events on enable/idle, 0 events over the bursts, 0.0 MB received in all
+500s, no observer            burst ms over 16: median 152, p25 148, p75 159, max 176
+    container 276 MB idle → 282 MB after 8 bursts, renderers 387 MB over 4 renderers (143, 170, 72, 1)
+    container 302 MB idle → 303 MB after 8 bursts, renderers 396 MB over 4 renderers (143, 1, 179, 72)
+500s, Log.enable             burst ms over 16: median 153, p25 151, p75 162, max 165
+    container 277 MB idle → 287 MB after 8 bursts, renderers 387 MB over 4 renderers (143, 170, 72, 1); observer: 301 events on enable/idle, 2400 events over the bursts, 0.8 MB received in all
+    container 310 MB idle → 301 MB after 8 bursts, renderers 396 MB over 4 renderers (143, 1, 178, 72); observer: 301 events on enable/idle, 2400 events over the bursts, 0.8 MB received in all
+Network.enable               burst ms over 16: median 186, p25 176, p75 198, max 219
+    container 283 MB idle → 297 MB after 8 bursts, renderers 396 MB over 4 renderers (143, 179, 72, 1); observer: 0 events on enable/idle, 14524 events over the bursts, 8.5 MB received in all
+    container 297 MB idle → 311 MB after 8 bursts, renderers 403 MB over 4 renderers (1, 143, 185, 72); observer: 0 events on enable/idle, 14513 events over the bursts, 8.5 MB received in all
+Network.enable, no buffers   burst ms over 16: median 179, p25 170, p75 186, max 190
+    container 289 MB idle → 291 MB after 8 bursts, renderers 389 MB over 4 renderers (143, 172, 72, 1); observer: 0 events on enable/idle, 14478 events over the bursts, 8.5 MB received in all
+    container 298 MB idle → 297 MB after 8 bursts, renderers 394 MB over 4 renderers (143, 176, 72, 1); observer: 0 events on enable/idle, 14509 events over the bursts, 8.5 MB received in all
+Log.enable                   burst ms over 16: median 151, p25 146, p75 158, max 166
+    container 290 MB idle → 297 MB after 8 bursts, renderers 391 MB over 4 renderers (143, 174, 72, 1); observer: 1 events on enable/idle, 0 events over the bursts, 0.0 MB received in all
+    container 297 MB idle → 298 MB after 8 bursts, renderers 395 MB over 4 renderers (143, 178, 72, 1); observer: 1 events on enable/idle, 0 events over the bursts, 0.0 MB received in all
+Runtime.enable               burst ms over 16: median 153, p25 148, p75 157, max 161
+    container 292 MB idle → 294 MB after 8 bursts, renderers 393 MB over 4 renderers (143, 176, 72, 1); observer: 306 events on enable/idle, 2400 events over the bursts, 2.1 MB received in all
+    container 306 MB idle → 297 MB after 8 bursts, renderers 395 MB over 4 renderers (143, 178, 72, 1); observer: 306 events on enable/idle, 2400 events over the bursts, 2.1 MB received in all
+Runtime+Log+Network          burst ms over 16: median 176, p25 169, p75 195, max 249
+    container 293 MB idle → 304 MB after 8 bursts, renderers 401 MB over 4 renderers (143, 184, 72, 1); observer: 307 events on enable/idle, 16867 events over the bursts, 10.6 MB received in all
+    container 304 MB idle → 304 MB after 8 bursts, renderers 401 MB over 4 renderers (143, 184, 72, 1); observer: 307 events on enable/idle, 16901 events over the bursts, 10.6 MB received in all
+
+## 6. Candidate: Log only, armed before a form POST that navigates
+Log.enable answered in 0s; 4 events, 1234 bytes
+dropped as replayed (arrived before the enable's reply): 2
+  - log.network.error       -1122 ms  Failed to load resource: the server responded with a status of 503 (Service Unavailable) http://host.docker.internal:46223/api/preload
+  - log.network.error        -802 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/human-missing
+dropped by timestamp only: 0
+kept: 2
+  + log.network.error         +26 ms  Failed to load resource: the server responded with a status of 500 (Internal Server Error) http://host.docker.internal:46223/api/order-form
+  + log.network.error         +29 ms  Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/missing.png
+existing read on the new document: navigation [{Type:navigate Status:500 Redirects:0 Transfer:450 Delivery:}]
+  img    status=404 transfer=319   body=19    delivery=""     redirect=false t=11→14 http://host.docker.internal:46223/missing.png
+server: POST /api/order-form ran 1 time(s) for one click
+
+## 7. Timing alone and delayed work across a simulated handback
+without a domain observer: one order POST, 10 resource entries
+  img    status=200 transfer=0     body=103   delivery="cache" redirect=false t=6→6 http://host.docker.internal:46223/cached.png
+  fetch  status=503 transfer=311   body=11    delivery=""     redirect=false t=9→10 http://host.docker.internal:46223/api/preload
+  fetch  status=500 transfer=324   body=24    delivery=""     redirect=false t=326→328 http://host.docker.internal:46223/api/order
+  fetch  status=0   transfer=0     body=0     delivery=""     redirect=false t=326→328 http://host.docker.internal:41041/x
+  fetch  status=0   transfer=0     body=0     delivery=""     redirect=false t=326→328 http://host.docker.internal:42297/api/xo
+  fetch  status=404 transfer=304   body=4     delivery=""     redirect=true  t=326→332 http://host.docker.internal:46223/r
+  fetch  status=200 transfer=0     body=103   delivery="cache" redirect=false t=327→329 http://host.docker.internal:46223/cached.png
+  img    status=0   transfer=0     body=0     delivery=""     redirect=false t=327→328 http://host.docker.internal:42297/xo/pixel.png?click=1797382661225
+  img    status=0   transfer=300   body=0     delivery=""     redirect=false t=327→329 http://host.docker.internal:42297/xo/tao.png?click=1797382661225
+  fetch  status=404 transfer=304   body=4     delivery=""     redirect=false t=1827→1829 http://host.docker.internal:46223/api/late
+timing retained earlier human 404: true; includes delayed human request: true
+  -390 ms, passed both filters=false: Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/human-missing
+  +1096 ms, passed both filters=true: Failed to load resource: the server responded with a status of 404 (Not Found) http://host.docker.internal:46223/api/human-late

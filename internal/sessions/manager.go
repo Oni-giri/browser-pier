@@ -125,6 +125,9 @@ type Manager struct {
 	capStore    *capture.Store
 	capGateHook func(sessionID string, allow bool, why capture.Reason)
 
+	// debugHook synchronizes bounded debugging sessions with session lifecycle.
+	debugHook DebugHook
+
 	// admit is held from checking there is room for a new browser to
 	// recording its session, so two starts can't both squeeze in.
 	admit sync.Mutex
@@ -223,7 +226,8 @@ type live struct {
 	// a handoff (LockFills).
 	fillsLocked bool
 	// generation changes each time a person takes the browser.
-	generation uint64
+	generation       uint64
+	diagnosticsSince time.Time
 	// human is set while a person has control from the live view, and
 	// holder names who: the opaque id TakeControl was given (PROJ-184).
 	// humanGen is the generation the person in control took it at, which
@@ -378,6 +382,12 @@ func (m *Manager) CloseWatches() {
 // up on the next start, so restarting the orchestrator doesn't log anyone out.
 func (m *Manager) Close() {
 	m.CloseWatches()
+	m.mu.Lock()
+	dbg := m.debugHook
+	m.mu.Unlock()
+	if dbg != nil {
+		dbg.Close()
+	}
 	m.goMu.Lock()
 	m.closed = true
 	m.goMu.Unlock()

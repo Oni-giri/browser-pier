@@ -15,7 +15,12 @@ import (
 // same text the MCP tools return, with page content fenced.
 func (a *API) registerPageTools(mux Router) {
 	t, c := a.agent, a.agentCall
+	mux.Handle("POST /api/sessions/{id}/console", t(pageTool(a, (*pagetools.Tools).Console)))
+	mux.Handle("POST /api/sessions/{id}/diagnose", t(pageTool(a, (*pagetools.Tools).Diagnose)))
+	mux.Handle("POST /api/sessions/{id}/network", t(pageTool(a, (*pagetools.Tools).Network)))
+	mux.Handle("POST /api/sessions/{id}/performance", t(pageTool(a, (*pagetools.Tools).Performance)))
 	mux.Handle("POST /api/sessions/{id}/snapshot", t(pageTool(a, (*pagetools.Tools).Snapshot)))
+	mux.Handle("POST /api/sessions/{id}/inspect", t(pageTool(a, (*pagetools.Tools).Inspect)))
 	mux.Handle("POST /api/sessions/{id}/find", t(pageTool(a, (*pagetools.Tools).Find)))
 	mux.Handle("POST /api/sessions/{id}/navigate", c("navigate", pageTool(a, (*pagetools.Tools).Navigate)))
 	mux.Handle("POST /api/sessions/{id}/act", c("act", pageToolNotice(a, (*pagetools.Tools).Act)))
@@ -24,6 +29,8 @@ func (a *API) registerPageTools(mux Router) {
 	mux.Handle("GET /api/sessions/{id}/tabs", t(pageTool(a, (*pagetools.Tools).Tabs)))
 	mux.Handle("POST /api/sessions/{id}/tabs", c("tabs", pageTool(a, (*pagetools.Tools).Tabs)))
 	mux.Handle("POST /api/sessions/{id}/content", t(a.content))
+	a.registerDebug(mux)
+	a.registerStorage(mux)
 }
 
 // PageTools is the page tools the API runs, for tests.

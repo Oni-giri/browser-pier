@@ -133,6 +133,7 @@ func (m *Manager) reconcilePersisted(ctx context.Context, rows []Session, byID m
 		// Takeovers go on from the highest one handed out, saved before
 		// it was (PROJ-196): the browser may have seen any of them.
 		l.generation = s.takeoverGen
+		l.diagnosticsSince = m.now()
 		if s.State == NeedsHelp {
 			m.reconcileHelpEpochLocked(ctx, l)
 		}

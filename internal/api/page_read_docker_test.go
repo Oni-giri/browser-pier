@@ -158,6 +158,7 @@ func TestPageToolsRefuseVisualMode(t *testing.T) {
 // pageToolBodies is a valid call of each page tool.
 var pageToolBodies = map[string]any{
 	"snapshot": map[string]any{},
+	"inspect":  map[string]string{"ref": "a7e1"},
 	"find":     map[string]any{"text": "x"},
 	"navigate": map[string]any{"url": "https://example.com/"},
 }

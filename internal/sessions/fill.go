@@ -75,12 +75,14 @@ func (m *Manager) FillHold(id string) (release func(), err error) {
 	m.recapGateLocked(l)
 	l.disconnectLocked()
 	l.cancelAllLocked(ErrFillHeld)
+	debugDone := m.debugHoldLocked(id, true)
 	if !m.waitBoundedLocked(fillConnWait, func() bool {
 		return len(l.conns) > 0 || len(l.inputs) > 0 || len(l.leases) > 0 || len(l.probes) > 0
 	}) {
 		undo()
 		return nil, errors.New("an agent's connection to the browser didn't close")
 	}
+	m.waitDebugTeardownLocked(debugDone)
 	if m.findLocked(id) != l || (l.sess.State != Running && l.sess.State != NeedsHelp) || l.human {
 		undo()
 		return nil, ErrNotRunning

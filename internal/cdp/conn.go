@@ -9,8 +9,10 @@
 //     connection through the container's control socket (never through
 //     the agent proxy), and the caller closes it when its call ends, so
 //     nothing stays attached between calls.
-//   - Each caller sends only what its own AllowList names. No allow-list
-//     may hold a domain's enable, or DOM.getDocument (see AllowList).
+//   - Generic calls send only what their AllowList names. ConsoleSummary
+//     and ObserveNetwork use separate opt-in capabilities for their fixed
+//     domain commands. No allow-list may hold a domain's enable, or
+//     DOM.getDocument (see AllowList).
 //   - Code runs only in isolated worlds the connection created itself
 //     (Target.IsolatedWorld), and never by context number, which a
 //     cross-process navigation can re-point at a page's own world: it runs
@@ -42,9 +44,9 @@
 // JavaScript dialog answers no renderer-side method (see
 // images/chromium/ANTI-BOT.md), so give each Call a timeout.
 //
-// Events are never subscribed to (nothing is enabled), so the few the
-// browser sends anyway are dropped. internal/cdp/cdptest has a fake
-// browser for tests.
+// Events are discarded except during an explicit ConsoleSummary read or
+// ObserveNetwork window on a diagnostic connection. internal/cdp/cdptest
+// has a fake browser for tests.
 package cdp
 
 import (
@@ -66,7 +68,8 @@ import (
 
 // DefaultMaxMessage caps one message from the browser, unless Options
 // says otherwise. A bigger answer (a huge page's accessibility tree, say)
-// fails the call with ErrTooLarge and closes the connection.
+// fails the call with ErrTooLarge. Ordinary connections close on overflow.
+// Recorder connections drain recognized envelopes to preserve capture.
 const DefaultMaxMessage = 32 << 20
 
 // writeTimeout bounds sending one message; a write that takes longer
@@ -107,12 +110,19 @@ type Options struct {
 
 // Conn is one browser-level CDP connection.
 type Conn struct {
-	ws    *websocket.Conn
-	allow *AllowList
-	end   context.CancelFunc // ends the connection's own context
+	ws         *websocket.Conn
+	debugLimit int64 // recorder-only streaming read cap, zero for ordinary connections
+	allow      *AllowList
+	end        context.CancelFunc // ends the connection's own context
 
 	mu      sync.Mutex
 	nextID  int64
+	console *consoleReader
+	network *NetworkObserver
+	debug   *DebugStream
+	styles  *styleSheetCollector
+	scripts *scriptCollector
+	sw      *swCollector
 	waiting map[int64]chan reply
 	err     error // why the connection ended; set once, before done closes
 	// worlds are the isolated worlds this connection created, by session
@@ -124,7 +134,8 @@ type Conn struct {
 	trusted map[objKey]bool
 	pending map[objKey]bool
 
-	done chan struct{}
+	done     chan struct{}
+	readDone chan struct{}
 }
 
 type worldKey struct {
@@ -138,9 +149,10 @@ type objKey struct {
 }
 
 type reply struct {
-	result json.RawMessage
-	raw    []byte // whole message when large: decoded once by Call
-	err    *Error
+	result   json.RawMessage
+	raw      []byte // whole message when large: decoded once by Call
+	err      *Error
+	tooLarge bool
 }
 
 // Dial opens a browser-level connection through the control socket at
@@ -184,10 +196,18 @@ func Dial(ctx context.Context, sock string, allow *AllowList, opts Options) (*Co
 	if limit <= 0 {
 		limit = DefaultMaxMessage
 	}
-	ws.SetReadLimit(limit)
+
 	c := &Conn{ws: ws, allow: allow, end: end, waiting: map[int64]chan reply{},
 		worlds: map[worldKey]bool{}, globals: map[objKey]bool{}, trusted: map[objKey]bool{}, pending: map[objKey]bool{},
-		done: make(chan struct{})}
+		done: make(chan struct{}), readDone: make(chan struct{})}
+	if allow.debugSession {
+		// The WebSocket library closes on overflow. Keep the recorder
+		// connected by enforcing the cap on its streaming reader instead.
+		ws.SetReadLimit(-1)
+		c.debugLimit = limit
+	} else {
+		ws.SetReadLimit(limit)
+	}
 	go c.read() //nolint:gosec // the reader lives as long as the connection, not the dial
 	return c, nil
 }
@@ -220,36 +240,105 @@ func browserPath(ctx context.Context, hc *http.Client) (string, error) {
 // Close closes the connection; calls still waiting fail with ErrClosed.
 // Closing detaches every session the connection attached.
 func (c *Conn) Close() error {
-	c.fail(ErrClosed)
+	dbg := c.fail(ErrClosed)
 	err := c.ws.CloseNow()
 	c.end()
+	if dbg != nil {
+		dbg.onConnClosed(ErrClosed)
+	}
 	return err
 }
 
 // Done is closed once the connection has ended.
 func (c *Conn) Done() <-chan struct{} { return c.done }
 
-func (c *Conn) fail(err error) {
+// WaitClosed blocks until the connection's reader goroutine has exited.
+func (c *Conn) WaitClosed() {
+	if c != nil && c.readDone != nil {
+		<-c.readDone
+	}
+}
+
+func (c *Conn) fail(err error) *DebugStream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err != nil {
-		return
+		return nil
 	}
 	c.err = err
+	c.network = nil
+	c.styles = nil
+	c.scripts = nil
+	c.sw = nil
+	dbg := c.debug
+	c.debug = nil
 	close(c.done)
+	return dbg
+}
+
+// readMessage drains oversized recorder messages without retaining the tail.
+// Keep enough of the CDP envelope to invalidate dropped network associations
+// or fail just the matching command. Never decode a partial payload.
+func (c *Conn) readMessage() ([]byte, error) {
+	if c.debugLimit == 0 {
+		_, data, err := c.ws.Read(context.Background())
+		return data, err
+	}
+	for {
+		_, reader, err := c.ws.Reader(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		r := &io.LimitedReader{R: reader, N: c.debugLimit}
+		data, err := io.ReadAll(r)
+		if err != nil || r.N > 0 {
+			return data, err
+		}
+		extra, err := io.Copy(io.Discard, reader)
+		if err != nil || extra == 0 {
+			return data, err
+		}
+
+		if id, ok := fastReplyID(data); ok {
+			c.mu.Lock()
+			ch := c.waiting[id]
+			delete(c.waiting, id)
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- reply{tooLarge: true}
+			}
+			continue
+		}
+		method, ok := fastEventMethod(data)
+		if !ok {
+			// Unknown envelope: fail closed rather than lose a reply or
+			// keep stale request associations.
+			return nil, ErrTooLarge
+		}
+		c.mu.Lock()
+		dbg := c.debug
+		c.mu.Unlock()
+		if dbg != nil && isDebugEvent(method) {
+			dbg.dropOversized(method, data)
+		}
+	}
 }
 
 func (c *Conn) read() {
+	defer close(c.readDone)
 	for {
-		_, data, err := c.ws.Read(context.Background())
+		data, err := c.readMessage()
 		if err != nil {
-			if strings.Contains(err.Error(), "read limited at") {
+			if errors.Is(err, ErrTooLarge) || strings.Contains(err.Error(), "read limited at") {
 				err = ErrTooLarge
 			} else {
 				err = fmt.Errorf("%w: %w", ErrClosed, err)
 			}
-			c.fail(err)
+			dbg := c.fail(err)
 			_ = c.ws.CloseNow()
+			if dbg != nil {
+				dbg.onConnClosed(err)
+			}
 			return
 		}
 		if len(data) > 64<<10 {
@@ -263,6 +352,10 @@ func (c *Conn) read() {
 				}
 				continue
 			}
+			if method, ok := fastEventMethod(data); ok {
+				c.dispatchEvent(method, data)
+				continue
+			}
 		}
 		var msg struct {
 			ID     int64           `json:"id"`
@@ -270,8 +363,12 @@ func (c *Conn) read() {
 			Result json.RawMessage `json:"result"`
 			Error  *wireError      `json:"error"`
 		}
-		if json.Unmarshal(data, &msg) != nil || msg.ID == 0 {
-			continue // an event: nothing is enabled, so nothing to follow
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		if msg.ID == 0 {
+			c.dispatchEvent(msg.Method, data)
+			continue
 		}
 		c.mu.Lock()
 		ch := c.waiting[msg.ID]
@@ -293,7 +390,7 @@ type wireError struct {
 	Message string `json:"message"`
 }
 
-// fastReplyID reads the call ID from the header of a large CDP result
+// fastReplyID reads the call ID from the header of a large CDP reply
 // message ({"id":N,"result":{...}} or {"sessionId":"...","id":N,"result":{...}})
 // without scanning its multi-megabyte result body. That keeps read()
 // unblocked, lets Call's timeout measure the browser's answer rather than
@@ -335,13 +432,101 @@ func fastReplyID(data []byte) (int64, bool) {
 			if _, ok := v.(string); !ok {
 				return 0, false
 			}
-		case "result":
+		case "result", "error":
 			if id <= 0 {
 				return 0, false
 			}
 			return id, true
 		default:
 			return 0, false
+		}
+	}
+}
+
+func (c *Conn) dispatchEvent(method string, data []byte) {
+	if c.allow.console && (method == "Runtime.consoleAPICalled" || method == "Runtime.exceptionThrown") {
+		c.mu.Lock()
+		if c.console != nil {
+			c.console.record(method, data)
+		}
+		c.mu.Unlock()
+	} else if c.allow.network && isNetworkEvent(method) {
+		c.mu.Lock()
+		if c.network != nil {
+			c.network.record(method, data)
+		}
+		c.mu.Unlock()
+	} else if c.allow.debugSession && isDebugEvent(method) {
+		c.mu.Lock()
+		dbg := c.debug
+		c.mu.Unlock()
+		if dbg != nil {
+			dbg.dispatch(method, data)
+		}
+	} else if c.allow.inspectCSS && method == "CSS.styleSheetAdded" {
+		c.mu.Lock()
+		if c.styles != nil {
+			c.styles.record(data)
+		}
+		c.mu.Unlock()
+	} else if c.allow.inspectCSS && method == "Debugger.scriptParsed" {
+		c.mu.Lock()
+		if c.scripts != nil {
+			c.scripts.record(data)
+		}
+		c.mu.Unlock()
+	} else if c.allow.storage && isServiceWorkerEvent(method) {
+		c.mu.Lock()
+		if c.sw != nil {
+			c.sw.record(method, data)
+		}
+		c.mu.Unlock()
+	}
+}
+
+// fastEventMethod reads the method name from the header of a large CDP event
+// message ({"method":"...","params":{...}} or {"sessionId":"...","method":"...","params":{...}})
+// without scanning its params payload, so oversize events are dropped before
+// decoding.
+func fastEventMethod(data []byte) (string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", false
+	}
+	var method string
+	for {
+		k, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		key, ok := k.(string)
+		if !ok {
+			return "", false
+		}
+		switch key {
+		case "method":
+			v, err := dec.Token()
+			s, ok := v.(string)
+			if err != nil || !ok || s == "" {
+				return "", false
+			}
+			method = s
+		case "sessionId":
+			v, err := dec.Token()
+			if err != nil {
+				return "", false
+			}
+			if _, ok := v.(string); !ok {
+				return "", false
+			}
+		case "params":
+			if method == "" {
+				return "", false
+			}
+			return method, true
+		default:
+			return "", false
 		}
 	}
 }
@@ -359,6 +544,15 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 	if err := c.check(sessionID, method, raw); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotSent, err)
 	}
+	return c.send(ctx, sessionID, method, raw, out)
+}
+func (c *Conn) send(ctx context.Context, sessionID, method string, raw []byte, out any) error {
+	return c.sendBounded(ctx, sessionID, method, raw, 0, out)
+}
+
+// sendBounded sends one CDP RPC and, when maxReplyBytes > 0, rejects oversized
+// replies with ErrTooLarge before unmarshaling the response body.
+func (c *Conn) sendBounded(ctx context.Context, sessionID, method string, raw []byte, maxReplyBytes int, out any) error {
 	c.mu.Lock()
 	if c.err != nil {
 		err := c.err
@@ -384,7 +578,7 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 	// for the answer, and a cancelled call never cuts the connection
 	// (another call on it may still need it, such as a button's release).
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-	err = c.ws.Write(wctx, websocket.MessageText, b)
+	err := c.ws.Write(wctx, websocket.MessageText, b)
 	cancel()
 	if err != nil {
 		c.forget(id)
@@ -392,11 +586,17 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 	}
 	select {
 	case r := <-ch:
+		if r.tooLarge {
+			return ErrTooLarge
+		}
 		if r.err != nil {
 			r.err.Method = method
 			return r.err
 		}
 		if r.raw != nil {
+			if maxReplyBytes > 0 && len(r.raw) > maxReplyBytes {
+				return ErrTooLarge
+			}
 			if needsRecord(method) {
 				var env struct {
 					Result json.RawMessage `json:"result"`
@@ -435,6 +635,9 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, out a
 				return &Error{Method: method, Code: env.Error.Code, Message: env.Error.Message}
 			}
 			return nil
+		}
+		if maxReplyBytes > 0 && len(r.result) > maxReplyBytes {
+			return ErrTooLarge
 		}
 		c.record(sessionID, method, raw, r.result)
 		if out != nil && len(r.result) > 0 {

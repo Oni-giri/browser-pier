@@ -78,6 +78,17 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 			return "", err
 		}
 		before, beforeURL := c.loader, c.url
+		c.t.noteDebugNavigate(c.sess.ID, c.who.TokenID, c.tgt.ID, "start", in.Action, target)
+		navEnded := false
+		defer func() {
+			if !navEnded {
+				failURL := target
+				if c.unreachable != "" {
+					failURL = c.unreachable
+				}
+				c.t.noteDebugNavigate(c.sess.ID, c.who.TokenID, c.tgt.ID, "failed", in.Action, failURL)
+			}
+		}()
 		var beforeHref string // full location.href (with fragment) for back/forward
 		var want string       // the loader the navigation makes, when known
 		var what string
@@ -193,6 +204,8 @@ func (t *Tools) Navigate(ctx context.Context, s sessions.Session, who Caller, in
 		if pi.URL == "" {
 			pi.URL = c.url // a document still on its way
 		}
+		navEnded = true
+		c.t.noteDebugNavigate(c.sess.ID, c.who.TokenID, c.tgt.ID, "end", in.Action, pi.URL)
 		body := header(&page{url: pi.URL, title: pi.Title})
 		c.noteTitle(pi.Title)
 		c.noteChallenge(pi.CF)

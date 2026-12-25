@@ -355,6 +355,7 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	// which the live view needs before it forwards any input, can't see
 	// human until it has.
 	m.personTookLocked(l)
+	debugDone := m.debugTakeoverLocked(l.sess.ID, "human_takeover")
 	l.humanGen = l.generation
 	turn := l.humanGen
 	l.takeCtx, l.takeCancel = context.WithCancel(l.opCtx)
@@ -375,12 +376,13 @@ func (m *Manager) takeControlTurn(id, holder, entry string, byLink bool, epoch u
 	// Watches' probes always let go: they never keep a person out, so
 	// they are cancelled whatever else is under way, or nothing.
 	l.cancelProbesLocked(ErrTookControl)
-	// What is still under way (that one, a probe, or during a handoff
-	// what the handoff cancelled and is itself waiting for) ends before
-	// the person gets the browser.
-	if len(l.inputs) > 0 || len(l.leases) > 0 || len(l.probes) > 0 {
+	// What is still under way (that one, a probe, an active debug stream,
+	// or during a handoff what the handoff cancelled and is itself waiting
+	// for) ends before the person gets the browser.
+	if len(l.inputs) > 0 || len(l.leases) > 0 || len(l.probes) > 0 || debugDone != nil {
 		stops := l.stops
 		m.waitLeasesLocked(l)
+		m.waitDebugTeardownLocked(debugDone)
 		if m.findLocked(id) != l || (l.sess.State != Running && l.sess.State != NeedsHelp) || l.stops != stops {
 			// A stop began meanwhile, even one that failed and put the
 			// browser back before this woke: the take gives up
@@ -694,6 +696,7 @@ func (m *Manager) runRelease(l *live, id string, gen uint64) {
 func (m *Manager) endReleaseLocked(l *live, id string) {
 	l.human, l.holder, l.humanHelpEpoch, l.releasing = false, "", 0, false
 	l.lastActivity = m.now()
+	l.diagnosticsSince = l.lastActivity
 	m.restartChoosersLocked(l)
 	// Only now, the clipboard emptied and agents let back in, may the
 	// gate record again (PROJ-23): never while the person's control is

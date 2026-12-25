@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Oni-giri/browser-pier/internal/profiles"
+	"github.com/Oni-giri/browser-pier/internal/sessions"
 )
 
 // screens are the sizes offered; a profile with another keeps its own.
@@ -20,10 +21,13 @@ type profileForm struct {
 	Modal   bool // rendered inside the dialog on Profiles
 	Profile profiles.Profile
 	Proxy   string // as shown: the password masked
-	Start   bool
-	Screens []string
-	Error   string
-	Running bool
+	// DevToolsOrigins holds the textarea value (raw on validation error,
+	// canonical otherwise) so the admin can fix typos without retyping.
+	DevToolsOrigins string
+	Start           bool
+	Screens         []string
+	Error           string
+	Running         bool
 	// IconURL is the profile's favicon when editing one that has it.
 	IconURL string
 	// Login is the profile's vault login, when editing one and a vault
@@ -43,6 +47,21 @@ func (f profileForm) Summary() string {
 	}
 	if !f.Profile.BlockAds {
 		s += " · ads not blocked"
+	}
+	if f.Profile.DevTools {
+		switch {
+		case f.Profile.DevToolsAllOrigins:
+			s += " · DevTools (all origins)"
+		case len(f.Profile.DevToolsOriginList()) > 0:
+			n := len(f.Profile.DevToolsOriginList())
+			unit := "origins"
+			if n == 1 {
+				unit = "origin"
+			}
+			s += fmt.Sprintf(" · DevTools (%d trusted %s)", n, unit)
+		default:
+			s += " · DevTools (metadata only)"
+		}
 	}
 	if f.Profile.AllowSoundCapture {
 		s += " · sound capture"
@@ -73,6 +92,7 @@ func (u *UI) newProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	f := profileForm{New: true, Profile: defaults.NewProfile(""), Start: true, Screens: screens}
 	f.Proxy = maskProxy(f.Profile.Proxy)
+	f.DevToolsOrigins = f.Profile.DevToolsOrigins
 	if r.Header.Get("HX-Request") == "true" {
 		f.Modal = true
 		u.fragment(w, http.StatusOK, "profile-form", "form", f)
@@ -93,6 +113,10 @@ func (u *UI) createProfile(w http.ResponseWriter, r *http.Request) {
 	f := profileForm{New: true, Modal: r.Header.Get("HX-Request") == "true", Start: r.PostFormValue("start") == "1", Screens: screens}
 	f.Error = readProfileForm(r, &p, defaults.DefaultProxy)
 	f.Profile, f.Proxy = p, r.PostFormValue("proxy")
+	f.DevToolsOrigins = p.DevToolsOrigins
+	if r.PostFormValue("devtools_origins_field") == "1" {
+		f.DevToolsOrigins = r.PostFormValue("devtools_origins")
+	}
 	if f.Error == "" {
 		if err := p.Validate(); err != nil {
 			f.Error = sentence(err.Error())
@@ -128,13 +152,14 @@ func (u *UI) editProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, running := u.m.Live(p.Name)
-	f := profileForm{Profile: p, Proxy: maskProxy(p.Proxy), Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name),
+	f := profileForm{Profile: p, Proxy: maskProxy(p.Proxy), DevToolsOrigins: p.DevToolsOrigins, Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name),
 		Login: u.loginStatus(r.Context(), p.Name, true)}
 	u.render(w, r, http.StatusOK, "profile-form", "Edit "+p.Name, "profiles", f)
 }
 
 func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
-	p, err := u.getProfile(r.Context(), r.PathValue("name"))
+	name := r.PathValue("name")
+	p, err := u.getProfile(r.Context(), name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -142,21 +167,70 @@ func (u *UI) saveProfile(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	_, running := u.m.Live(p.Name)
 	f := profileForm{Screens: withScreen(p), Running: running, IconURL: u.IconURL(p.Name), Login: u.loginStatus(r.Context(), p.Name, false)}
+	oldDevTools := p.DevTools
+	oldDevToolsOrigins := p.DevToolsOrigins
+	oldDevToolsAllOrigins := p.DevToolsAllOrigins
 	oldSite := p.Site
 	f.Error = readProfileForm(r, &p, p.Proxy)
+	originsSubmitted := r.PostFormValue("devtools_origins_field") == "1"
+	rawOrigins := oldDevToolsOrigins
+	if originsSubmitted {
+		rawOrigins = r.PostFormValue("devtools_origins")
+	}
+	originsChanged := false
+	if originsSubmitted {
+		_, canon, parseErr := profiles.ParseDevToolsOriginsText(rawOrigins)
+		originsChanged = parseErr != nil || canon != oldDevToolsOrigins
+	}
+	devToolsChanged := oldDevTools != p.DevTools || originsChanged || oldDevToolsAllOrigins != p.DevToolsAllOrigins
+	var release func()
+	if devToolsChanged {
+		var holdErr error
+		release, holdErr = u.m.Hold(p.Name)
+		if holdErr != nil {
+			p.DevTools = oldDevTools
+			p.DevToolsOrigins = oldDevToolsOrigins
+			p.DevToolsAllOrigins = oldDevToolsAllOrigins
+			rawOrigins = oldDevToolsOrigins
+			if errors.Is(holdErr, sessions.ErrProfileBusy) {
+				running = true
+				f.Running = true
+				f.Error = "Stop the browser before changing DevTools settings."
+			} else {
+				f.Error = sentence(holdErr.Error())
+			}
+		} else {
+			defer release()
+			cur, getErr := u.getProfile(r.Context(), name)
+			if getErr != nil {
+				http.NotFound(w, r)
+				return
+			}
+			oldSite = cur.Site
+			p = cur
+			f.Error = readProfileForm(r, &p, p.Proxy)
+		}
+	}
 	p.TimeZone = strings.TrimSpace(r.PostFormValue("time_zone"))
 	p.Locale = strings.TrimSpace(r.PostFormValue("locale"))
-	f.Profile, f.Proxy = p, r.PostFormValue("proxy")
+	f.Profile, f.Proxy, f.DevToolsOrigins = p, r.PostFormValue("proxy"), rawOrigins
 	if f.Error == "" {
 		if err := p.Validate(); err != nil {
 			f.Error = sentence(err.Error())
 		}
 	}
 	if f.Error == "" {
-		if _, err := u.m.Profiles().Update(r.Context(), p); err != nil {
+		save := u.m.Profiles().UpdateKeepingDevTools
+		if release != nil {
+			save = u.m.Profiles().Update
+		}
+		if _, err := save(r.Context(), p); err != nil {
 			u.log.Error("saving a profile", "profile", p.Name, "err", err)
 			f.Error = "Couldn't save the profile."
 		}
+	}
+	if release != nil {
+		release()
 	}
 	if f.Error != "" {
 		u.formError(w, r, f, "Edit "+p.Name)
@@ -234,6 +308,15 @@ func readProfileForm(r *http.Request, p *profiles.Profile, keepProxy string) str
 	}
 	if r.PostFormValue("record_field") == "1" {
 		p.Record = r.PostFormValue("record") == "1"
+	}
+	if r.PostFormValue("devtools_field") == "1" {
+		p.DevTools = r.PostFormValue("devtools") == "1"
+	}
+	if r.PostFormValue("devtools_origins_field") == "1" {
+		p.DevToolsOrigins = r.PostFormValue("devtools_origins")
+	}
+	if r.PostFormValue("devtools_all_origins_field") == "1" {
+		p.DevToolsAllOrigins = r.PostFormValue("devtools_all_origins") == "1"
 	}
 	if r.PostFormValue("allow_sound_capture_field") == "1" {
 		p.AllowSoundCapture = r.PostFormValue("allow_sound_capture") == "1"

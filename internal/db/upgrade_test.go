@@ -142,6 +142,18 @@ func TestSessionsFrom060KeepAllButTheirUnknownScreen(t *testing.T) {
 			t.Errorf("%s: pace = %v, want human", name, row["pace"])
 		}
 		delete(row, "pace")
+		if row["devtools"] != int64(0) {
+			t.Error("DevTools enabled by migration")
+		}
+		delete(row, "devtools")
+		if row["devtools_origins"] != "" {
+			t.Errorf("%s: devtools_origins = %v, want empty", name, row["devtools_origins"])
+		}
+		delete(row, "devtools_origins")
+		if row["devtools_all_origins"] != int64(0) {
+			t.Errorf("%s: devtools_all_origins = %v, want 0", name, row["devtools_all_origins"])
+		}
+		delete(row, "devtools_all_origins")
 		if !maps.Equal(row, profiles[name]) {
 			t.Errorf("a profile changed:\n%v\n%v", profiles[name], row)
 		}

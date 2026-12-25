@@ -173,6 +173,9 @@ curl -s https://pier.example.com/api/profiles \
 | `proxied` | `true` when the profile uses a proxy, `false` otherwise. Proxy URLs and credentials stay admin-only and never appear here. |
 | `handoff_policy` | `link`, `pin` or `signin`. |
 | `local_network` | Whether pages may reach private network addresses. |
+| `devtools` | Whether DevTools diagnostics are enabled on this profile (admin-only, read-only here). |
+| `devtools_origins` | Canonical trusted `http://` or `https://` debugging origins when DevTools are enabled. Left out when empty or when DevTools are off. |
+| `devtools_all_origins` | `true` when explicit all-origins debugging is enabled on a DevTools profile (isolated development only). Left out otherwise. |
 | `block_ads` | Whether ad and tracker blocking is on by default. |
 | `pace` | `human` or `instant`: how input moves when a call doesn't set `pace`. A call's own `pace` wins. |
 | `status` | Live session state, or `stopped`. |

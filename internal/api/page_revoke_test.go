@@ -29,7 +29,12 @@ var pageLeaseRoutes = []struct {
 	name, method, route, body, mode string
 	call                            bool
 }{
+	{"console", http.MethodPost, "console", `{}`, "api", false},
+	{"network", http.MethodPost, "network", `{}`, "api", false},
+	{"diagnose", http.MethodPost, "diagnose", `{}`, "api", false},
+	{"performance", http.MethodPost, "performance", `{}`, "api", false},
 	{"snapshot", http.MethodPost, "snapshot", `{}`, "api", false},
+	{"inspect", http.MethodPost, "inspect", `{"ref":"a7e1"}`, "api", false},
 	{"find", http.MethodPost, "find", `{"text": "x"}`, "api", false},
 	{"navigate", http.MethodPost, "navigate", `{"url": "https://example.com"}`, "api", true},
 	{"act", http.MethodPost, "act", `{"steps": [{"action": "press", "keys": "Enter"}]}`, "api", true},
@@ -79,6 +84,17 @@ func TestATokenRevokedBeforeItsPageCallBeginsReadsNothing(t *testing.T) {
 			t.Run(rt.name+"/"+how, func(t *testing.T) {
 				f := newFixture(t)
 				ctx := context.Background()
+				switch rt.route {
+				case "console", "network", "diagnose", "performance":
+					p, err := f.m.Profiles().Get(ctx, "google")
+					if err != nil {
+						t.Fatal(err)
+					}
+					p.DevTools = true
+					if _, err = f.m.Profiles().Update(ctx, p); err != nil {
+						t.Fatal(err)
+					}
+				}
 				s := f.start(f.all, "google", rt.mode)
 				var mu sync.Mutex
 				nodes := 0

@@ -93,6 +93,7 @@ func (m *Manager) EndHandoff(id string, epoch uint64) (done <-chan struct{}, err
 		return nil, ErrHandoffEnded
 	}
 	l.lastActivity = m.now() // idle time starts at hand-back
+	l.diagnosticsSince = l.lastActivity
 	if l.hadHelpEpoch == epoch {
 		// A person had the browser for this handoff, still or before
 		// they handed it back: they have seen where it is, so fills may
@@ -122,6 +123,7 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 		// over (and with no one left to hand back).
 		l.stopPrev = to
 		l.lastActivity = m.now() // idle time starts at hand-back
+		l.diagnosticsSince = l.lastActivity
 	case from:
 		before := l.sess
 		l.sess.State = to
@@ -147,10 +149,12 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 			// the person gets the browser. New ones are refused from now
 			// on.
 			l.cancelAllLocked(ErrHandedOver)
+			debugDone := m.debugTakeoverLocked(l.sess.ID, "handoff")
 			stops := l.stops
 			epoch := l.sess.helpEpoch
 			l.helpOpening = true
 			m.waitLeasesLocked(l)
+			m.waitDebugTeardownLocked(debugDone)
 			l.helpOpening = false
 			// The wait let go of the lock, so everything is checked again.
 			if m.findLocked(l.sess.ID) != l || l.sess.State != NeedsHelp || l.sess.helpEpoch != epoch || l.stops != stops {
@@ -181,6 +185,7 @@ func (m *Manager) setNeedsHelpLocked(l *live, needsHelp bool) (Session, error) {
 		}
 		if to == Running {
 			l.lastActivity = m.now() // idle time starts at hand-back
+			l.diagnosticsSince = l.lastActivity
 		}
 		// A file chooser open at either end passes to the person, or back
 		// to the agent, with its whole time limit (PROJ-181).

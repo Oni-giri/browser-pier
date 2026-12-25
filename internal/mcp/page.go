@@ -19,11 +19,27 @@ import (
 // The API-mode page tools: each calls its REST endpoint in-process and
 // returns its text, already fenced by the API.
 func (s *Server) addPageTools(srv *sdk.Server) {
+	for _, d := range pagetools.Diagnostics() {
+		desc := "API mode only. Requires DevTools enabled on the profile. " + d.Description
+		switch d.Name {
+		case "diagnose":
+			sdk.AddTool(srv, &sdk.Tool{Name: "browser_diagnose", Description: desc}, s.diagnose)
+		case "console":
+			sdk.AddTool(srv, &sdk.Tool{Name: "browser_console", Description: desc}, s.console)
+		case "performance":
+			sdk.AddTool(srv, &sdk.Tool{Name: "browser_performance", Description: desc}, s.performance)
+		case "network":
+			sdk.AddTool(srv, &sdk.Tool{Name: "browser_network", Description: desc}, s.network)
+		}
+	}
+	s.addDebugTools(srv)
+	s.addStorageTools(srv)
 	sdk.AddTool(srv, &sdk.Tool{Name: "snapshot", Description: "API mode only. The same as page_content with format outline. Read the page: URL, title, controls with refs (like a7e12) and text, within a budget; the open dialog comes first, then controls on top of the page (in a fixed box such as a cookie bar, or an open popover; not a fixed header or navigation; at most 8 a box and 16 in all), then what's in view. A control built from a div or span (it shows a pointer cursor or takes the focus, with no role) is listed as generic \"its text\". Hidden text a person can't see may still appear: it is fenced like the rest. Same-origin iframes (and srcdoc, about:blank, most same-site ones) are read in place: each line in one starts with [in <the iframe's ref>], after the iframe's own line; an iframe from another site is one line, (not read). [under an iframe] marks a control one seems to cover, which act probably can't click; act checks before clicking. With diff, only what changed since your last snapshot of this page (as act's changes), or the whole page when there is none."}, s.snapshot)
+	sdk.AddTool(srv, &sdk.Tool{Name: "browser_inspect", Description: "API mode only. Inspect one control by ref or act target without scrolling or clicking. Reports current geometry, states and whether something covers its center. Offscreen coverage is unknown. On DevTools profiles also reports box-model dimensions, computed styles, matched CSS rules with source locations, winning/overridden/uncertain cascade declarations, flex/grid container and item facts, clipping and stacking ancestors, and direct event listeners with available locations. Optional properties (up to 20 CSS names) focuses cascade output and requires DevTools enabled. Delegated handlers may be on ancestors."}, s.inspect)
 	sdk.AddTool(srv, &sdk.Tool{Name: "find", Description: "API mode only. Find text on the page (case-insensitive), same-origin iframes included, with the text around each match and the nearest ref."}, s.find)
 	sdk.AddTool(srv, &sdk.Tool{Name: "act", Description: "API mode only. Act on elements, 1 to 20 steps in order, stopping at the first that fails: click, fill (replace a field's text), type (key by key), press (keys, like Enter or ctrl+a), select (an option of a <select>), check, uncheck, hover, upload (set files from upload_file on an <input type=file> or its <label>; no chooser opens. For a page's own button that opens one, click it, then answer the chooser with choose_files: the answer ends with a file chooser is open (c3) once it is, perhaps an action late). Each step names its element by ref (from snapshot, find or an earlier answer) or by target, with no snapshot needed: " +
 		"role=button[name=\"Save\"] (an ARIA role and a part of the accessible name, ignoring case), text=Save (the innermost element whose visible text holds it) or text=\"Save\" (exactly that text), optionally followed by >> nth=0 (the first match; -1 the last). " +
-		"No CSS selectors. A target must match exactly one visible element; otherwise the step fails listing up to 5 candidates with refs you can use. Each result names what was hit, with its ref. A covered element is scrolled to the middle of the screen, then waited for up to cover_wait_ms (1 s by default); if it stays covered the step fails, naming what covers it and any open dialog. A step that navigates makes later refs stale (targets still work). No date or range inputs. Refs inside a same-origin iframe (lines starting [in <ref>]) work like any other; nothing inside an iframe from another site: for a banner in one (cookie consent, often), request_handoff or use Visual mode. After a snapshot of the page, the answer ends with ### Changes: the lines added (+) or removed (-) since your last snapshot, each with its ref, under the unchanged lines around it (a changed state like [expanded] is a - and a + line), at most 20 lines; refs in it work like a snapshot's. The changes become the new baseline. If the page navigated, it says so: take a snapshot. changes: false turns them off; snapshot: true gives the whole page instead. If a step started a download, the answer ends with ### Downloads: downloaded name (size), or download in progress when it isn't finished within download_wait_ms (3 s by default; list_files shows it once it is). Downloads land in the profile's files. At human pace (a step without pace counts as one), a call estimated to take over about 45 s (about 1.5 s a click, hover, check or uncheck, 0.25 s a typed character, 0.4 s a key pressed) is refused before any step runs: split it across calls, or set pace instant."}, s.actOnPage)
+		"No CSS selectors. A target must match exactly one visible element; otherwise the step fails listing up to 5 candidates with refs you can use. Each result names what was hit, with its ref. A covered element is scrolled to the middle of the screen, then waited for up to cover_wait_ms (1 s by default); if it stays covered the step fails, naming what covers it and any open dialog. A step that navigates makes later refs stale (targets still work). No date or range inputs. Refs inside a same-origin iframe (lines starting [in <ref>]) work like any other; nothing inside an iframe from another site: for a banner in one (cookie consent, often), request_handoff or use Visual mode. After a snapshot of the page, the answer ends with ### Changes: the lines added (+) or removed (-) since your last snapshot, each with its ref, under the unchanged lines around it (a changed state like [expanded] is a - and a + line), at most 20 lines; refs in it work like a snapshot's. The changes become the new baseline. If the page navigated, it says so: take a snapshot. changes: false turns them off; snapshot: true gives the whole page instead. debug: true (requires DevTools enabled on the profile) observes requests during the action and appends a bounded fenced ### Network timeline with method, safe URL, status or failure and timing (no bodies, headers or cookies). If a step started a download, the answer ends with ### Downloads: downloaded name (size), or download in progress when it isn't finished within download_wait_ms (3 s by default; list_files shows it once it is). Downloads land in the profile's files. At human pace (a step without pace counts as one), a call estimated to take over about 45 s (about 1.5 s a click, hover, check or uncheck, 0.25 s a typed character, 0.4 s a key pressed) is refused before any step runs: split it across calls, or set pace instant."}, s.actOnPage)
 	sdk.AddTool(srv, &sdk.Tool{Name: "wait_for", Description: "API mode only. Wait for one thing: text to appear (the page's visible text, open and closed shadow roots and same-origin iframes included; ignoring case), a ref or a target (as act's: role=button[name=\"Save\"], text=Save…) to be visible or hidden, the URL to change, or load (the page loaded and the network quiet: the document complete and no request finished for 0.5 s, for a single-page app that fetches its content after loading; requests still under way aren't seen, so a long poll doesn't hold it, nor is one slower than 0.5 s waited for); up to 10 s by default, 30 s at most. " +
 		"Answers already true when wait started: … when it was so before waiting (waiting for text already on the page, your own typed text say, proves nothing), else waited 1.4 s for …, or timed out, with what a ref is now (on the page but hidden, or gone). A target is visible when exactly one visible element matches (the answer gives its ref); several for more than 1 s fail, listing them with refs."}, s.waitFor)
 	sdk.AddTool(srv, &sdk.Tool{Name: "extract", Description: "API mode only. Read values off the page by CSS selector, as JSON, when you know its markup: a list of results, a price. " +
@@ -152,6 +168,78 @@ func (s *Server) snapshot(ctx context.Context, req *sdk.CallToolRequest, in snap
 	return s.pageCall(ctx, req, in.SessionID, "snapshot", map[string]any{"max_chars": in.MaxChars, "diff": in.Diff})
 }
 
+type diagnoseArgs struct {
+	SessionID    string   `json:"session_id" jsonschema:"from start_browser"`
+	Kinds        []string `json:"kinds,omitempty" jsonschema:"capture only, any of mark, action, navigation, dialog, popup, network, console, simulate"`
+	FailuresOnly bool     `json:"failures_only,omitempty" jsonschema:"capture only, show failed actions and simulations, network and HTTP errors, blocking dialogs and console failures"`
+	After        string   `json:"after,omitempty" jsonschema:"capture only, resume after the generation-scoped event ID from next_after"`
+	Limit        *int     `json:"limit,omitempty" jsonschema:"capture only, maximum matching events per page (1 to 50, default 20)"`
+}
+
+func (s *Server) diagnose(ctx context.Context, req *sdk.CallToolRequest, in diagnoseArgs) (*sdk.CallToolResult, any, error) {
+	return s.pageCall(ctx, req, in.SessionID, "diagnose", pagetools.DiagnoseIn{
+		Kinds: in.Kinds, FailuresOnly: in.FailuresOnly, After: in.After, Limit: in.Limit,
+	})
+}
+
+type consoleArgs struct {
+	SessionID string   `json:"session_id" jsonschema:"from start_browser"`
+	Levels    []string `json:"levels,omitempty" jsonschema:"optional level filter: log, info, debug, warn (or warning), error (includes assert), assert, exception, rejection (up to 16 entries)"`
+	Text      string   `json:"text,omitempty" jsonschema:"optional case-insensitive substring filter applied against sanitized console text only (up to 200 characters)"`
+	Context   string   `json:"context,omitempty" jsonschema:"optional execution context filter: all (default), page, worker or service_worker"`
+	After     string   `json:"after,omitempty" jsonschema:"optional generation-scoped debug event ID cursor (only with an active or retained debug capture)"`
+	Limit     *int     `json:"limit,omitempty" jsonschema:"maximum matching console entries to return (default 50 during capture, 20 in fallback; max 100)"`
+}
+
+func (s *Server) console(ctx context.Context, req *sdk.CallToolRequest, in consoleArgs) (*sdk.CallToolResult, any, error) {
+	return s.pageCall(ctx, req, in.SessionID, "console", pagetools.ConsoleIn{
+		Levels:  in.Levels,
+		Text:    in.Text,
+		Context: in.Context,
+		After:   in.After,
+		Limit:   in.Limit,
+	})
+}
+
+type performanceArgs struct {
+	SessionID string `json:"session_id" jsonschema:"from start_browser"`
+	ObserveMS int    `json:"observe_ms,omitempty" jsonschema:"optional live observation window in ms (0 to 5000, default 0 for buffered history only; set > 0 to observe live longtask entries and fast interactions)"`
+}
+
+func (s *Server) performance(ctx context.Context, req *sdk.CallToolRequest, in performanceArgs) (*sdk.CallToolResult, any, error) {
+	return s.pageCall(ctx, req, in.SessionID, "performance", pagetools.PerformanceIn{ObserveMS: in.ObserveMS})
+}
+
+type networkArgs struct {
+	SessionID    string `json:"session_id" jsonschema:"from start_browser"`
+	URL          string `json:"url,omitempty" jsonschema:"for captured sessions: case-insensitive substring filter against sanitized URLs (up to 256 characters)"`
+	Method       string `json:"method,omitempty" jsonschema:"for captured sessions: HTTP method filter such as GET, POST or OPTIONS"`
+	Status       string `json:"status,omitempty" jsonschema:"for captured sessions: HTTP status code (100-599), class (1xx-5xx), or failed, error, redirect, pending, cached"`
+	ResourceType string `json:"resource_type,omitempty" jsonschema:"for captured sessions: resource type such as fetch, xhr, document, script, stylesheet, image, preflight, websocket, eventsource or other"`
+	Limit        *int   `json:"limit,omitempty" jsonschema:"for captured sessions: maximum matching requests to return, default 50, max 100"`
+}
+
+func (s *Server) network(ctx context.Context, req *sdk.CallToolRequest, in networkArgs) (*sdk.CallToolResult, any, error) {
+	return s.pageCall(ctx, req, in.SessionID, "network", pagetools.NetworkIn{
+		URL:          in.URL,
+		Method:       in.Method,
+		Status:       in.Status,
+		ResourceType: in.ResourceType,
+		Limit:        in.Limit,
+	})
+}
+
+type inspectArgs struct {
+	SessionID  string   `json:"session_id" jsonschema:"from start_browser"`
+	Ref        string   `json:"ref,omitempty" jsonschema:"page ref from snapshot or find (give exactly one of ref or target)"`
+	Target     string   `json:"target,omitempty" jsonschema:"act-style role or text target in the top document (up to 500 characters)"`
+	Properties []string `json:"properties,omitempty" jsonschema:"optional (requires DevTools enabled): up to 20 CSS property names (including --custom properties) to explain in computed and cascade output"`
+}
+
+func (s *Server) inspect(ctx context.Context, req *sdk.CallToolRequest, in inspectArgs) (*sdk.CallToolResult, any, error) {
+	return s.pageCall(ctx, req, in.SessionID, "inspect", pagetools.InspectIn{Ref: in.Ref, Target: in.Target, Properties: in.Properties})
+}
+
 type findArgs struct {
 	SessionID string `json:"session_id" jsonschema:"from start_browser"`
 	Text      string `json:"text" jsonschema:"what to look for"`
@@ -197,6 +285,7 @@ type actArgs struct {
 	Changes *bool `json:"changes,omitempty" jsonschema:"append what changed since your last snapshot of this page; on by default once you have one (and snapshot isn't set), false to turn it off"`
 	// DownloadWaitMS is a pointer, so 0 (don't wait) differs from unset.
 	DownloadWaitMS *int `json:"download_wait_ms,omitempty" jsonschema:"how long to wait for a download the steps started to finish, in ms; default 3000, 0 not to wait, at most 30000; when set, also how long to look for one to start, so a slow server's download is told now rather than with the next action"`
+	Debug          bool `json:"debug,omitempty" jsonschema:"requires DevTools enabled on the profile; observe requests during the action and append a bounded fenced network timeline (method, safe URL, status or failure, timing; no bodies, headers or cookies)"`
 	// CallID is passed on as the API's Idempotency-Key (PROJ-156).
 	CallID *string `json:"call_id,omitempty" jsonschema:"optional: a new id of yours (1 to 64 letters, digits, - or _) for an action that must not happen twice; if its answer is lost, send the same call again with the same call_id and it won't run twice, or ask call_status how it went"`
 }
@@ -217,7 +306,11 @@ func (s *Server) actOnPage(ctx context.Context, req *sdk.CallToolRequest, in act
 			return nil, nil, toolError(fmt.Sprintf("steps: would take about %d s at human pace (a step without pace counts as human), past what ends before your client's timeout; split them across calls, or set pace instant on some", int(d.Seconds()+0.5)))
 		}
 	}
-	return s.pageCallWithID(ctx, req, in.SessionID, "act", map[string]any{"steps": in.Steps, "snapshot": in.Snapshot, "changes": in.Changes, "download_wait_ms": in.DownloadWaitMS}, in.CallID)
+	body := map[string]any{"steps": in.Steps, "snapshot": in.Snapshot, "changes": in.Changes, "download_wait_ms": in.DownloadWaitMS}
+	if in.Debug {
+		body["debug"] = true
+	}
+	return s.pageCallWithID(ctx, req, in.SessionID, "act", body, in.CallID)
 }
 
 // How long act's human-paced steps take, at most about (internal/motion):
