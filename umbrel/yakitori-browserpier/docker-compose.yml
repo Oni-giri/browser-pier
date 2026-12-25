@@ -1,5 +1,3 @@
-version: "3.7"
-
 services:
   app_proxy:
     environment:
@@ -12,7 +10,7 @@ services:
   web:
     # Pinned to the release, with BROWSERPIER_BROWSER_IMAGE below to match
     # (RELEASING.md, step 6).
-    image: ghcr.io/oni-giri/browser-pier:0.9.0@sha256:e96046188e7276b8928ade08a1a1e25f237fe23ef23c84db9c7468eb20f60eae
+    image: ghcr.io/oni-giri/browser-pier:0.10.0@sha256:8dd0af62f10f5d518ab9d390e351d93709a7acfa752db57351358ac234b7fe00
     restart: on-failure
     # Time to stop every browser gracefully on the way out (each gets 30s,
     # all at once).
@@ -27,10 +25,11 @@ services:
       - ${APP_DATA_DIR}/data:/data
       # BrowserPier starts each browser as a container, only from its own
       # browser image. See "Good to know" in umbrel-app.yml.
+      # yakitori-allow: access.docker_socket BrowserPier creates and stops one browser container per active profile.
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       # The browser image of the same release, pinned likewise.
-      BROWSERPIER_BROWSER_IMAGE: ghcr.io/oni-giri/browser-pier-chromium:0.9.0@sha256:337ca1d9bcf4881ec6a0e8a7415a9aaa6cb8d3cd437ed94d313559330a56c265
+      BROWSERPIER_BROWSER_IMAGE: ghcr.io/oni-giri/browser-pier-chromium:0.10.0@sha256:8e4ab0ae89d40eac08a42c51d7f2d8d1362dc4741659f29c65c7bd7129a44d6e
       # The app password shown under Info.
       BROWSERPIER_ADMIN_PASSWORD: ${APP_PASSWORD}
       # Umbrel's proxy (in umbreld, umbrelOS 2.0) reaches BrowserPier from
