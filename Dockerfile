@@ -4,7 +4,7 @@
 
 # The docs site (site/), built once on the build platform: the binary
 # embeds it (internal/docs), so each version serves its own docs.
-FROM --platform=$BUILDPLATFORM node:26.13.1-alpine AS docs
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine AS docs
 WORKDIR /src/site
 COPY site/package.json site/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,7 +14,7 @@ COPY internal/ui/static/ /src/internal/ui/static/
 RUN npm run build
 
 # The binary is cross-compiled on the build platform, so multi-arch builds need no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
