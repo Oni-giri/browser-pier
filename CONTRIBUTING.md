@@ -9,7 +9,7 @@ You need four tools. CI runs on Ubuntu, so Linux is the reference platform; macO
 | Tool | Version | Why |
 |---|---|---|
 | [Go](https://go.dev/dl/) | the `go` line in `go.mod` | builds and tests the orchestrator and the browser image's entrypoint |
-| [golangci-lint](https://golangci-lint.run) | v2.15.0, as in `.github/workflows/pr.yml` and `ci.yml` | `make lint` |
+| [golangci-lint](https://golangci-lint.run) | v2.16.0, as in `.github/workflows/pr.yml` and `ci.yml` | `make lint` |
 | Docker (or rootless Podman, below) | a recent Engine; Docker Desktop on macOS | the browser image and the `docker`-tagged tests |
 | [GitHub CLI](https://cli.github.com) (`gh`) | any recent | pull requests and CI status |
 
@@ -21,7 +21,7 @@ Any Go from 1.21 on is enough to start: with the default `GOTOOLCHAIN=auto`, `go
 sudo apt-get install -y git make curl ca-certificates
 # Go: the tarball from https://go.dev/dl/, then
 sudo tar -C /usr/local -xzf go*.linux-*.tar.gz && export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin
-curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.15.0
+curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.16.0
 # Docker Engine: https://docs.docker.com/engine/install/, then let your user reach it
 sudo usermod -aG docker "$USER"   # log out and back in
 # gh: https://github.com/cli/cli/blob/trunk/docs/install_linux.md
@@ -31,7 +31,7 @@ sudo usermod -aG docker "$USER"   # log out and back in
 
 ```sh
 brew install go gh
-curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.15.0
+curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.16.0
 brew install --cask docker   # Docker Desktop; start it once
 export PATH=$PATH:$(go env GOPATH)/bin
 ```

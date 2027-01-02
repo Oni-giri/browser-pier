@@ -77,6 +77,7 @@ func New(o Options, open StreamOpener, log *slog.Logger) (*Relay, error) {
 	if err != nil {
 		return nil, fmt.Errorf("live view UDP port %d: %w", o.Port, err)
 	}
+	// #nosec G102 -- Remote viewers need the TCP fallback on every advertised interface.
 	tcpLn, err := net.Listen("tcp", ":"+strconv.Itoa(o.Port))
 	if err != nil {
 		_ = udp.Close()
