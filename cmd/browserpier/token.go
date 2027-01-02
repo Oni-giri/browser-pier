@@ -55,12 +55,11 @@ func tokenCommand(args []string, out io.Writer) error {
 		fs.SetOutput(io.Discard)
 		scope := fs.String("profiles", "", "comma-separated profiles; all if empty")
 		fills := fs.Bool("vault-fills", false, "may request logins from the vault")
-		rest := args[1:]
-		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
+		if len(args) < 2 || strings.HasPrefix(args[1], "-") {
 			return errors.New(tokenUsage)
 		}
-		name := rest[0]
-		if err := fs.Parse(rest[1:]); err != nil {
+		name := args[1]
+		if err := fs.Parse(args[2:]); err != nil {
 			return err
 		}
 		var list []string
